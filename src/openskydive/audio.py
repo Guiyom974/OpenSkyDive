@@ -1,0 +1,258 @@
+"""Microphone and loudspeaker.
+
+The microphone stream is opened ahead of time but only started while the talk key is held: opening takes about 100 ms,
+which would cut off the first word, starting takes 3 ms. A stream that is not started delivers no sound, so nothing is
+ever recorded outside of that. Recordings stay in memory and are dropped after transcription.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import threading
+import time
+from collections.abc import Callable
+from typing import Any, Final
+
+import comtypes
+import numpy as np
+import numpy.typing as npt
+import sounddevice as sd
+
+log = logging.getLogger(__name__)
+
+Samples = npt.NDArray[np.float32]
+
+RATE: Final = 16000
+MAX_SECONDS = 60
+# People let go of the key while still finishing the last syllable.
+TAIL_S = 0.15
+
+
+class AudioError(RuntimeError):
+    """No usable microphone or loudspeaker; the message can be shown to the user."""
+
+
+class _Device(comtypes.IUnknown):
+    """The one method needed of Windows' ``IMMDevice``; the others only keep their places."""
+
+    _iid_ = comtypes.GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
+    _methods_ = [
+        comtypes.STDMETHOD(comtypes.HRESULT, "Activate"),
+        comtypes.STDMETHOD(comtypes.HRESULT, "OpenPropertyStore"),
+        comtypes.STDMETHOD(comtypes.HRESULT, "GetId", [ctypes.POINTER(ctypes.c_wchar_p)]),
+    ]
+
+
+class _Devices(comtypes.IUnknown):
+    """The one method needed of Windows' ``IMMDeviceEnumerator``."""
+
+    _iid_ = comtypes.GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+    _methods_ = [
+        comtypes.STDMETHOD(comtypes.HRESULT, "EnumAudioEndpoints"),
+        comtypes.STDMETHOD(
+            comtypes.HRESULT,
+            "GetDefaultAudioEndpoint",
+            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_Device))],
+        ),
+    ]
+
+
+def default_devices() -> tuple[str, str]:
+    """Return Windows' identifiers of the default loudspeaker and microphone; empty where there is none."""
+    comtypes.CoInitialize()
+    found = []
+    devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices)
+    for flow in (0, 1):  # 0 plays, 1 records
+        device: Any = ctypes.POINTER(_Device)()
+        name = ctypes.c_wchar_p()
+        try:
+            devices.GetDefaultAudioEndpoint(flow, 0, ctypes.byref(device))
+            device.GetId(ctypes.byref(name))
+            found.append(name.value or "")
+        except comtypes.COMError:
+            found.append("")
+    return found[0], found[1]
+
+
+class _Library:
+    """PortAudio reads the list of devices only when it starts, so it is restarted after a headset was plugged in."""
+
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.devices = default_devices()
+        self.users: list[Callable[[], None]] = []
+
+    def refresh(self) -> None:
+        """Restart PortAudio if the default devices changed; every open stream is closed first."""
+        with self.lock:
+            now = default_devices()
+            if now == self.devices:
+                return
+            for close in self.users:
+                close()
+            sd._terminate()
+            sd._initialize()
+            self.devices = now
+            log.info("audio devices changed")
+
+
+_library: _Library | None = None
+
+
+def _shared_library() -> _Library:
+    global _library  # noqa: PLW0603 - PortAudio itself is one per process
+    _library = _library or _Library()
+    return _library
+
+
+def _wasapi_device(kind: str, name: str = "") -> int:
+    """Find a device of Windows' own audio system, the one with the lowest delay.
+
+    Args:
+        kind: ``input`` or ``output``.
+        name: Part of the wanted device's name; empty for the Windows default.
+
+    Raises:
+        AudioError: if there is none.
+    """
+    api = next((a for a in sd.query_hostapis() if "WASAPI" in a["name"]), None)
+    if api is None:
+        raise AudioError("Windows audio is not available")
+    if name:
+        for number in api["devices"]:
+            info = sd.query_devices(number)
+            if info[f"max_{kind}_channels"] > 0 and name.casefold() in info["name"].casefold():
+                return int(number)
+        raise AudioError(f'no {kind} device is called "{name}"')
+    if api[f"default_{kind}_device"] < 0:
+        raise AudioError("there is no microphone" if kind == "input" else "there is no loudspeaker")
+    return int(api[f"default_{kind}_device"])
+
+
+class Microphone:
+    """Records only between :meth:`start` and :meth:`stop`."""
+
+    def __init__(self, name: str = "") -> None:
+        """Choose the microphone whose name contains ``name``, or the Windows default."""
+        self._name = name
+        self._stream: sd.InputStream | None = None
+        self._blocks: list[Samples] = []
+        self._length = 0
+        # Loudness of the latest block, 0 to 1, for the meter in the bar.
+        self.level = 0.0
+        self._library = _shared_library()
+        self._library.users.append(self.close)
+
+    def prepare(self) -> None:
+        """Open the stream without starting it.
+
+        Raises:
+            AudioError: if there is no microphone or Windows denies access to it.
+        """
+        with self._library.lock:
+            self._library.refresh()
+            if self._stream is not None:
+                return
+            try:
+                self._stream = sd.InputStream(
+                    device=_wasapi_device("input", self._name),
+                    samplerate=RATE,
+                    channels=1,
+                    dtype="float32",
+                    latency="low",
+                    extra_settings=sd.WasapiSettings(auto_convert=True),
+                    callback=self._collect,
+                )
+            except sd.PortAudioError as exc:
+                log.warning("microphone: %s", exc)
+                raise AudioError(
+                    "I cannot use the microphone. Check Settings > Privacy & security > Microphone"
+                ) from exc
+
+    def _collect(self, block: Samples, _frames: int, _time: Any, _status: Any) -> None:
+        self.level = min(1.0, float(np.abs(block).max()) * 3)
+        if self._length < RATE * MAX_SECONDS:
+            self._blocks.append(block[:, 0].copy())
+            self._length += len(block)
+
+    def start(self) -> None:
+        """Begin recording.
+
+        Raises:
+            AudioError: if the microphone cannot be used.
+        """
+        self._blocks, self._length = [], 0
+        for attempt in (1, 2):
+            self.prepare()
+            assert self._stream is not None  # noqa: S101 - prepare() raised otherwise
+            try:
+                self._stream.start()
+                return
+            except sd.PortAudioError as exc:
+                # The device went away after the stream was opened, for example a headset that was switched off.
+                self.close()
+                if attempt == 2:
+                    raise AudioError("the microphone stopped working") from exc
+
+    def stop(self) -> Samples:
+        """End the recording and return it as 16 kHz mono."""
+        time.sleep(TAIL_S)
+        stream = self._stream
+        if stream is not None:
+            try:
+                stream.stop()
+            except sd.PortAudioError as exc:
+                log.warning("microphone: %s", exc)
+                self.close()
+        blocks, self._blocks, self.level = self._blocks, [], 0.0
+        return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
+
+    def close(self) -> None:
+        """Release the device."""
+        with self._library.lock:
+            if self._stream is not None:
+                self._stream.close(ignore_errors=True)
+                self._stream = None
+
+
+class Loudspeaker:
+    """Plays one piece of sound at a time and can be cut off at any moment."""
+
+    def __init__(self) -> None:
+        """Nothing is opened until something is played."""
+        self._library = _shared_library()
+
+    def play(self, samples: Samples, rate: int, wanted: Callable[[], bool] = lambda: True) -> bool:
+        """Play ``samples`` and wait until they are over.
+
+        Args:
+            samples: Mono sound.
+            rate: Samples per second.
+            wanted: Asked every 50 ms; once it says no, the sound ends at once.
+
+        Returns:
+            Whether everything was played.
+
+        Raises:
+            AudioError: if there is no loudspeaker.
+        """
+        self._library.refresh()
+        try:
+            with sd.OutputStream(
+                device=_wasapi_device("output"),
+                samplerate=rate,
+                channels=1,
+                dtype="float32",
+                extra_settings=sd.WasapiSettings(auto_convert=True),
+            ) as stream:
+                # Short blocks, because a block that is already handed over can no longer be stopped.
+                step = rate // 20
+                for start in range(0, len(samples), step):
+                    if not wanted():
+                        stream.abort()
+                        return False
+                    stream.write(samples[start : start + step].reshape(-1, 1))
+        except sd.PortAudioError as exc:
+            raise AudioError("I cannot use the loudspeaker") from exc
+        return True

@@ -1,0 +1,133 @@
+"""``openskydive doctor``: checks everything the app needs and says what to do about problems."""
+
+from __future__ import annotations
+
+import json
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+import sounddevice as sd
+
+from openskydive import screens, windows
+from openskydive.audio import AudioError, Microphone, default_devices
+from openskydive.config import Config
+from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
+from openskydive.guard import Guard, GuardDead
+from openskydive.paths import LOCK_PATH, MODELS_DIR
+
+Level = Literal["ok", "note", "problem"]
+
+LISTEN_S = 1.0
+
+
+@dataclass(frozen=True)
+class Finding:
+    """The result of one check."""
+
+    level: Level
+    subject: str
+    text: str
+
+
+def check_models() -> Iterator[Finding]:
+    """Check that every locked file is there with the right size; setup compared the contents."""
+    files = json.loads(LOCK_PATH.read_text(encoding="utf-8"))["files"]
+    wrong = [f["path"] for f in files if _size(f["path"]) != f["size"]]
+    if wrong or not SERVER_EXE.exists():
+        missing = ", ".join(wrong) or "the model engine"
+        yield Finding("problem", "Models", f"missing or incomplete: {missing}. Run setup.bat")
+    else:
+        yield Finding("ok", "Models", f"{len(files)} files, {sum(f['size'] for f in files) / 1e9:.1f} GB")
+
+
+def _size(relative: str) -> int:
+    path = MODELS_DIR / relative
+    return path.stat().st_size if path.is_file() else -1
+
+
+def check_gpu() -> Iterator[Finding]:
+    """Check that the models fit into the GPU memory that is free right now."""
+    free = free_vram_mib()
+    fits, off = plan_models(free)
+    need = sum(m.vram_mib for m in ALL_MODELS) + VRAM_MARGIN_MIB
+    if HOLO not in fits:
+        need = HOLO.vram_mib + VRAM_MARGIN_MIB
+        yield Finding("problem", "GPU", f"{free} MiB free, at least {need} needed. Close another app that uses the GPU")
+    elif off:
+        yield Finding("note", "GPU", f"{free} MiB free, {need} needed for everything; it works without second opinions")
+    else:
+        yield Finding("ok", "GPU", f"{free} MiB free, {need} needed")
+
+
+def check_audio(config: Config) -> Iterator[Finding]:
+    """Open the microphone for a moment and look for a loudspeaker. The recording is measured and dropped."""
+    speaker, _ = default_devices()
+    try:
+        microphone = Microphone(config.microphone)
+        microphone.start()
+        time.sleep(LISTEN_S)
+        recording = microphone.stop()
+        microphone.close()
+    except AudioError as exc:
+        yield Finding("problem", "Microphone", f"{exc}. Typing still works")
+    else:
+        # Only what comes after the stream has settled counts; the first block is often empty.
+        if len(recording) == 0 or float(np.abs(recording).max()) == 0.0:
+            yield Finding("problem", "Microphone", "delivers only silence. Is it muted or switched off by a key?")
+        else:
+            yield Finding("ok", "Microphone", config.microphone or "Windows default")
+    if not speaker:
+        level: Level = "note" if config.speak else "ok"
+        yield Finding(level, "Loudspeaker", "none, so answers are only shown")
+    else:
+        yield Finding("ok", "Loudspeaker", "Windows default" if config.speak else "not used (speak = false)")
+
+
+def check_screens() -> Iterator[Finding]:
+    """List the screens by the names that can be used in requests."""
+    layout = screens.read_layout()
+    names = [f"{layout.name_of(m)} ({m.rect.width}x{m.rect.height}, {m.scale:.0%})" for m in layout.monitors]
+    yield Finding("ok", "Screens", "; ".join(names))
+
+
+def check_guard(config: Config) -> Iterator[Finding]:
+    """Check that the watching process can see the keyboard and mouse."""
+    try:
+        with Guard(config.talk_key):
+            yield Finding("ok", "Input guard", f"running; the talk key is {config.talk_key.title()}")
+    except GuardDead as exc:
+        yield Finding("problem", "Input guard", f"{exc}. A security program may block keyboard hooks")
+
+
+def check_rights() -> Iterator[Finding]:
+    """Explain the limits that come from running with or without administrator rights."""
+    if windows.running_as_administrator():
+        yield Finding("note", "Rights", "running as administrator, which is not needed. A normal start is safer")
+    else:
+        yield Finding("ok", "Rights", "normal user; windows running as administrator stay out of reach")
+
+
+def run_checks(config: Config) -> int:
+    """Run all checks, print the findings, and return 1 if something needs fixing."""
+    checks: tuple[Callable[[], Iterator[Finding]], ...] = (
+        check_models,
+        check_gpu,
+        lambda: check_audio(config),
+        check_screens,
+        lambda: check_guard(config),
+        check_rights,
+    )
+    problems = 0
+    for check in checks:
+        try:
+            findings = list(check())
+        except (OSError, ValueError, sd.PortAudioError) as exc:
+            findings = [Finding("problem", "Check", f"{type(exc).__name__}: {exc}")]
+        for finding in findings:
+            print(f"{finding.level.upper():8} {finding.subject}: {finding.text}")
+            problems += finding.level == "problem"
+    print("\nEverything is ready." if not problems else f"\n{problems} thing(s) to fix.")
+    return 1 if problems else 0

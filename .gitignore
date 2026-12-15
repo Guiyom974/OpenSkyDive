@@ -1,0 +1,13 @@
+.venv/
+models/*
+!models/README.md
+data/
+dist/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.env
+config.toml
+instructions.md

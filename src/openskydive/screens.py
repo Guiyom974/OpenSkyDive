@@ -1,0 +1,210 @@
+"""Reads the monitor layout and captures pixels. Captures stay in memory; nothing is written to disk."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import io
+import math
+from collections.abc import Sequence
+
+import mss
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw
+
+from openskydive import win32
+from openskydive.geometry import Layout, Monitor, Point, Rect, View
+from openskydive.win32 import shcore, user32
+
+# The vision model cuts pictures into 32 pixel squares and points accurately only with 1024 of them or more: on a
+# 640 pixel picture its points were off by up to 6% of the width, at this size by 0.5%. Above the upper limit the engine
+# would shrink the picture itself; doing it here keeps the conversion exact.
+PATCH = 32
+MIN_PIXELS = 1024 * PATCH * PATCH
+MAX_PIXELS = 1280 * PATCH * PATCH
+
+
+def read_layout() -> Layout:
+    """Return all monitors in physical pixels.
+
+    Raises:
+        OSError: if Windows reports no monitor.
+    """
+    found: list[Monitor] = []
+
+    def visit(handle: int, _dc: int, _rect: object, _data: int) -> bool:
+        info = win32.MONITORINFOEXW(cbSize=ctypes.sizeof(win32.MONITORINFOEXW))
+        if user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+            dpi_x, dpi_y = wt.UINT(96), wt.UINT(96)
+            shcore.GetDpiForMonitor(handle, 0, ctypes.byref(dpi_x), ctypes.byref(dpi_y))
+            found.append(
+                Monitor(
+                    device=info.szDevice,
+                    rect=_rect_of(info.rcMonitor),
+                    work=_rect_of(info.rcWork),
+                    scale=dpi_x.value / 96,
+                    primary=bool(info.dwFlags & win32.MONITORINFOF_PRIMARY),
+                )
+            )
+        return True
+
+    user32.EnumDisplayMonitors(None, None, win32.ENUM_MONITORS_PROC(visit), 0)
+    if not found:
+        raise OSError("Windows reports no monitor")
+    return Layout(tuple(found))
+
+
+def _rect_of(rect: wt.RECT) -> Rect:
+    return Rect(rect.left, rect.top, rect.right, rect.bottom)
+
+
+def capture(region: Rect) -> Image.Image:
+    """Capture ``region`` of the desktop at full resolution."""
+    # A capture object is bound to the thread that made it, so one is made per call; it costs about a millisecond.
+    with mss.MSS() as grabber:
+        shot = grabber.grab({"left": region.left, "top": region.top, "width": region.width, "height": region.height})
+    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+
+
+def fit(image: Image.Image, region: Rect) -> tuple[Image.Image, View]:
+    """Resize ``image`` of ``region`` to what the vision model needs; return it with the matching coordinate view."""
+    pixels = image.width * image.height
+    factor = (min(max(pixels, MIN_PIXELS), MAX_PIXELS) / pixels) ** 0.5
+    # Whole squares, rounded up for small pictures and down for large ones, so that the engine resizes nothing.
+    whole = math.ceil if factor > 1 else math.floor
+    size = (
+        max(1, whole(image.width * factor / PATCH)) * PATCH,
+        max(1, whole(image.height * factor / PATCH)) * PATCH,
+    )
+    if size != image.size:
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return image, View(region, image.width, image.height)
+
+
+def to_jpeg(image: Image.Image, quality: int = 90) -> bytes:
+    """Encode ``image`` for a model server."""
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", quality=quality)
+    return buffer.getvalue()
+
+
+def enlarged(image: Image.Image, factor: int = 2) -> Image.Image:
+    """Return ``image`` enlarged, which helps the decision model read small text."""
+    return image.resize((image.width * factor, image.height * factor), Image.Resampling.LANCZOS)
+
+
+def mask_rects(image: Image.Image, region: Rect, blocked: Sequence[Rect]) -> Image.Image:
+    """Cover any overlap between ``region`` and ``blocked`` rectangles with solid dark blocks before vision sees it."""
+    if not blocked:
+        return image
+    overlaps = [region.intersect(r) for r in blocked]
+    overlaps = [r for r in overlaps if r.area > 0]
+    if not overlaps:
+        return image
+    masked = image.copy()
+    draw = ImageDraw.Draw(masked)
+    for overlap in overlaps:
+        box = (
+            overlap.left - region.left,
+            overlap.top - region.top,
+            overlap.right - region.left,
+            overlap.bottom - region.top,
+        )
+        draw.rectangle(box, fill=(18, 18, 22))
+    return masked
+
+
+def _longest_run(flags: np.ndarray, max_gap: int = 16) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the longest mostly-True slice, bridging gaps up to ``max_gap``."""
+    indices = np.flatnonzero(flags)
+    if indices.size == 0:
+        return None
+    best_start = cur_start = int(indices[0])
+    best_end = cur_end = int(indices[0]) + 1
+    for idx_val in indices[1:]:
+        idx = int(idx_val)
+        if idx - cur_end <= max_gap:
+            cur_end = idx + 1
+        else:
+            if cur_end - cur_start > best_end - best_start:
+                best_start, best_end = cur_start, cur_end
+            cur_start, cur_end = idx, idx + 1
+    if cur_end - cur_start > best_end - best_start:
+        best_start, best_end = cur_start, cur_end
+    return best_start, best_end
+
+
+def find_canvas(image: Image.Image, region: Rect, ribbon_bottom: int | None = None) -> Rect:
+    """Locate the white drawing canvas inside ``region`` (for apps like MS Paint), with a safe inset fallback.
+
+    Args:
+        image: Capture of ``region``.
+        region: Desktop pixel rectangle corresponding to ``image``.
+        ribbon_bottom: Optional desktop Y coordinate just below the ribbon/toolbar.
+
+    Returns:
+        Desktop pixel rectangle safely inset inside the drawing sheet.
+    """
+    h, w = image.height, image.width
+    if w < 80 or h < 80:
+        return region
+    if ribbon_bottom is not None:
+        local_top = ribbon_bottom - region.top
+        y_top = local_top if int(0.12 * h) <= local_top <= int(0.45 * h) else int(0.24 * h)
+    else:
+        y_top = int(0.24 * h)
+    y_bot = max(y_top + 40, h - 44)
+    if y_bot > h:
+        y_bot = h
+
+    rgb = np.asarray(image)
+    strip = rgb[y_top:y_bot, :, :]
+    white = (strip[:, :, 0] >= 250) & (strip[:, :, 1] >= 250) & (strip[:, :, 2] >= 250)
+    row_run = _longest_run(white.mean(axis=1) >= 0.25)
+    if row_run is not None:
+        r0, r1 = row_run
+        col_run = _longest_run(white[r0:r1, :].mean(axis=0) >= 0.25)
+        if col_run is not None:
+            c0, c1 = col_run
+            sheet_w, sheet_h = c1 - c0, r1 - r0
+            if sheet_w >= int(0.20 * w) and sheet_h >= int(0.20 * h):
+                pad = min(16, sheet_w // 10, sheet_h // 10)
+                return Rect(
+                    region.left + c0 + pad,
+                    region.top + y_top + r0 + pad,
+                    region.left + c1 - pad,
+                    region.top + y_top + r1 - pad,
+                )
+
+    pad_x = max(24, int(0.05 * w))
+    return Rect(
+        region.left + pad_x,
+        region.top + y_top + 12,
+        region.right - pad_x,
+        max(region.top + y_top + 40, region.top + y_bot - 12),
+    )
+
+
+def marked_crop(point: Point, bounds: Rect, size: int = 420, mask: Sequence[Rect] = ()) -> Image.Image:
+    """Capture the surroundings of ``point`` with a magenta square around it, for a person or the decider to check.
+
+    Of 48 markers, sizes and questions tried, this square told right from wrong spots best; a red ring did worse
+    and was taken for red things on the screen (evals/eval_sight.py).
+    """
+    region = bounds.around(point, size, size)
+    image = mask_rects(capture(region), region, mask)
+    x, y = point.x - region.left, point.y - region.top
+    draw = ImageDraw.Draw(image)
+    for half, width, colour in ((31, 5, "white"), (30, 3, "magenta")):
+        draw.rectangle((x - half, y - half, x + half, y + half), outline=colour, width=width)
+    return image
+
+
+def changed_fraction(before: Image.Image, after: Image.Image) -> float:
+    """Return which share of the pixels differs noticeably between two captures of the same region."""
+    if before.size != after.size:
+        return 1.0
+    small = (max(1, before.width // 4), max(1, before.height // 4))
+    difference = ImageChops.difference(before.convert("L").resize(small), after.convert("L").resize(small))
+    histogram = difference.histogram()
+    return sum(histogram[16:]) / (small[0] * small[1])

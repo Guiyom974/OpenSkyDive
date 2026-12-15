@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>OpenSkyDive test page</title>
+<style>
+  body { font: 18px/1.5 "Segoe UI", sans-serif; margin: 2rem; max-width: 44rem; }
+  label, button { display: block; margin: 1rem 0; }
+  input[type=text] { font: inherit; width: 20rem; display: block; }
+  button { font: inherit; padding: .4rem 1.2rem; }
+</style>
+<h1>Contact form</h1>
+<label>Name <input type="text" id="name"></label>
+<label>Message <input type="text" id="message"></label>
+<label><input type="checkbox" id="news"> Newsletter</label>
+<button id="send" type="button">Send</button>
+<h2>Picture</h2>
+<canvas id="canvas" width="600" height="260" style="border:1px solid #888"></canvas>
+<div style="height: 160vh"></div>
+<h2>Privacy section</h2>
+<p>The answer is forty-two.</p>
+<label><input type="checkbox" id="cookies"> Accept cookies</label>
+<a href="#" id="imprint">Legal notice</a>
+<script>
+  // Real pages react to a click; without a visible reaction the assistant rightly doubts that it worked.
+  const said = { imprint: "Legal notice opened", send: "Message sent", shape: "You picked " };
+  const tell = (event, value) => {
+    if (said[event]) document.title = "OpenSkyDive test page - " + said[event] + (event === "shape" ? value : "");
+    return fetch("/event", { method: "POST", body: JSON.stringify({ event, value }) });
+  };
+  for (const id of ["name", "message"]) document.getElementById(id).addEventListener("input", e => tell(id, e.target.value));
+  document.getElementById("news").addEventListener("change", e => tell("news", String(e.target.checked)));
+  document.getElementById("cookies").addEventListener("change", e => tell("cookies", String(e.target.checked)));
+  document.getElementById("imprint").addEventListener("click", e => { e.preventDefault(); tell("imprint", "yes"); });
+  document.getElementById("send").addEventListener("click", () => tell("send", document.getElementById("name").value));
+  addEventListener("scroll", () => tell("scroll", String(Math.round(scrollY))));
+  const shapes = { red: [90, 80], green: [300, 170], blue: [510, 70] };
+  const canvas = document.getElementById("canvas"), pen = canvas.getContext("2d");
+  for (const [colour, [x, y]] of Object.entries(shapes)) {
+    pen.fillStyle = colour; pen.beginPath(); pen.arc(x, y, 34, 0, 7); pen.fill();
+  }
+  canvas.addEventListener("click", e => {
+    const hit = Object.entries(shapes).find(([, [x, y]]) => Math.hypot(e.offsetX - x, e.offsetY - y) <= 36);
+    tell("shape", hit ? hit[0] : "nothing");
+  });
+</script>
+</html>

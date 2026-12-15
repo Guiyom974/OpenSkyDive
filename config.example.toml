@@ -1,0 +1,36 @@
+# OpenSkyDive configuration example.
+# Copy this file to config.toml (next to OpenSkyDive.bat) to customize settings.
+# Unknown keys are rejected on startup so typos do not go unnoticed.
+
+# Push-to-talk key (hold to speak, tap to open the typed input bar).
+# Allowed values: "right alt", "right ctrl", "right shift", "pause", "scroll lock", "f8", "f9", "f10"
+talk_key = "right alt"
+
+# Speak replies aloud with Kokoro TTS (true/false).
+speak = true
+
+# English Kokoro voice ID (e.g. "af_heart", "bf_emma", "am_adam").
+voice = "af_heart"
+
+# Speech speed multiplier (0.5 to 2.0).
+speech_speed = 1.05
+
+# Input & pacing preset: "deliberate", "balanced", or "fast"
+action_speed = "balanced"
+
+# Microphone device name substring; leave empty for the Windows default microphone.
+microphone = ""
+
+# HUD theme: "system", "light", or "dark"
+theme = "system"
+
+# Run the local LiquidAI d1-2B decision model alongside Holo3.1-4B (true/false).
+# Needs ~8 GB free GPU memory when true, or ~5 GB when false.
+use_decision_model = true
+
+# Window title words that OpenSkyDive will always refuse to operate.
+blocked_windows = ["bank", "banking", "paypal", "coinbase", "binance", "kraken", "revolut"]
+
+# Per-app hints shown to the planner only when that app is active (overrides built-in tips).
+[tips]
+# "excel.exe" = "Go to a cell: write its name, such as B7, into the Name Box and press enter."

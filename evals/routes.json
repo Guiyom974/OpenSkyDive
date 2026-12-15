@@ -1,0 +1,27 @@
+{
+  "comment": "What kind of request is it? Labels: act, answer, look, ask. 'dev' is for tuning the wording and the threshold, 'heldout' is only for the final score.",
+  "windows": ["Inbox - Outlook", "Budget.xlsx - Excel", "street.png - Paint"],
+  "dev": [
+    ["open notepad", "act"], ["scroll down", "act"], ["turn on dark mode", "act"], ["search for invoices in outlook", "act"],
+    ["put the excel sheet on the left screen", "act"], ["click the red car in the picture", "act"], ["save this document", "act"],
+    ["make a folder called Taxes", "act"], ["close this window", "act"], ["type hello world here", "act"],
+    ["make the window bigger", "act"], ["set the volume to 30 percent", "act"],
+    ["what is the capital of Australia", "answer"], ["how many grams are in a pound", "answer"], ["who wrote Hamlet", "answer"],
+    ["explain what a VPN is", "answer"], ["what is 15 times 12", "answer"], ["tell me a joke", "answer"],
+    ["what does the chart on my screen show", "look"], ["read me the latest mail subject", "look"], ["what is in this photo", "look"],
+    ["what is the error message on my screen", "look"], ["describe what you see", "look"], ["which windows are open", "look"],
+    ["send it to him", "ask"], ["reply to her", "ask"], ["delete that one", "ask"], ["do it again but for the other one", "ask"]
+  ],
+  "heldout": [
+    ["start word please", "act"], ["go back to my browser", "act"], ["pause the music", "act"], ["add eggs to the shopping list", "act"],
+    ["open bbc.co.uk", "act"], ["show the insert tab", "act"], ["undo that", "act"], ["turn bluetooth off", "act"],
+    ["press the blue circle in the drawing", "act"], ["write an email to Anna saying I will be late", "act"], ["maximize excel", "act"],
+    ["find the privacy section on this page", "act"],
+    ["what is the boiling point of water in fahrenheit", "answer"], ["what does the word ubiquitous mean", "answer"],
+    ["how far is the moon", "answer"], ["what is 15 percent of 80", "answer"], ["give me a synonym for happy", "answer"],
+    ["who painted the Mona Lisa", "answer"],
+    ["what does the total in this sheet say", "look"], ["who sent the last email", "look"], ["is the download finished", "look"],
+    ["read this page to me", "look"], ["what colour is the car in the picture", "look"], ["what app is this", "look"],
+    ["give it to them", "ask"], ["call him back", "ask"], ["change that to the other thing", "ask"], ["use the same one as last time", "ask"]
+  ]
+}

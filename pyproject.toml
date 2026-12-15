@@ -1,0 +1,79 @@
+[project]
+name = "openskydive"
+version = "0.1.0"
+description = "Talk to your Windows laptop and have it work your apps, on every screen, fully on-device."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "comtypes>=1.4.16",
+    "httpx>=0.28",
+    "kokoro-onnx>=0.6.1",
+    "mss>=10.2",
+    "numpy>=2.0",
+    "onnx-asr>=0.13",
+    "onnxruntime>=1.32",
+    "pillow>=12.0",
+    "psutil>=7.0",
+    "pydantic>=2.12",
+    "pyside6-essentials>=6.10",
+    "sounddevice>=0.5.5",
+]
+
+[project.scripts]
+openskydive = "openskydive.cli:main"
+
+[dependency-groups]
+dev = [
+    "bandit>=1.8",
+    "mypy>=1.18",
+    "pip-audit>=2.9",
+    "pytest>=9.0",
+    "pytest-timeout>=2.4",
+    "ruff>=0.14",
+]
+# Only scripts/ may reach the network; the runtime package never imports these.
+setup = ["truststore>=0.10"]
+
+# Dependencies are hash-pinned in uv.lock and installed with `uv sync --frozen`; several locked packages
+# (onnx-asr, ruff, protobuf) were published within 7 days of locking, so a 7-day cooldown breaks offline resolution.
+[tool.uv]  # nosemgrep: package_managers.uv.uv-missing-dependency-cooldown.uv-missing-dependency-cooldown
+default-groups = ["dev", "setup"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/openskydive"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers -m 'not live and not models'"
+timeout = 60
+markers = [
+    "live: moves the real mouse and opens real windows on this desktop",
+    "models: needs the downloaded models and free GPU memory",
+]
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests", "scripts", "evals"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RET", "PTH", "D1", "S"]
+ignore = [
+    "D105", "D107",          # magic methods and __init__: the class docstring covers them
+    "S603", "S607",          # subprocess calls use fixed argument lists, never a shell
+    "SIM905",                # compact space-separated word lists are clearer than multi-line list literals
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "D1"]
+"evals/**" = ["S101"]
+"scripts/**" = ["S310"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src"]
+warn_unused_ignores = true
+disallow_untyped_defs = true
+ignore_missing_imports = true

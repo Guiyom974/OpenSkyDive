@@ -1,0 +1,131 @@
+{
+  "version": 1,
+  "files": [
+    {
+      "component": "decider",
+      "url": "https://huggingface.co/LiquidAI/d1-2B-GGUF/resolve/4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/d1-2B-Q8_0.gguf",
+      "path": "decider/d1-2B-Q8_0.gguf",
+      "size": 1846240576,
+      "sha256": "073313d92b53b0ac8193db6e906cb3c78a98183d244b15b7b8f5426115c6738c",
+      "licence": "LFM Open License v1.0",
+      "source": "LiquidAI/d1-2B-GGUF@4a181094d1b6"
+    },
+    {
+      "component": "decider",
+      "url": "https://huggingface.co/LiquidAI/d1-2B-GGUF/resolve/4a181094d1b6addfaa3a0956f78e7ab2aa406a0c/mmproj-d1-2B-F16.gguf",
+      "path": "decider/mmproj-d1-2B-F16.gguf",
+      "size": 378995744,
+      "sha256": "c54d0c0cc66c7e5b6b516204cab556e41d1da9e9cd970245a57d7b509af68ab3",
+      "licence": "LFM Open License v1.0",
+      "source": "LiquidAI/d1-2B-GGUF@4a181094d1b6"
+    },
+    {
+      "component": "holo",
+      "url": "https://huggingface.co/prithivMLmods/Holo-3.1-4B-GGUF/resolve/c34254d35dd0f02af73f3e804abfcbc24cb0bb8a/Holo-3.1-4B.Q5_K_M.gguf",
+      "path": "holo/Holo-3.1-4B.Q5_K_M.gguf",
+      "size": 3512030816,
+      "sha256": "e90aa4714901bb379b2f11e43116209e9bc962893ce8c604476218d00100440e",
+      "licence": "Apache-2.0",
+      "source": "prithivMLmods/Holo-3.1-4B-GGUF@c34254d35dd0"
+    },
+    {
+      "component": "holo",
+      "url": "https://huggingface.co/prithivMLmods/Holo-3.1-4B-GGUF/resolve/c34254d35dd0f02af73f3e804abfcbc24cb0bb8a/Holo-3.1-4B.mmproj-f16.gguf",
+      "path": "holo/Holo-3.1-4B.mmproj-f16.gguf",
+      "size": 675569984,
+      "sha256": "cc161b66cf68c15245ef0c86358481a709c6ea2af1e157e9a92d70a25bee0e39",
+      "licence": "Apache-2.0",
+      "source": "prithivMLmods/Holo-3.1-4B-GGUF@c34254d35dd0"
+    },
+    {
+      "component": "stt",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/encoder-model.int8.onnx",
+      "path": "stt/encoder-model.int8.onnx",
+      "size": 652183999,
+      "sha256": "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+      "licence": "CC-BY-4.0",
+      "source": "istupakov/parakeet-tdt-0.6b-v3-onnx@36f28a2de191"
+    },
+    {
+      "component": "stt",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/decoder_joint-model.int8.onnx",
+      "path": "stt/decoder_joint-model.int8.onnx",
+      "size": 18202004,
+      "sha256": "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+      "licence": "CC-BY-4.0",
+      "source": "istupakov/parakeet-tdt-0.6b-v3-onnx@36f28a2de191"
+    },
+    {
+      "component": "stt",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/nemo128.onnx",
+      "path": "stt/nemo128.onnx",
+      "size": 139764,
+      "sha256": "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+      "licence": "CC-BY-4.0",
+      "source": "istupakov/parakeet-tdt-0.6b-v3-onnx@36f28a2de191"
+    },
+    {
+      "component": "stt",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/vocab.txt",
+      "path": "stt/vocab.txt",
+      "size": 93939,
+      "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+      "licence": "CC-BY-4.0",
+      "source": "istupakov/parakeet-tdt-0.6b-v3-onnx@36f28a2de191"
+    },
+    {
+      "component": "stt",
+      "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/36f28a2de19134f6ff12d6fe9da639041b92ae7f/config.json",
+      "path": "stt/config.json",
+      "size": 131,
+      "sha256": "7bca5613d27a6afbd685bc7fed04a216e75370c5e62db1d14dbd97bbdc8b29cd",
+      "licence": "CC-BY-4.0",
+      "source": "istupakov/parakeet-tdt-0.6b-v3-onnx@36f28a2de191"
+    },
+    {
+      "component": "vad",
+      "url": "https://huggingface.co/istupakov/silero-vad-onnx/resolve/4eb445749f1adca3812a6a971e870c7d344d733d/silero_vad.onnx",
+      "path": "vad/silero_vad.onnx",
+      "size": 2204103,
+      "sha256": "f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31",
+      "licence": "MIT",
+      "source": "istupakov/silero-vad-onnx@4eb445749f1a"
+    },
+    {
+      "component": "engine",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13327/llama-b13327-bin-win-cuda-13.5-x64.zip",
+      "path": "engine/llama-cuda.zip",
+      "size": 228700993,
+      "sha256": "d04c1e739b59191a65e2d37340e84e057754503b118d5e6274a10edc56ac6066",
+      "licence": "MIT",
+      "source": "ggml-org/llama.cpp@b13327"
+    },
+    {
+      "component": "engine",
+      "url": "https://github.com/ggml-org/llama.cpp/releases/download/b13327/cudart-llama-bin-win-cuda-13.5-x64.zip",
+      "path": "engine/cudart.zip",
+      "size": 426314199,
+      "sha256": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
+      "licence": "MIT",
+      "source": "ggml-org/llama.cpp@b13327"
+    },
+    {
+      "component": "tts",
+      "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.int8.onnx",
+      "path": "tts/kokoro-v1.0.int8.onnx",
+      "size": 92361271,
+      "sha256": "6e742170d309016e5891a994e1ce1559c702a2ccd0075e67ef7157974f6406cb",
+      "licence": "Apache-2.0 (weights), MIT (runtime)",
+      "source": "thewh1teagle/kokoro-onnx@model-files-v1.0"
+    },
+    {
+      "component": "tts",
+      "url": "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin",
+      "path": "tts/voices-v1.0.bin",
+      "size": 28214398,
+      "sha256": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d",
+      "licence": "Apache-2.0 (weights), MIT (runtime)",
+      "source": "thewh1teagle/kokoro-onnx@model-files-v1.0"
+    }
+  ]
+}

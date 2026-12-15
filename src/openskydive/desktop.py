@@ -1,0 +1,897 @@
+"""Observes the desktop and carries out one planner action at a time: resolve, judge, confirm, act, verify.
+
+Every side effect goes through :meth:`Desktop.perform`. It returns what visibly happened, in words the planner can use,
+and never reports success for an action that changed nothing.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal, Protocol
+
+from openskydive import apps, screens, windows
+from openskydive.config import SPEED_PROFILES, SpeedProfile
+from openskydive.decider import Decider, DeciderError
+from openskydive.drawing import DrawSpecError, parse_shapes
+from openskydive.geometry import Point, Rect
+from openskydive.grounder import Grounder, GrounderError
+from openskydive.guard import Guard
+from openskydive.inputs import InputError, Inputs
+from openskydive.keys import UnknownKeyError, parse
+from openskydive.memory import MemoryStore
+from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict
+from openskydive.state import Element, Snapshot, Window, clean, show_breaks, words
+from openskydive.tools import Call
+from openskydive.uia import MAX_VALUE, Uia, UiaError, UiaTimeout
+
+log = logging.getLogger(__name__)
+
+SETTLE_MAX_S = 2.0
+APP_START_S = 12.0
+SCROLL_NOTCHES, SCROLL_ALL_NOTCHES = 5, 60
+# Below this, the decision model thinks the marked spot is not what was described, and the click is not made.
+MATCH_MIN = 0.5
+PIXELS_CHANGED = 0.002
+CANVAS_CHANGED = 0.0005
+SPOT_PX, SPOT_CHANGED = 120, 0.01
+# How closely a planned stroke is checked for windows lying over it.
+STROKE_CHECK_PX = 24
+
+# "declined" means that the user said no.
+Status = Literal["ok", "unverified", "failed", "declined"]
+
+
+@dataclass(frozen=True)
+class Outcome:
+    """What an action led to."""
+
+    status: Status
+    text: str
+
+    def __str__(self) -> str:
+        return f"FAILED: {self.text}" if self.status in {"failed", "declined"} else self.text
+
+
+@dataclass(frozen=True)
+class Question:
+    """A confirmation for the user. ``crop`` shows the spot when the target was found by sight."""
+
+    text: str
+    why: str
+    strict: bool
+    target: Rect | None = None
+    crop: Any = None
+
+
+class Interface(Protocol):
+    """What the executor needs from the user interface."""
+
+    def confirm(self, question: Question) -> bool:
+        """Ask the user; return ``True`` only for an explicit, physical yes."""
+
+    def highlight(self, rect: Rect) -> None:
+        """Outline the control that is about to be used."""
+
+    def waiting(self) -> None:
+        """Say that the assistant is waiting for the user to let go of mouse and keyboard."""
+
+    def annotate(self, rect: Rect, style: str, label: str) -> None:
+        """Show a click-through visual annotation around ``rect``."""
+
+    def clear_annotations(self) -> None:
+        """Hide any active visual annotations."""
+
+
+class NeedsFreshLookError(RuntimeError):
+    """The screen no longer matches what was planned or approved."""
+
+
+def failed(text: str) -> Outcome:
+    """Build an outcome for an action that did not work."""
+    return Outcome("failed", text)
+
+
+class Desktop:
+    """Eyes and hands of the assistant for one task."""
+
+    def __init__(
+        self,
+        guard: Guard,
+        uia: Uia,
+        policy: Policy,
+        interface: Interface,
+        installed: list[apps.App],
+        grounder: Grounder | None = None,
+        decider: Decider | None = None,
+        speed: SpeedProfile | None = None,
+        memory: MemoryStore | None = None,
+    ) -> None:
+        """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short."""
+        profile = speed or SPEED_PROFILES["balanced"]
+        self._guard, self._uia, self._policy, self._ui = guard, uia, policy, interface
+        self._inputs = Inputs(guard, profile)
+        self._installed = installed
+        self._grounder, self._decider = grounder, decider
+        self._settle_wait = profile.settle_wait
+        self._memory = memory
+        # Only this process has windows of ours (the bar). Child processes must not be excluded: apps we start are some.
+        self._own_pids = frozenset({os.getpid()})
+        self._target = 0
+        self._opened: set[int] = set()
+        self._visited: set[int] = set()
+        self._moved: set[int] = set()
+
+    # --- observing ---------------------------------------------------------------------------------------------------
+
+    def observe(self, goal: str, *, beyond: bool = True) -> Snapshot:
+        """Read monitors, windows and the controls of the window being worked in.
+
+        ``beyond`` also looks for controls that ``goal`` names and that are scrolled out of view.
+        """
+        layout = screens.read_layout()
+        listed = windows.list_windows(self._own_pids)
+        front = windows.foreground(self._own_pids)
+        active = next((w for w in listed if w.hwnd == front), None)
+        if active is None and front:
+            # The front window may be a menu or dialog of a listed window; then that window is the active one.
+            active = next((w for w in listed if front in windows.popups_of(w, self._own_pids)), None)
+        if active is None:
+            active = next((w for w in listed if w.hwnd == self._target and not w.minimized), None)
+        elements: tuple[Element, ...] = ()
+        total = 0
+        if active is not None and not active.elevated:
+            self._target = active.hwnd
+            self._visited.add(active.hwnd)
+            try:
+                popups = windows.popups_of(active, self._own_pids)
+                elements, total = self._uia.snapshot(active.hwnd, popups, goal, beyond=beyond)
+            except UiaError as exc:
+                log.info("no elements: %s", exc)
+        return Snapshot(layout, tuple(listed), active, elements, total)
+
+    def _settled(self, goal: str, before: Snapshot, wait_for_change: float) -> Snapshot:
+        """Observe until two looks agree, giving a slow app ``wait_for_change`` seconds to react at all."""
+        start, last = time.perf_counter(), before.signature()
+        first_signature = last
+        while True:
+            self._guard.check_running()
+            now = self.observe(goal, beyond=False)
+            signature, elapsed = now.signature(), time.perf_counter() - start
+            stable = signature == last
+            changed = signature != first_signature
+            if (stable and (changed or elapsed >= wait_for_change)) or elapsed >= max(SETTLE_MAX_S, wait_for_change):
+                return now
+            last = signature
+            time.sleep(0.08)
+
+    # --- acting ------------------------------------------------------------------------------------------------------
+
+    def perform(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Carry out ``call``, which was planned on ``seen``.
+
+        Raises:
+            Stopped, Interrupted, GuardDead: from the guard; the task loop handles them.
+        """
+        handler: Callable[[Call, Snapshot, str], Outcome] = getattr(self, f"_do_{call.tool}")
+        try:
+            return handler(call, seen, goal)
+        except NeedsFreshLookError as exc:
+            return failed(str(exc))
+        except InputError as exc:
+            return failed(str(exc))
+        except UiaTimeout:
+            return Outcome("unverified", "the app did not answer in time; look at the current state before going on")
+        except UiaError as exc:
+            return failed(str(exc))
+
+    def _active(self, seen: Snapshot) -> Window:
+        if seen.active is None:
+            raise NeedsFreshLookError("no window is active; switch to one first")
+        return seen.active
+
+    def _approve(self, verdict: Verdict, target: Rect | None = None, crop: Any = None) -> Outcome | None:
+        """Return ``None`` when the action may run, else the outcome that ends it."""
+        if verdict.tier is Tier.REFUSE:
+            return failed(f"not allowed: {verdict.why}")
+        if verdict.tier is Tier.RUN:
+            return None
+        question = Question(verdict.question, verdict.why, verdict.tier is Tier.ASK_STRICT, target, crop)
+        if not self._ui.confirm(question):
+            return Outcome("declined", "the user said no. Do not try this again; use another way or finish")
+        self._policy.grant(verdict)
+        return None
+
+    def _ready(self, window: Window) -> float:
+        """Wait for the user to pause, bring ``window`` to the front, and return the start time for the guard."""
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        front = windows.foreground(self._own_pids)
+        if (
+            front != window.hwnd
+            and front not in windows.popups_of(window, self._own_pids)
+            and not windows.focus(window.hwnd)
+        ):
+            raise InputError(f'"{clean(window.title)}" did not come to the front')
+        return time.perf_counter()
+
+    def _recheck(self, element: Element) -> Element:
+        """Read the control again, scrolling it into view if needed, and make sure it is still the one chosen."""
+        if element.offscreen:
+            self._uia.scroll_into_view(element)
+        now = self._uia.live(element)
+        if not now.same_as(element):
+            raise NeedsFreshLookError("the screen changed before I could act")
+        return now
+
+    def _require_same_window(self, window: Window) -> None:
+        if not windows.exists(window.hwnd) or windows.describe(window.hwnd).title != window.title:
+            raise NeedsFreshLookError("the window changed before I could act")
+
+    def _do_click(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        chosen = seen.element(call.args["element"])
+        assert chosen is not None  # noqa: S101 - the number was checked against this snapshot
+        kind = call.args["kind"]
+        element = self._recheck(chosen)
+        self._ui.highlight(element.rect)
+        verdict = self._policy.click(element, window, kind)
+        if stop := self._approve(verdict, element.rect):
+            return stop
+        if verdict is not RUN:
+            element = self._recheck(chosen)
+            self._require_same_window(window)
+        since = self._ready(window)
+        before = self._pixels(window)
+        self._guard.check(since)
+        if element.type == "Document" and kind != "right":
+            # The middle of a page can be any button or link, so a page gets the keyboard without the mouse.
+            self._uia.focus(element)
+            return Outcome("ok", f"{element.label()} has the keyboard now; write text or press keys")
+        done = self._uia.activate(element) if kind == "left" else None
+        if done is None:
+            self._click_at(element, window, kind, since)
+        outcome = self._verify(seen, goal, before, element)
+        if outcome.status == "failed" and self._policy.user_named(element.name):
+            # The user asked for exactly this control, so it is done even if the app shows no reaction.
+            return Outcome(
+                "unverified", "clicked once as asked; the app shows no visible reaction, which can be normal"
+            )
+        if kind == "left" and window.exe.casefold() == "explorer.exe" and element.type in {"ListItem", "DataItem"}:
+            return Outcome(outcome.status, f"{outcome.text}, but not opened; kind=double opens it")
+        return outcome
+
+    def _click_at(self, element: Element, window: Window, kind: str, since: float) -> None:
+        """Click a control at a point where nothing lies over it, its middle if possible."""
+        layout = screens.read_layout()
+        for attempt in range(2):
+            visible = layout.visible_part(element.rect.intersect(windows.rect_of(element.hwnd)))
+            for point in visible.probe_points() if visible else []:
+                root = windows.root_at(point)
+                if root == element.hwnd and self._uia.hits(element, point):
+                    self._require_hit(point, window)
+                    self._inputs.click(point, kind, layout, since)
+                    return
+            if attempt:
+                break
+            # Rows at the edge of a list are often cut off; scrolling them in makes them clickable. A list that is
+            # just opening only needs a moment.
+            if not self._uia.scroll_into_view(element):
+                time.sleep(0.25)
+            element = self._recheck(element)
+        raise InputError(f"{element.label()} is covered or outside the visible part of the window")
+
+    def _require_hit(self, point: Point, window: Window) -> None:
+        root = windows.root_at(point)
+        if root != window.hwnd and root not in windows.popups_of(window, self._own_pids):
+            raise InputError("another window covers that spot")
+
+    def _require_free_path(self, stroke: list[Point], window: Window) -> None:
+        """Make sure a stroke stays on ``window`` itself.
+
+        Unlike for a click, the window's own dialogs do not count: drawing over an open "Save as" dialog would drag the
+        user's files around in it.
+        """
+        for start, end in zip(stroke, stroke[1:], strict=False):
+            parts = max(1, max(abs(end.x - start.x), abs(end.y - start.y)) // STROKE_CHECK_PX)
+            for index in range(parts + 1):
+                point = Point(
+                    start.x + (end.x - start.x) * index // parts,
+                    start.y + (end.y - start.y) * index // parts,
+                )
+                if windows.root_at(point) != window.hwnd:
+                    raise InputError("a dialog or another window covers the canvas; close it first")
+
+    def _do_write(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        chosen = seen.element(call.args["element"])
+        assert chosen is not None  # noqa: S101 - the number was checked against this snapshot
+        text, mode = call.args["text"], call.args["mode"]
+        element = self._recheck(chosen)
+        if window.exe.casefold() == "explorer.exe" and element.type in {"ListItem", "DataItem"}:
+            return self._rename(element, window, text, seen, goal)
+        if window.exe.casefold() in CALCULATORS:
+            return self._type_sum(text, window, seen, goal)
+        if element.type not in {"Edit", "Document", "ComboBox", "Spinner"}:
+            return failed(f"{element.label()} is not a text field")
+        outward = window.exe.casefold() in OUTWARD
+        if not element.multiline or outward:
+            # A line break is Enter, and Enter submits one-line fields and sends chat messages.
+            text = re.sub(r"\s*\n\s*", " ", text).strip()
+        self._ui.highlight(element.rect)
+        verdict = self._policy.write(element, window, text, mode)
+        if stop := self._approve(verdict, element.rect):
+            return stop
+        if verdict is not RUN:
+            element = self._recheck(chosen)
+            self._require_same_window(window)
+        since = self._ready(window)
+        old = element.value.strip()
+        if is_rename_box(element, window):
+            text = with_extension(text, old)
+        if mode == "add" and old:
+            text = text.lstrip()
+            text = ("\n" if element.type == "Document" and not outward else " ") + text
+        self._guard.check(since)
+        whole = element.value + text if mode == "add" else text
+        if not (can_set_directly(element, outward, mode) and self._uia.set_value(element, whole)):
+            self._type_into(element, window, text, mode, since)
+        written = self._written(chosen, text.strip(), old if mode == "add" else "")
+        if written.status != "ok" or not is_rename_box(element, window):
+            return written
+        # File Explorer keeps a new name only once Enter is pressed, and nobody types a name to leave it unconfirmed.
+        self._inputs.press(parse("enter"), windows.foreground(self._own_pids), since)
+        return self._verify(seen, goal, self._pixels(window), None)
+
+    def _rename(self, row: Element, window: Window, name: str, seen: Snapshot, goal: str) -> Outcome:
+        """Give a file or folder in File Explorer a new name, the way a person does it: select, F2, type, Enter."""
+        since = self._ready(window)
+        self._ui.highlight(row.rect)
+        self._click_at(row, window, "left", since)
+        self._inputs.press(parse("f2"), windows.foreground(self._own_pids), since)
+        box = None
+        for _ in range(15):
+            self._guard.check_running()
+            time.sleep(0.08)
+            box = next((e for e in self.observe(goal, beyond=False).elements if is_rename_box(e, window)), None)
+            if box:
+                break
+        if box is None:
+            return failed("File Explorer did not let me rename it")
+        new = with_extension(clean(name, 200).strip(), box.value)
+        before = self._pixels(window)
+        if not self._uia.set_value(box, new):
+            return failed("File Explorer did not take the new name")
+        self._inputs.press(parse("enter"), windows.foreground(self._own_pids), since)
+        outcome = self._verify(seen, goal, before, None)
+        return Outcome("ok", f'renamed to "{clean(new)}"') if outcome.status == "ok" else outcome
+
+    def _type_sum(self, text: str, window: Window, seen: Snapshot, goal: str) -> Outcome:
+        """Type into a calculator. It has no text field but takes keys, which beats hunting for twelve buttons."""
+        text = re.sub(r"\s", "", text).translate(str.maketrans("×x÷:−", "**//-"))
+        if not re.fullmatch(r"[\d.,+\-*/()%=]+", text):
+            return failed("a calculator only takes numbers and + - * / =")
+        if not re.search(r"\d[^\d.,]+\d", text):
+            return failed('use write once with the whole sum as text, for example text="7*8="')
+        since = self._ready(window)
+        before = self._pixels(window)
+        hwnd = windows.foreground(self._own_pids)
+        self._inputs.press(parse("esc"), hwnd, since)  # clears what earlier keys left behind
+        self._inputs.type_text(text if text.endswith("=") else f"{text}=", hwnd, since)
+        return self._verify(seen, goal, before, None)
+
+    def _type_into(self, element: Element, window: Window, text: str, mode: str, since: float) -> None:
+        self._uia.focus(element)
+        if not self._uia.has_focus(element):
+            if element.type == "Document" and window.exe.casefold() in OUTWARD:
+                raise InputError("this page does not take text itself; choose one of its text fields")
+            self._click_at(element, window, "left", since)
+            if not self._uia.has_focus(element):
+                raise InputError(f"{element.label()} did not take the keyboard")
+        hwnd = windows.foreground(self._own_pids)
+        if element.value.strip():
+            # Replacing selects everything first; adding goes to the very end.
+            self._inputs.press(parse("ctrl+a" if mode == "replace" else "ctrl+end"), hwnd, since)
+        self._inputs.type_text(text, hwnd, since)
+
+    def _written(self, chosen: Element, text: str, kept: str) -> Outcome:
+        """Read the field back and compare it with what should be there."""
+
+        def squeeze(value: str) -> str:
+            return re.sub(r"\s+", "", value).casefold()
+
+        content = ""
+        for _ in range(10):
+            self._guard.check_running()
+            content = self._uia.live(chosen).value
+            if squeeze(text) in squeeze(content) and squeeze(kept) in squeeze(content):
+                return Outcome("ok", f'the field now contains "{clean(show_breaks(content), 200)}"')
+            time.sleep(0.08)
+        if not content:
+            return Outcome("unverified", "typed, but this app does not let me read the field back")
+        return failed(f'the field contains "{clean(show_breaks(content), 200)}" instead')
+
+    def _do_press(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        try:
+            chord = parse(call.args["keys"])
+        except UnknownKeyError as exc:
+            if window.exe.casefold() in CALCULATORS:
+                return self._type_sum(call.args["keys"], window, seen, goal)
+            return failed(str(exc))
+        since = self._ready(window)
+        focused = self._uia.focused()
+        verdict = self._policy.press(chord, focused, window)
+        if stop := self._approve(verdict, focused.rect if focused else None):
+            return stop
+        if verdict is not RUN:
+            self._require_same_window(window)
+            since = self._ready(window)
+            now = self._uia.focused()
+            if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
+                raise NeedsFreshLookError("the keyboard focus changed before I could act")
+        before = self._pixels(window)
+        self._inputs.press(chord, windows.foreground(self._own_pids), since)
+        outcome = self._verify(seen, goal, before, focused)
+        if outcome.status == "failed" and str(chord) in {"ctrl+s", "ctrl+c"}:
+            return Outcome("unverified", "pressed; saving and copying often change nothing visible")
+        if outcome.status == "failed" and self._policy.user_named(str(chord).replace("+", " ")):
+            return Outcome(
+                "unverified", "pressed once as asked; the app shows no visible reaction, which can be normal"
+            )
+        return outcome
+
+    def _do_scroll(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        since = self._ready(window)
+        layout = screens.read_layout()
+        point = layout.click_point(windows.rect_of(window.hwnd))
+        if point is None:
+            return failed("the window is not visible")
+        self._require_hit(point, window)
+        before = self._pixels(window)
+        direction = call.args["direction"]
+        notches = SCROLL_ALL_NOTCHES if direction in {"top", "bottom"} else SCROLL_NOTCHES
+        self._inputs.wheel(point, notches if direction in {"up", "top"} else -notches, layout, since)
+        outcome = self._verify(seen, goal, before, None)
+        return (
+            Outcome("ok", "the content moved")
+            if outcome.status == "ok"
+            else failed("nothing moved; this may be the end")
+        )
+
+    def _do_switch_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = seen.windows[call.args["window"] - 1]
+        if window.hwnd not in self._visited and not self._is_meant(window, seen):
+            return failed(f'the user did not mention "{clean(window.title)}"')
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if not windows.focus(window.hwnd):
+            return failed(f'"{clean(window.title)}" did not come to the front')
+        self._target = window.hwnd
+        return Outcome("ok", f'"{clean(window.title)}" is now active')
+
+    def _do_move_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = seen.windows[call.args["window"] - 1]
+        layout = screens.read_layout()
+        monitor = layout.find(call.args["screen"])
+        if monitor is None:
+            return failed("there is no such screen")
+        if not self._is_meant(window, seen):
+            return failed(f'the user did not mention "{clean(window.title)}"; open or choose the right window first')
+        if layout.monitor_of(window.rect) == monitor and not window.minimized:
+            return Outcome("ok", f"the window is already on {layout.name_of(monitor)}")
+        if window.hwnd in self._moved:
+            # After "put it on the other screen", the first screen is the other one, and a small model moves it back.
+            return Outcome("ok", "it was moved already; use done if nothing else is missing")
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if not windows.move_to(window.hwnd, monitor, layout):
+            return failed("the window did not move")
+        windows.focus(window.hwnd)
+        self._target = window.hwnd
+        self._moved.add(window.hwnd)
+        return Outcome("ok", f"the window is now on {layout.name_of(monitor)}")
+
+    def _do_arrange_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window, how = seen.windows[call.args["window"] - 1], call.args["how"]
+        if not self._is_meant(window, seen):
+            return failed(f'the user did not mention "{clean(window.title)}"')
+        if stop := self._approve(self._policy.arrange(window)):
+            return stop
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if not windows.arrange(window.hwnd, how, screens.read_layout()):
+            if how == "close":
+                windows.focus(window.hwnd)
+                return Outcome("unverified", "it did not close yet; it may be asking about unsaved changes")
+            return failed("the window did not change")
+        return Outcome(
+            "ok", {"close": "the window is closed", "minimize": "the window is minimized"}.get(how, f"done: {how}")
+        )
+
+    def _is_meant(self, window: Window, seen: Snapshot) -> bool:
+        """Return whether rearranging ``window`` can be what the user wants.
+
+        True for windows this task opened and windows the user named. The active window counts only when the user
+        names no app at all, as in "put this on the other screen".
+        """
+        if window.hwnd in self._opened or self._policy.user_means(window):
+            return True
+        is_active = seen.active is not None and seen.active.hwnd == window.hwnd
+        return is_active and not any(self._policy.user_means(w) for w in seen.windows) and not self._names_an_app()
+
+    def _names_an_app(self) -> bool:
+        return any(self._policy.user_named(app.name) for app in self._installed)
+
+    def _do_open_app(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        wanted = call.args["name"]
+        app = apps.match(wanted, self._installed)
+        if app is None:
+            return failed(f'no installed app matches "{clean(wanted)}"')
+        if stop := self._approve(self._policy.open_app(app.name, app.target)):
+            return stop
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        return self._start(lambda: apps.launch(app), app.name)
+
+    def _do_open_url(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        url = call.args["url"].strip()
+        if "://" not in url and not re.match(r"^[a-z][a-z0-9+.-]*:(?!\d)", url, re.IGNORECASE):
+            url = f"https://{url}"
+        if stop := self._approve(self._policy.open_url(url)):
+            return stop
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        return self._start(lambda: apps.open_url(url), "the browser")
+
+    def _start(self, launch: Callable[[], None], name: str) -> Outcome:
+        """Launch something and wait for its window, new or brought to the front."""
+        before = {w.hwnd: w.title for w in windows.list_windows(self._own_pids)}
+        front = windows.foreground(self._own_pids)
+        try:
+            launch()
+        except (OSError, ValueError) as exc:
+            log.info("launch failed: %s", type(exc).__name__)
+            return failed(f"Windows could not start {clean(name)}")
+        deadline = time.perf_counter() + APP_START_S
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(0.1)
+            listed = windows.list_windows(self._own_pids)
+            new = [w for w in listed if w.hwnd not in before and w.rect.area > 0]
+            now_front = windows.foreground(self._own_pids)
+            hit = (
+                new[0]
+                if new
+                else next(
+                    (
+                        w
+                        for w in listed
+                        if w.hwnd == now_front and (now_front != front or before.get(w.hwnd) != w.title)
+                    ),
+                    None,
+                )
+            )
+            if hit:
+                self._target = hit.hwnd
+                self._opened.add(hit.hwnd)
+                windows.focus(hit.hwnd)
+                layout = screens.read_layout()
+                monitor = layout.monitor_of(windows.rect_of(hit.hwnd))
+                where = f" on {layout.name_of(monitor)}" if monitor else ""
+                verb = "opened" if new else "is now active"
+                return Outcome("ok", f'window "{clean(win_title(hit.hwnd))}" {verb}{where}')
+        return Outcome("unverified", f"asked Windows to start {clean(name)}, but no window appeared yet")
+
+    def _do_look(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        if self._grounder is None:
+            return failed("the vision model is off because GPU memory is short")
+        region = self._visible_region(seen)
+        mask = self._sensitive_rects(seen)
+        try:
+            return Outcome(
+                "ok",
+                f'"{clean(self._grounder.describe(region, call.args["question"], readable_text(seen), mask), 500)}"',
+            )
+        except GrounderError as exc:
+            return failed(str(exc))
+
+    def _sensitive_rects(self, seen: Snapshot) -> list[Rect]:
+        return [w.rect for w in seen.windows if not w.minimized and self._policy.is_sensitive(w)]
+
+    def _visible_region(self, seen: Snapshot) -> Rect:
+        """Return the active window's part of its monitor, or the main monitor when no window is active."""
+        if seen.active is None:
+            return seen.layout.main.rect
+        rect = windows.rect_of(seen.active.hwnd)
+        monitor = seen.layout.monitor_of(rect)
+        return monitor.rect.intersect(rect) if monitor else seen.layout.main.rect
+
+    def _canvas_rect(self, seen: Snapshot, window: Window) -> Rect:
+        region = self._visible_region(seen)
+        top_limit = region.top + int(region.height * 0.42)
+        ribbon = [
+            e.rect.bottom
+            for e in seen.elements
+            if not e.offscreen
+            and e.type in {"Button", "TabItem", "MenuItem", "ComboBox", "SplitButton", "RadioButton"}
+            and region.top <= e.rect.bottom <= top_limit
+        ]
+        ribbon_bottom = max(ribbon) + 8 if ribbon else None
+        img = screens.mask_rects(screens.capture(region), region, self._sensitive_rects(seen))
+        return screens.find_canvas(img, region, ribbon_bottom)
+
+    def _resolve_spot(self, spec: str, seen: Snapshot, region: Rect, mask: list[Rect]) -> Point:
+        if coords := re.fullmatch(r"\s*(\d{1,4})\s*,\s*(\d{1,4})\s*", spec):
+            nx = min(max(int(coords[1]), 0), 1000)
+            ny = min(max(int(coords[2]), 0), 1000)
+            return Point(
+                min(region.left + round((nx / 1000.0) * max(1, region.width - 1)), region.right - 1),
+                min(region.top + round((ny / 1000.0) * max(1, region.height - 1)), region.bottom - 1),
+            )
+        needle = clean(spec).casefold()
+        for element in seen.elements:
+            same_key = element.key() == spec
+            same_name = bool(needle) and clean(element.name).casefold() == needle
+            if not element.offscreen and (same_key or same_name):
+                return element.rect.center
+        if self._grounder is None:
+            raise InputError("the vision model is off; use 0..1000 'x,y' coordinates or a listed element")
+        try:
+            return self._grounder.find(region, spec, mask)
+        except GrounderError as exc:
+            raise InputError(str(exc)) from exc
+
+    def _do_draw(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        if stop := self._approve(self._policy.draw(window)):
+            return stop
+        since = self._ready(window)
+        canvas = self._canvas_rect(seen, window)
+        try:
+            strokes = parse_shapes(call.args["shapes"], canvas)
+        except DrawSpecError as exc:
+            return failed(str(exc))
+        self._ui.highlight(canvas)
+        for stroke in strokes:
+            self._require_free_path(stroke, window)
+        # Only where something is drawn: against the whole sheet, a small thin shape would count as no change at all.
+        touched = bounds_of(strokes, canvas)
+        canvas_before = screens.capture(touched)
+        layout = screens.read_layout()
+        for stroke in strokes:
+            self._require_free_path(stroke, window)
+            self._inputs.draw_path(stroke, layout, since)
+        if screens.changed_fraction(canvas_before, screens.capture(touched)) > CANVAS_CHANGED:
+            return Outcome("ok", f"drew {len(strokes)} stroke(s) on the canvas")
+        # A change elsewhere in the window is no proof: white lines on a white sheet once passed for a finished house.
+        return failed(
+            "nothing changed on the canvas; select a drawing tool such as Brush or Pencil and a colour that shows"
+        )
+
+    def _do_drag(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        start_spec, end_spec = call.args["start"], call.args["end"]
+        verdict = self._policy.drag(start_spec, end_spec, window)
+        if stop := self._approve(verdict):
+            return stop
+        if verdict is not RUN:
+            self._require_same_window(window)
+        since = self._ready(window)
+        region = self._visible_region(seen)
+        mask = self._sensitive_rects(seen)
+        start_pt = self._resolve_spot(start_spec, seen, region, mask)
+        end_pt = self._resolve_spot(end_spec, seen, region, mask)
+        self._ui.highlight(
+            Rect(
+                min(start_pt.x, end_pt.x),
+                min(start_pt.y, end_pt.y),
+                max(start_pt.x, end_pt.x) + 1,
+                max(start_pt.y, end_pt.y) + 1,
+            )
+        )
+        self._require_hit(start_pt, window)
+        before = self._pixels(window)
+        end_around = region.around(end_pt, SPOT_PX, SPOT_PX)
+        end_before = screens.capture(end_around)
+        self._inputs.drag(start_pt, end_pt, seen.layout, since)
+        outcome = self._verify(seen, goal, before, None)
+        if outcome.status == "failed" and (
+            screens.changed_fraction(end_before, screens.capture(end_around)) > SPOT_CHANGED
+        ):
+            return Outcome("ok", "dragged and the screen changed")
+        return outcome
+
+    def _do_annotate(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        if stop := self._approve(self._policy.annotate(seen.active)):
+            return stop
+        target, style, label = call.args["target"], call.args["style"], call.args["label"]
+        rect: Rect | None = None
+        needle = clean(target).casefold()
+        for element in seen.elements:
+            if not element.offscreen and (
+                element.key() == target or (needle and needle in clean(element.name).casefold())
+            ):
+                rect = element.rect
+                break
+        if rect is None:
+            if self._grounder is None:
+                return failed("the vision model is off because GPU memory is short")
+            region = self._visible_region(seen)
+            try:
+                point = self._grounder.find(region, target, self._sensitive_rects(seen))
+            except GrounderError as exc:
+                return failed(str(exc))
+            rect = region.around(point, 72, 72)
+        self._ui.annotate(rect, style, label)
+        return Outcome("ok", f'highlighted "{clean(label, 60)}" on screen')
+
+    def _do_clear_annotations(self, _call: Call, _seen: Snapshot, _goal: str) -> Outcome:
+        self._ui.clear_annotations()
+        return Outcome("ok", "cleared screen annotations")
+
+    def _do_wait(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
+        seconds = int(call.args["seconds"])
+        deadline = time.perf_counter() + seconds
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(min(0.05, max(0.0, deadline - time.perf_counter())))
+        return Outcome("ok", f"waited {seconds} s")
+
+    def _do_remember(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
+        if self._memory is None:
+            return failed("memory is unavailable")
+        note = call.args["note"]
+        if stop := self._approve(self._policy.remember(note)):
+            return stop
+        try:
+            saved = self._memory.add(note)
+        except ValueError as exc:
+            return failed(str(exc))
+        return Outcome("ok", f'remembered "{saved}"')
+
+    def _do_click_by_sight(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        if self._grounder is None:
+            return failed("the vision model is off because GPU memory is short")
+        window = self._active(seen)
+        what = call.args["what"]
+        since = self._ready(window)
+        region = self._visible_region(seen)
+        mask = self._sensitive_rects(seen)
+        try:
+            point = self._grounder.find(region, what, mask)
+        except GrounderError as exc:
+            return failed(str(exc))
+        crop = screens.marked_crop(point, region, mask=mask)
+        if self._decider is not None:
+            try:
+                if self._decider.matches(what, screens.to_jpeg(screens.enlarged(crop))) < MATCH_MIN:
+                    return failed(f'I could not find "{clean(what)}" on the screen')
+            except DeciderError as exc:
+                log.info("no second opinion: %s", exc)
+        element = self._uia.at_point(point, window.hwnd)
+        spot = Rect(point.x - 20, point.y - 20, point.x + 20, point.y + 20)
+        self._ui.highlight(spot)
+        verdict = self._policy.click_by_sight(what, element, window)
+        if stop := self._approve(verdict, spot, crop):
+            return stop
+        if verdict is not RUN:
+            self._require_same_window(window)
+            since = self._ready(window)
+            if screens.changed_fraction(crop, screens.marked_crop(point, region, mask=mask)) > 0.05:
+                raise NeedsFreshLookError("the screen changed before I could act")
+        before = self._pixels(window)
+        around = region.around(point, SPOT_PX, SPOT_PX)
+        spot_before = screens.capture(around)
+        self._require_hit(point, window)
+        self._inputs.click(point, "left", seen.layout, since)
+        outcome = self._verify(seen, goal, before, None)
+        # Picking a shape may only draw a thin frame around it, which is nothing compared with the whole window.
+        if outcome.status == "failed" and screens.changed_fraction(spot_before, screens.capture(around)) > SPOT_CHANGED:
+            return Outcome("ok", "the picture changed at that spot")
+        return outcome
+
+    # --- verifying ---------------------------------------------------------------------------------------------------
+
+    def _pixels(self, window: Window) -> tuple[Rect, Any]:
+        rect = windows.rect_of(window.hwnd)
+        monitor = screens.read_layout().monitor_of(rect)
+        region = monitor.rect.intersect(rect) if monitor else Rect(0, 0, 1, 1)
+        return region, screens.capture(region)
+
+    def _verify(self, seen: Snapshot, goal: str, pixels: tuple[Rect, Any], element: Element | None) -> Outcome:
+        """Compare the desktop with ``seen`` and describe the difference."""
+        now = self._settled(goal, seen, self._settle_wait)
+        difference = describe_change(seen, now, element)
+        if difference:
+            return Outcome("ok", difference)
+        region, before = pixels
+        # Canvas-like apps change only their picture. A blinking cursor is far below this threshold.
+        if screens.changed_fraction(before, screens.capture(region)) > PIXELS_CHANGED:
+            return Outcome("ok", "the picture in the window changed")
+        return failed("nothing changed")
+
+
+def bounds_of(strokes: list[list[Point]], canvas: Rect, margin: int = 12) -> Rect:
+    """Return the part of ``canvas`` that ``strokes`` run through, with room for the width of the line."""
+    xs = [point.x for stroke in strokes for point in stroke]
+    ys = [point.y for stroke in strokes for point in stroke]
+    return canvas.intersect(Rect(min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin))
+
+
+def can_set_directly(element: Element, outward: bool, mode: str) -> bool:
+    """Return whether replacing a field's whole content is safe and gives the same result as typing.
+
+    Setting is instant and exact. It is not used to add to something we may not have read completely, or to a rich
+    text such as a half-written mail, where it would drop formatting and quoted replies.
+    """
+    if mode == "replace" or not element.value.strip():
+        return True
+    return len(element.value) < MAX_VALUE and not (outward and element.multiline)
+
+
+def with_extension(new: str, old: str) -> str:
+    """Keep the file type when the user only said a new name: "bill" for "invoice.txt" becomes "bill.txt"."""
+    ending = re.search(r"\.[A-Za-z0-9]{1,5}$", old)
+    return new + ending[0] if ending and not re.search(r"\.[A-Za-z0-9]{1,5}$", new) else new
+
+
+def is_rename_box(element: Element, window: Window) -> bool:
+    """Return whether this is the small field in which File Explorer lets the user name a file or folder."""
+    is_bar = bool(words(element.name) & {"address", "search", "filter"})
+    return window.exe.casefold() == "explorer.exe" and element.type == "Edit" and element.focused and not is_bar
+
+
+def readable_text(seen: Snapshot, limit: int = 4000) -> str:
+    """Collect the text of the visible controls, longest contents cut first, for a question about the window."""
+    lines = []
+    for element in seen.elements:
+        if not element.offscreen:
+            value = clean(show_breaks(element.value), 1500)
+            lines.append(f"{clean(element.name)}: {value}" if value else clean(element.name))
+    return "\n".join(line for line in lines if line.strip())[:limit]
+
+
+def win_title(hwnd: int) -> str:
+    """Return a window's current title."""
+    return windows.describe(hwnd).title
+
+
+def describe_change(before: Snapshot, after: Snapshot, element: Element | None) -> str:
+    """Say in a few words what is different, most telling difference first; empty if nothing is."""
+    old = {w.hwnd: w for w in before.windows}
+    new = {w.hwnd: w for w in after.windows}
+    if opened := [w for h, w in new.items() if h not in old]:
+        return f'window "{clean(opened[0].title)}" opened'
+    if element is not None and after.active and before.active and after.active.hwnd == before.active.hwnd:
+        same = [e for e in after.elements if e.type == element.type and e.runtime_id == element.runtime_id]
+        if same and (change := _element_change(element, same[0])):
+            return change
+    if closed := [w for h, w in old.items() if h not in new]:
+        return f'window "{clean(closed[0].title)}" closed'
+    if after.active and (before.active is None or after.active.hwnd != before.active.hwnd):
+        return f'"{clean(after.active.title)}" is now active'
+    if before.active and after.active and before.active.title != after.active.title:
+        return f'the window title is now "{clean(after.active.title)}"'
+    popup_before = {e.label() for e in before.elements if e.in_popup}
+    if popup := [e for e in after.elements if e.in_popup and e.label() not in popup_before]:
+        return f"a menu or dialog opened with {', '.join(e.label() for e in popup[:4])}"
+    labels = {e.label() for e in before.elements}
+    if added := [e for e in after.elements if e.label() not in labels and not e.offscreen]:
+        return f"new on screen: {', '.join(e.label() for e in added[:4])}"
+    if before.signature() != after.signature():
+        return "the screen changed"
+    return ""
+
+
+def _element_change(old: Element, new: Element) -> str:
+    if old.name != new.name:
+        return f'it now says "{clean(new.name)}"'
+    if old.on != new.on and new.on is not None:
+        return f"it is now {'on' if new.on else 'off'}"
+    if old.selected != new.selected and new.selected:
+        return "it is now selected"
+    if old.expanded != new.expanded and new.expanded is not None:
+        return f"it is now {'open' if new.expanded else 'closed'}"
+    if old.value != new.value:
+        return f'it now contains "{clean(show_breaks(new.value), 200)}"'
+    return ""

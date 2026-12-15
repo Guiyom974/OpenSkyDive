@@ -1,0 +1,241 @@
+"""Plain descriptions of windows, elements and the whole desktop at one moment. No Windows calls.
+
+Everything here that came from a window title or element is untrusted text. :func:`clean` is the only way it may reach
+a model prompt, a confirmation or speech.
+"""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+from openskydive.geometry import Layout, Rect
+
+MAX_NAME = 80
+MAX_ELEMENTS = 60
+# Names the planner has to write out itself are kept shorter, for speed.
+MAX_KEY = 48
+
+# Types a person acts on. Others are listed only when they carry text that answers a question (see rank()).
+ACTIONABLE = frozenset(
+    "Button CheckBox ComboBox Document Edit Hyperlink ListItem MenuItem RadioButton Slider Spinner SplitButton TabItem "
+    "TreeItem DataItem".split()
+)
+
+
+def clean(text: str, limit: int = MAX_NAME) -> str:
+    """Make untrusted screen text safe to place in a prompt or a message.
+
+    Removes control, zero-width and direction-changing characters, breaks chat-template markers such as ``<|im_end|>``,
+    folds whitespace, replaces double quotes (which delimit names in prompts) and shortens the result.
+    """
+    text = "".join(" " if c in "\r\n\t" else c for c in text if c in "\r\n\t" or unicodedata.category(c)[0] != "C")
+    text = re.sub(r"<\s*\|+|\|+\s*>|</?\s*(?:s|think|tool_call|im_start|im_end)\s*>", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip().replace('"', "'")
+    return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
+
+
+def show_breaks(text: str) -> str:
+    """Write line breaks as ``\\n``, so a one-line description still tells a list from a sentence."""
+    return re.sub(r"\r\n|\r|\n", r"\\n", text.strip())
+
+
+@dataclass(frozen=True)
+class Window:
+    """A top-level window."""
+
+    hwnd: int
+    title: str
+    exe: str
+    pid: int
+    rect: Rect
+    class_name: str = ""
+    minimized: bool = False
+    maximized: bool = False
+    # Windows does not let a normal process send input to a window that runs as administrator.
+    elevated: bool = False
+
+
+@dataclass(frozen=True)
+class Element:
+    """One control inside a window, as UI Automation reports it."""
+
+    id: int
+    type: str
+    name: str
+    rect: Rect
+    hwnd: int
+    value: str = ""
+    runtime_id: tuple[int, ...] = ()
+    on: bool | None = None
+    selected: bool | None = None
+    expanded: bool | None = None
+    focused: bool = False
+    password: bool = False
+    multiline: bool = False
+    in_popup: bool = False
+    # Exists further up or down the page or list; it must be scrolled into view before use.
+    offscreen: bool = False
+    patterns: frozenset[str] = field(default_factory=frozenset)
+
+    def label(self) -> str:
+        """Return type and name, for example ``Button "Save"``."""
+        return f'{self.type} "{clean(self.name)}"'
+
+    def key(self) -> str:
+        """Return how the planner refers to this element, spelled exactly as :meth:`line` starts."""
+        return element_key(self.type, self.name, self.id)
+
+    @property
+    def takes_text(self) -> bool:
+        """Whether text can be put into this element."""
+        return self.type in {"Edit", "Document", "ComboBox", "Spinner"} and not self.password
+
+    def line(self) -> str:
+        """Describe the element in one line for the planner, including the state that matters for choosing."""
+        parts = [self.key()]
+        if self.type in {"Edit", "Document", "ComboBox", "Slider", "Spinner", "DataItem"} and not self.password:
+            # Documents show a little more, because their content is usually what the request is about.
+            parts.append(f'value="{clean(show_breaks(self.value), 300 if self.type == "Document" else MAX_NAME)}"')
+        if self.on is not None:
+            parts.append("on" if self.on else "off")
+        if self.selected:
+            parts.append("selected")
+        if self.expanded:
+            parts.append("expanded")
+        if self.focused:
+            parts.append("focused")
+        if self.offscreen:
+            parts.append("further down or up, can be used directly")
+        return " ".join(parts)
+
+    def same_as(self, other: Element) -> bool:
+        """Return whether ``other`` is still the control that was chosen, judged by what a person would notice."""
+        return (self.type, clean(self.name), self.hwnd) == (other.type, clean(other.name), other.hwnd)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """The desktop as the planner is told about it."""
+
+    layout: Layout
+    windows: tuple[Window, ...]
+    active: Window | None
+    elements: tuple[Element, ...]
+    # How many elements exist in total; more than len(elements) when the list was cut.
+    total: int = 0
+
+    def element(self, number: int) -> Element | None:
+        """Return the listed element with this number."""
+        return next((e for e in self.elements if e.id == number), None)
+
+    @property
+    def focused(self) -> Element | None:
+        """The element that has the keyboard, if it is known."""
+        return next((e for e in self.elements if e.focused), None)
+
+    def screen_name(self, window: Window) -> str:
+        """Return the name of the monitor showing most of ``window``."""
+        monitor = self.layout.monitor_of(window.rect)
+        return self.layout.name_of(monitor) if monitor else "no screen"
+
+    def window_lines(self) -> list[str]:
+        """Describe the open windows for the planner; the active one carries a star."""
+        return [
+            f'w{i}{"*" if self.active and w.hwnd == self.active.hwnd else ""} "{clean(w.title)}" '
+            + ("minimized" if w.minimized else f"on {self.screen_name(w)}")
+            for i, w in enumerate(self.windows, 1)
+        ]
+
+    def reachable(self) -> tuple[Element, ...]:
+        """Return the elements that can be used now: while a menu is open, only its entries."""
+        menu = tuple(e for e in self.elements if e.in_popup)
+        return menu if any(e.type == "MenuItem" for e in menu) else self.elements
+
+    def window_keys(self) -> dict[str, int]:
+        """Map how the planner refers to each window to its number."""
+        return {window_key(w.title, i): i for i, w in enumerate(self.windows, 1)}
+
+    def element_lines(self) -> list[str]:
+        """Describe the listed elements for the planner."""
+        shown = self.reachable()
+        lines = [e.line() for e in shown]
+        if shown != self.elements:
+            lines.append("(a menu is open and covers the rest; press esc to close it)")
+        elif self.total > len(self.elements):
+            lines.append(f"({len(self.elements)} of {self.total} elements shown; scroll for others)")
+        return lines
+
+    def signature(self) -> int:
+        """Return a number that changes when something a person would notice changes."""
+        return hash(
+            (
+                self.active.hwnd if self.active else 0,
+                tuple((w.hwnd, w.title, w.rect, w.minimized) for w in self.windows),
+                tuple(
+                    (e.type, e.name, e.value, e.on, e.selected, e.expanded, e.rect)
+                    for e in self.elements
+                    if not e.offscreen
+                ),
+            )
+        )
+
+
+def element_key(kind: str, name: str, number: int) -> str:
+    """Return how the planner refers to an element, for example ``Button "Save" [12]``."""
+    return f'{kind} "{clean(name, MAX_KEY)}" [{number}]'
+
+
+def window_key(title: str, number: int) -> str:
+    """Return how the planner refers to a window: app first, because a long title would be cut before its app."""
+    rest, dash, app = clean(title, 200).replace("—", "-").rpartition(" - ")
+    return f"{clean(app, 24)}: {clean(rest, 24)} [{number}]" if dash else f"{clean(title, MAX_KEY)} [{number}]"
+
+
+# Speech delivers numbers as words, while labels show digits. "One" is left out: it mostly stands for a thing
+# ("that one"), and taking it for a 1 would count controls as named that the user did not mean.
+_NUMBERS = {
+    "two": "2", "three": "3", "four": "4", "five": "5", "six": "6", "seven": "7",
+    "eight": "8", "nine": "9", "ten": "10", "eleven": "11", "twelve": "12",
+}  # fmt: skip
+
+
+def words(text: str) -> set[str]:
+    """Split ``text`` into lower-case words for matching, with small numbers as digits."""
+    return {_NUMBERS.get(word, word) for word in re.findall(r"\w+", text.casefold())}
+
+
+# Words of a request that say nothing about which control is meant.
+_COMMON = frozenset(
+    "the and for with that this from into then add put set open close click press push tap select choose type write "
+    "enter make turn switch move scroll show tell what does say please all one its his her their you can".split()
+)
+
+
+def unseen(goal: str, visible: list[Element], hidden: list[Element], limit: int = 5) -> list[Element]:
+    """Pick controls scrolled out of view whose names carry words of ``goal`` that nothing visible carries."""
+    missing = {w for w in words(goal) if len(w) > 2 or w.isdigit()} - _COMMON
+    for element in visible:
+        missing -= words(element.name)
+    scored = [(len(missing & words(e.name)) / (1 + len(words(e.name))), i) for i, e in enumerate(hidden)]
+    best = sorted((item for item in scored if item[0] > 0), key=lambda item: (-item[0], item[1]))[:limit]
+    return [hidden[i] for _, i in best]
+
+
+def rank(elements: list[Element], goal: str, limit: int = MAX_ELEMENTS) -> list[Element]:
+    """Pick the elements worth showing and number them in reading order.
+
+    The planner cannot choose what it does not see, so whatever the goal mentions, the focused element and everything
+    in an open menu or dialog always come before the rest.
+    """
+    wanted = {w for w in words(goal) if len(w) > 2 or w.isdigit()}
+
+    def score(element: Element) -> int:
+        points = 8 * element.in_popup + 8 * element.focused
+        points += 5 * len(wanted & words(element.name)) + 2 * (element.type in ACTIONABLE)
+        points += 3 * (element.type in {"Edit", "Document"}) + bool(element.name)
+        return points
+
+    chosen = sorted(range(len(elements)), key=lambda i: (-score(elements[i]), i))[:limit]
+    return [elements[i] for i in sorted(chosen)]

@@ -1,0 +1,57 @@
+"""HTTP client that can only talk to this machine.
+
+Every model call goes through :func:`local_client`. The transport rejects any address that is not loopback, so a
+wrong setting or a redirect cannot send screen content elsewhere.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+
+import httpx
+
+
+class NonLocalAddressError(RuntimeError):
+    """Raised when something tries to contact an address that is not loopback."""
+
+
+def is_loopback(host: str) -> bool:
+    """Return whether ``host`` is a literal loopback IP address.
+
+    Names such as ``localhost`` are refused on purpose: the hosts file or DNS decides where they point.
+    """
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+class LoopbackTransport(httpx.HTTPTransport):
+    """HTTP transport that refuses every non-loopback destination before opening a socket."""
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        """Send ``request`` only if its host is loopback.
+
+        Raises:
+            NonLocalAddressError: if the destination is not a loopback IP address.
+        """
+        if not is_loopback(request.url.host):
+            raise NonLocalAddressError(f"refused non-local address {request.url.host!r}")
+        return super().handle_request(request)
+
+
+def local_client(base_url: str, api_key: str = "", timeout: float = 30.0) -> httpx.Client:
+    """Create a reusable client for one local model server.
+
+    One client is kept per server because building a client costs about 450 ms on Windows. Environment proxies are
+    ignored: a proxy would be a way out of the machine.
+    """
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return httpx.Client(
+        base_url=base_url,
+        headers=headers,
+        timeout=timeout,
+        transport=LoopbackTransport(),
+        trust_env=False,
+        follow_redirects=False,
+    )
