@@ -134,7 +134,8 @@ class Inputs:
         try:
             for start, end in zip(points, points[1:], strict=False):
                 dist = math.hypot(end.x - start.x, end.y - start.y)
-                steps = max(4, min(80, math.ceil(dist / self._drag_step_px)))
+                # A lone drag needs a few moves to be recognised as one; a curve already consists of many short pieces.
+                steps = max(4 if len(points) <= 5 else 1, min(80, math.ceil(dist / self._drag_step_px)))
                 for index in range(1, steps + 1):
                     px = round(start.x + (end.x - start.x) * (index / steps))
                     py = round(start.y + (end.y - start.y) * (index / steps))

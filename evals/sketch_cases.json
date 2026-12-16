@@ -1,0 +1,433 @@
+{
+ "dev": [
+  {
+   "request": "a sailboat on the water",
+   "want": {
+    "sailboat": 1
+   }
+  },
+  {
+   "request": "a house",
+   "want": {
+    "house": 1
+   }
+  },
+  {
+   "request": "a house with a door, two windows and a sun in the sky",
+   "want": {
+    "house": 1,
+    "sun": 1
+   },
+   "parts": {
+    "door": 1,
+    "window": 2
+   }
+  },
+  {
+   "request": "a cat",
+   "want": {
+    "cat": 1
+   }
+  },
+  {
+   "request": "a tree next to a house with a chimney",
+   "want": {
+    "house": 1,
+    "tree": 1
+   },
+   "parts": {
+    "chimney": 1
+   }
+  },
+  {
+   "request": "three birds flying over a mountain",
+   "want": {
+    "mountain": 1,
+    "bird": 3
+   }
+  },
+  {
+   "request": "a red car on a road",
+   "want": {
+    "car": 1
+   }
+  },
+  {
+   "request": "a snowman wearing a hat",
+   "want": {
+    "snowman": 1
+   },
+   "parts": {
+    "hat": 1
+   }
+  },
+  {
+   "request": "a fish swimming under a boat",
+   "want": {
+    "sailboat": 1,
+    "fish": 1
+   }
+  },
+  {
+   "request": "a big heart",
+   "want": {
+    "heart": 1
+   }
+  },
+  {
+   "request": "a man and a dog in the park with a tree",
+   "want": {
+    "person": 1,
+    "dog": 1,
+    "tree": 1
+   }
+  },
+  {
+   "request": "a rocket flying to the moon",
+   "want": {
+    "rocket": 1,
+    "moon": 1
+   }
+  }
+ ],
+ "new": [
+  {
+   "request": "two sailboats and a lighthouse",
+   "want": {
+    "sailboat": 2,
+    "lighthouse": 1
+   }
+  },
+  {
+   "request": "a smiley face",
+   "want": {
+    "smiley face": 1
+   }
+  },
+  {
+   "request": "a castle with a flag",
+   "want": {
+    "castle": 1
+   },
+   "parts": {
+    "flag": 1
+   }
+  },
+  {
+   "request": "an elephant under a rainbow",
+   "want": {
+    "elephant": 1,
+    "rainbow": 1
+   }
+  },
+  {
+   "request": "five flowers in a garden with a butterfly",
+   "want": {
+    "flower": 5,
+    "butterfly": 1
+   }
+  },
+  {
+   "request": "a yellow school bus",
+   "want": {
+    "school bus": 1
+   }
+  },
+  {
+   "request": "a bicycle leaning next to a bench",
+   "want": {
+    "bicycle": 1,
+    "bench": 1
+   }
+  },
+  {
+   "request": "a palm tree on the left and a tent on the right, with the sun",
+   "want": {
+    "palm tree": 1,
+    "tent": 1,
+    "sun": 1
+   }
+  },
+  {
+   "request": "a house with four windows and one door",
+   "want": {
+    "house": 1
+   },
+   "parts": {
+    "door": 1,
+    "window": 4
+   }
+  },
+  {
+   "request": "a whale in the ocean",
+   "want": {
+    "whale": 1
+   }
+  },
+  {
+   "request": "an astronaut",
+   "want": {
+    "astronaut": 1
+   }
+  },
+  {
+   "request": "a birthday cake and three balloons",
+   "want": {
+    "cake": 1,
+    "balloon": 3
+   }
+  }
+ ],
+ "final": [
+  {
+   "request": "a dog next to a campfire",
+   "want": {
+    "dog": 1,
+    "campfire": 1
+   }
+  },
+  {
+   "request": "a guitar",
+   "want": {
+    "guitar": 1
+   }
+  },
+  {
+   "request": "two cats and a fish bowl",
+   "want": {
+    "cat": 2,
+    "fish bowl": 1
+   }
+  },
+  {
+   "request": "a train under a cloud",
+   "want": {
+    "train": 1,
+    "cloud": 1
+   }
+  },
+  {
+   "request": "a submarine and three fish",
+   "want": {
+    "submarine": 1,
+    "fish": 3
+   }
+  },
+  {
+   "request": "a pizza",
+   "want": {
+    "pizza": 1
+   }
+  },
+  {
+   "request": "an owl in a tree at night with the moon",
+   "want": {
+    "owl": 1,
+    "tree": 1,
+    "moon": 1
+   }
+  },
+  {
+   "request": "a house between two trees",
+   "want": {
+    "house": 1,
+    "tree": 2
+   }
+  },
+  {
+   "request": "an airplane flying over the sea",
+   "want": {
+    "airplane": 1
+   }
+  },
+  {
+   "request": "a robot holding an umbrella",
+   "want": {
+    "robot": 1,
+    "umbrella": 1
+   }
+  },
+  {
+   "request": "a horse and a barn",
+   "want": {
+    "horse": 1,
+    "barn": 1
+   }
+  },
+  {
+   "request": "a green frog",
+   "want": {
+    "frog": 1
+   }
+  },
+  {
+   "request": "a girl flying a kite",
+   "want": {
+    "woman": 1,
+    "kite": 1
+   }
+  },
+  {
+   "request": "a windmill with two cows",
+   "want": {
+    "windmill": 1,
+    "cow": 2
+   }
+  },
+  {
+   "request": "four stars and a moon",
+   "want": {
+    "star": 4,
+    "moon": 1
+   }
+  },
+  {
+   "request": "a dinosaur",
+   "want": {
+    "dinosaur": 1
+   }
+  },
+  {
+   "request": "a police car and a traffic light",
+   "want": {
+    "police car": 1,
+    "traffic light": 1
+   }
+  },
+  {
+   "request": "a ship with a lighthouse and some birds",
+   "want": {
+    "cruise ship": 1,
+    "lighthouse": 1
+   }
+  },
+  {
+   "request": "a penguin on the left and a snowman on the right",
+   "want": {
+    "penguin": 1,
+    "snowman": 1
+   }
+  },
+  {
+   "request": "a Christmas tree with two presents",
+   "want": {
+    "christmas tree": 1,
+    "gift": 2
+   }
+  }
+ ],
+ "spoken": [
+  {
+   "request": "Open Paint and draw a bicycle.",
+   "want": {
+    "bicycle": 1
+   }
+  },
+  {
+   "request": "Can you draw me an owl sitting next to a mushroom?",
+   "want": {
+    "owl": 1,
+    "mushroom": 1
+   }
+  },
+  {
+   "request": "Please draw a red apple and a banana.",
+   "want": {
+    "apple": 1,
+    "banana": 1
+   }
+  },
+  {
+   "request": "Draw a lighthouse by the sea with two sailboats.",
+   "want": {
+    "lighthouse": 1,
+    "sailboat": 2
+   }
+  },
+  {
+   "request": "I'd like a picture of a snowman with a hat.",
+   "want": {
+    "snowman": 1
+   }
+  },
+  {
+   "request": "Draw a house with a chimney and four windows.",
+   "want": {
+    "house": 1
+   },
+   "parts": {
+    "chimney": 1,
+    "window": 4
+   }
+  },
+  {
+   "request": "Draw a big whale and three small fish.",
+   "want": {
+    "whale": 1,
+    "fish": 3
+   }
+  },
+  {
+   "request": "Draw a campfire next to a tent under the moon.",
+   "want": {
+    "campfire": 1,
+    "tent": 1,
+    "moon": 1
+   }
+  },
+  {
+   "request": "Draw a birthday cake and save the picture.",
+   "want": {
+    "birthday cake": 1
+   }
+  },
+  {
+   "request": "Draw an elephant and a tiny mouse.",
+   "want": {
+    "elephant": 1,
+    "mouse": 1
+   }
+  },
+  {
+   "request": "Draw a tractor on a field with two cows.",
+   "want": {
+    "tractor": 1,
+    "cow": 2
+   }
+  },
+  {
+   "request": "Draw five balloons.",
+   "want": {
+    "balloon": 5
+   }
+  },
+  {
+   "request": "Draw a castle with a dragon above it.",
+   "want": {
+    "castle": 1,
+    "dragon": 1
+   }
+  },
+  {
+   "request": "Draw a guitar and a piano side by side.",
+   "want": {
+    "guitar": 1,
+    "piano": 1
+   }
+  },
+  {
+   "request": "Draw a car in front of a house and a cloud in the sky.",
+   "want": {
+    "car": 1,
+    "house": 1,
+    "cloud": 1
+   }
+  },
+  {
+   "request": "Draw a swan on a lake.",
+   "want": {
+    "swan": 1
+   }
+  }
+ ]
+}

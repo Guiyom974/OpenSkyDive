@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 import mss
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
 from openskydive import win32
 from openskydive.geometry import Layout, Monitor, Point, Rect, View
@@ -198,6 +198,32 @@ def marked_crop(point: Point, bounds: Rect, size: int = 420, mask: Sequence[Rect
     for half, width, colour in ((31, 5, "white"), (30, 3, "magenta")):
         draw.rectangle((x - half, y - half, x + half, y + half), outline=colour, width=width)
     return image
+
+
+def drawn_share(before: Image.Image, after: Image.Image, strokes: Sequence[Sequence[Point]], region: Rect) -> float:
+    """Return which share of the planned strokes really appeared between two captures of ``region``.
+
+    A change alone proves little: a stray mark is one, too. So every planned line is followed, and points count only
+    where something changed next to them. Where a line runs over older ink, nothing has to change.
+    """
+    old, new = np.asarray(before.convert("RGB")).astype(np.int16), np.asarray(after.convert("RGB")).astype(np.int16)
+    changed = np.abs(new - old).max(axis=2) > 40
+    colours, counts = np.unique(old[::7, ::7].reshape(-1, 3), axis=0, return_counts=True)
+    inked = np.abs(old - colours[counts.argmax()]).max(axis=2) > 40
+    reach = ImageFilter.MaxFilter(9)
+    near = np.asarray(Image.fromarray((changed * 255).astype(np.uint8)).filter(reach)) > 0
+    occupied = np.asarray(Image.fromarray((inked * 255).astype(np.uint8)).filter(reach)) > 0
+    hits = total = 0
+    for stroke in strokes:
+        for start, end in zip(stroke, stroke[1:], strict=False):
+            parts = max(1, max(abs(end.x - start.x), abs(end.y - start.y)) // 6)
+            for index in range(parts):
+                x = start.x + (end.x - start.x) * index // parts - region.left
+                y = start.y + (end.y - start.y) * index // parts - region.top
+                if 0 <= x < region.width and 0 <= y < region.height and (near[y, x] or not occupied[y, x]):
+                    total += 1
+                    hits += bool(near[y, x])
+    return hits / total if total else 0.0
 
 
 def changed_fraction(before: Image.Image, after: Image.Image) -> float:

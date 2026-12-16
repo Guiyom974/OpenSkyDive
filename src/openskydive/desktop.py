@@ -6,6 +6,7 @@ and never reports success for an action that changed nothing.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -15,16 +16,18 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from openskydive import apps, screens, windows
+from openskydive.composer import Composer, ComposerError
 from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.decider import Decider, DeciderError
 from openskydive.drawing import DrawSpecError, parse_shapes
 from openskydive.geometry import Point, Rect
 from openskydive.grounder import Grounder, GrounderError
-from openskydive.guard import Guard
+from openskydive.guard import Guard, Interrupted
 from openskydive.inputs import InputError, Inputs
 from openskydive.keys import UnknownKeyError, parse
 from openskydive.memory import MemoryStore
 from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict
+from openskydive.sketch import Figure, arrange, find_drawing, free_area, is_house_part, unknown_things
 from openskydive.state import Element, Snapshot, Window, clean, show_breaks, words
 from openskydive.tools import Call
 from openskydive.uia import MAX_VALUE, Uia, UiaError, UiaTimeout
@@ -37,7 +40,21 @@ SCROLL_NOTCHES, SCROLL_ALL_NOTCHES = 5, 60
 # Below this, the decision model thinks the marked spot is not what was described, and the click is not made.
 MATCH_MIN = 0.5
 PIXELS_CHANGED = 0.002
-CANVAS_CHANGED = 0.0005
+# So much of the planned lines must really be on the sheet. Not all of it: a brush rounds off corners.
+DRAWN_MIN = 0.9
+# A new drawing needs this much of the sheet's height and width, or nobody could recognise it.
+ROOM_MIN = 0.2
+# How often the user may take the mouse during one drawing before it is given up.
+MAX_PAUSES = 5
+PAUSE_QUIET_S = 1.5
+# Paint needs a moment to take the brush and to remove the frame of a selection.
+BRUSH_READY_S = 0.15
+_PENS = frozenset({"Brushes", "Pencil"})
+# What Paint calls the pen colours; its yellow is hard to see on white.
+_PAINT_COLOURS = {
+    "black": "Black", "grey": "Gray", "brown": "Brown", "red": "Red", "orange": "Orange", "yellow": "Gold",
+    "green": "Green", "blue": "Turquoise", "purple": "Purple", "pink": "Rose",
+}  # fmt: skip
 SPOT_PX, SPOT_CHANGED = 120, 0.01
 # How closely a planned stroke is checked for windows lying over it.
 STROKE_CHECK_PX = 24
@@ -52,6 +69,8 @@ class Outcome:
 
     status: Status
     text: str
+    # Something the user must hear even if the planner does not mention it.
+    note: str = ""
 
     def __str__(self) -> str:
         return f"FAILED: {self.text}" if self.status in {"failed", "declined"} else self.text
@@ -74,8 +93,8 @@ class Interface(Protocol):
     def confirm(self, question: Question) -> bool:
         """Ask the user; return ``True`` only for an explicit, physical yes."""
 
-    def highlight(self, rect: Rect) -> None:
-        """Outline the control that is about to be used."""
+    def highlight(self, rect: Rect, *also: Rect) -> None:
+        """Outline the control that is about to be used, and cover neither it nor anything in ``also``."""
 
     def waiting(self) -> None:
         """Say that the assistant is waiting for the user to let go of mouse and keyboard."""
@@ -110,6 +129,7 @@ class Desktop:
         decider: Decider | None = None,
         speed: SpeedProfile | None = None,
         memory: MemoryStore | None = None,
+        composer: Composer | None = None,
     ) -> None:
         """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short."""
         profile = speed or SPEED_PROFILES["balanced"]
@@ -119,6 +139,9 @@ class Desktop:
         self._grounder, self._decider = grounder, decider
         self._settle_wait = profile.settle_wait
         self._memory = memory
+        self._composer = composer
+        # Whether a colour of the current picture could not be chosen.
+        self._pen_trouble = False
         # Only this process has windows of ours (the bar). Child processes must not be excluded: apps we start are some.
         self._own_pids = frozenset({os.getpid()})
         self._target = 0
@@ -188,6 +211,10 @@ class Desktop:
             return Outcome("unverified", "the app did not answer in time; look at the current state before going on")
         except UiaError as exc:
             return failed(str(exc))
+
+    def is_app(self, name: str) -> bool:
+        """Return whether ``name`` is exactly that of an installed app."""
+        return apps.is_exactly(name, self._installed)
 
     def _active(self, seen: Snapshot) -> Window:
         if seen.active is None:
@@ -422,6 +449,9 @@ class Desktop:
             if window.exe.casefold() in CALCULATORS:
                 return self._type_sum(call.args["keys"], window, seen, goal)
             return failed(str(exc))
+        if str(chord) in {"ctrl+s", "ctrl+shift+s"} and not self._policy.wants_saving():
+            # Small planners like to save when a task is finished, which opens dialogs nobody asked for.
+            return Outcome("ok", "skipped: the goal does not ask to save. If nothing else is missing, use done")
         since = self._ready(window)
         focused = self._uia.focused()
         verdict = self._policy.press(chord, focused, window)
@@ -651,7 +681,8 @@ class Desktop:
             strokes = parse_shapes(call.args["shapes"], canvas)
         except DrawSpecError as exc:
             return failed(str(exc))
-        self._ui.highlight(canvas)
+        self._ui.highlight(canvas, *self._pen_buttons(window))
+        self._take_brush(window, since)
         for stroke in strokes:
             self._require_free_path(stroke, window)
         # Only where something is drawn: against the whole sheet, a small thin shape would count as no change at all.
@@ -661,12 +692,144 @@ class Desktop:
         for stroke in strokes:
             self._require_free_path(stroke, window)
             self._inputs.draw_path(stroke, layout, since)
-        if screens.changed_fraction(canvas_before, screens.capture(touched)) > CANVAS_CHANGED:
-            return Outcome("ok", f"drew {len(strokes)} stroke(s) on the canvas")
-        # A change elsewhere in the window is no proof: white lines on a white sheet once passed for a finished house.
-        return failed(
-            "nothing changed on the canvas; select a drawing tool such as Brush or Pencil and a colour that shows"
+        return _drawn(
+            screens.drawn_share(canvas_before, screens.capture(touched), strokes, touched),
+            f"drew {len(strokes)} stroke(s) on the canvas",
         )
+
+    def _do_sketch(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Draw things from the library: the model says what and where, the layout is calculated."""
+        window = self._active(seen)
+        if stop := self._approve(self._policy.draw(window)):
+            return stop
+        if self._composer is None:
+            return failed("the model that plans pictures is off; use draw with simple shapes")
+        try:
+            scene = self._composer.plan(_picture_request(goal, call.args["what"]))
+        except ComposerError as exc:
+            return failed(str(exc))
+        extra: dict[str, Figure] = {}
+        for thing in unknown_things(scene):
+            try:
+                extra[thing] = self._composer.invent(thing)
+            except ComposerError as exc:
+                log.info("no drawing: %s", exc)  # the drawing lists it as left out
+        since = self._ready(window)
+        canvas = self._canvas_rect(seen, window)
+        # The status bar itself once lay over the colours, so half a house was drawn and then another one.
+        buttons = self._pen_buttons(window)
+        self._ui.highlight(canvas, *buttons)
+        # Before looking at the sheet: the frame of an old selection disappears, which would count as a drawing.
+        self._take_brush(window, since)
+        sheet = screens.capture(canvas)
+        area = free_area(sheet, canvas)
+        if area != canvas and all(is_house_part(item.thing) for item in scene.items):
+            return failed("I cannot add parts to something that is already on the sheet; I can draw all of it anew")
+        if area.width < canvas.width * ROOM_MIN or area.height < canvas.height * ROOM_MIN:
+            return failed("there is no room left on this sheet")
+        drawing = arrange(scene, area, extra)
+        if not drawing.strokes:
+            return failed(f"I do not know how to draw {', '.join(drawing.left_out) or 'that'}")
+        touched = bounds_of(drawing.strokes, canvas)
+        self._ui.highlight(touched, *buttons)
+        for stroke in drawing.strokes:
+            self._require_free_path(stroke, window)
+        self._pen_trouble = False
+        for colour, strokes in drawing.by_colour().items():
+            since = self._trace(colour, strokes, window, canvas, since)
+        box = (touched.left - canvas.left, touched.top - canvas.top)
+        before = sheet.crop((*box, box[0] + touched.width, box[1] + touched.height))
+        share = screens.drawn_share(before, screens.capture(touched), drawing.strokes, touched)
+        # The picture is finished; the user taking the mouse now must not make it count as interrupted.
+        with contextlib.suppress(Interrupted):
+            self._take_pen("black", window, since)
+        improvised = {find_drawing(thing) or thing.casefold() for thing in extra}
+        names = ", ".join(
+            f"{name} (improvised, hard to recognise)" if name in improvised else name
+            for name in dict.fromkeys(p.name for p in drawing.parts)
+        )
+        notes = [f"I left out: {clean(', '.join(drawing.left_out), 100)}."] if drawing.left_out else []
+        if self._pen_trouble:
+            notes.append("I could not choose every colour.")
+        if extra:
+            notes.append(f"I had no template for {clean(', '.join(extra), 100)}, so that may be hard to recognise.")
+        return _drawn(share, f"drew {names}; the picture is finished", " ".join(notes))
+
+    def _trace(self, colour: str, strokes: list[list[Point]], window: Window, canvas: Rect, since: float) -> float:
+        """Draw ``strokes`` in ``colour`` and go on after the user had the mouse; return the new start time.
+
+        Planning again instead would put a second, complete picture next to the unfinished one.
+        """
+        layout = screens.read_layout()
+        pauses = 0
+        waiting = list(strokes)
+        pen_ready = False
+        while waiting:
+            try:
+                if not pen_ready:
+                    self._take_pen(colour, window, since)
+                    pen_ready = True
+                self._require_free_path(waiting[0], window)
+                self._inputs.draw_path(waiting[0], layout, since)
+                waiting.pop(0)
+            except Interrupted:
+                pauses += 1
+                pen_ready = False  # the user may have picked another one
+                if pauses > MAX_PAUSES:
+                    raise
+                self._guard.wait_idle(PAUSE_QUIET_S, on_wait=self._ui.waiting)
+                since = self._ready(window)
+                if self._canvas_rect(self.observe("", beyond=False), window) != canvas:
+                    raise InputError("the sheet moved while I was drawing, so I stopped") from None
+        return since
+
+    def _pen_buttons(self, window: Window) -> list[Rect]:
+        """Return where Paint's pens and colours are."""
+        if window.exe.casefold() != "mspaint.exe":
+            return []
+        names = {*_PENS, *_PAINT_COLOURS.values()}
+        elements, _ = self._uia.snapshot(window.hwnd, [], " ".join(sorted(names)))
+        return [e.rect for e in elements if e.name in names and e.type in {"ListItem", "Button", "RadioButton"}]
+
+    def _take_pen(self, colour: str, window: Window, since: float) -> None:
+        """Choose a pen and its colour in Paint. Other apps keep what is selected there.
+
+        A finished picture in the wrong colour beats a half one, so trouble is only noted for the user.
+        """
+        if window.exe.casefold() != "mspaint.exe":
+            return
+        try:
+            self._choose_pen(colour, window, since)
+        except InputError as exc:
+            log.warning("the colour %s was not chosen: %s", colour, exc)
+            self._pen_trouble = True
+
+    def _take_brush(self, window: Window, since: float) -> None:
+        """Make sure that dragging draws in Paint, instead of selecting or erasing. A pencil is left as it is."""
+        if window.exe.casefold() != "mspaint.exe":
+            return
+        elements, _ = self._uia.snapshot(window.hwnd, [], " ".join(sorted(_PENS)))
+        pens = sorted((e for e in elements if e.name in _PENS), key=lambda e: e.name)
+        if pens and not any(p.on or p.selected for p in pens):
+            self._click_at(pens[0], window, "left", since)
+            time.sleep(BRUSH_READY_S)
+
+    def _choose_pen(self, colour: str, window: Window, since: float) -> None:
+        name = _PAINT_COLOURS[colour]
+        elements, _ = self._uia.snapshot(window.hwnd, [], f"brushes pencil color {name}")
+        # The pencil draws lines of one pixel, which are hard to see on a large screen, so it is only second choice.
+        pen = min((e for e in elements if e.name in _PENS), key=lambda e: e.name, default=None)
+        if pen and not (pen.on or pen.selected):
+            self._click_at(pen, window, "left", since)
+        if any(e.name == f"Color 1: {name}" for e in elements):
+            return
+        swatch = next((e for e in elements if e.type == "ListItem" and e.name == name), None)
+        if swatch is None:
+            # Windows in another language names them differently; a drawing in one colour is still a drawing.
+            log.info("no colour button for %s", colour)
+            self._pen_trouble = True
+            return
+        self._click_at(swatch, window, "left", since)
 
     def _do_drag(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = self._active(seen)
@@ -809,6 +972,28 @@ class Desktop:
         if screens.changed_fraction(before, screens.capture(region)) > PIXELS_CHANGED:
             return Outcome("ok", "the picture in the window changed")
         return failed("nothing changed")
+
+
+def _picture_request(goal: str, what: str) -> str:
+    """Choose the words to plan a picture from: the user's own, if they describe this picture.
+
+    Small planners embellish: "a cat next to a Christmas tree" came back with ornaments and a second star. Their version
+    is needed when the goal has several steps, and for other languages, because the planner translates.
+    """
+    said, planned = words(goal), words(what)
+    several_steps = said & {"then", "after", "afterwards"}
+    return what if several_steps or len(said & planned) < 2 else goal
+
+
+def _drawn(share: float, text: str, note: str = "") -> Outcome:
+    """Judge a drawing by how much of its lines really appeared."""
+    if share >= DRAWN_MIN:
+        return Outcome("ok", text, note)
+    if share < 0.05:
+        return failed(
+            "nothing changed on the canvas; select a drawing tool such as Brush or Pencil and a colour that shows"
+        )
+    return failed(f"only {share:.0%} of the lines appeared on the sheet")
 
 
 def bounds_of(strokes: list[list[Point]], canvas: Rect, margin: int = 12) -> Rect:

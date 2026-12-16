@@ -54,6 +54,9 @@ class PretendHands:
         self.looks += 1
         return snapshot(element(id=1), element(id=2, name="Open"), element("Text", name, id=3))
 
+    def is_app(self, name: str) -> bool:
+        return name == "paint"
+
     def perform(self, call: Call, _seen, _goal: str) -> Outcome:
         self.performed.append(call)
         outcome = next(self.outcomes)

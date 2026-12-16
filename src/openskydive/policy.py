@@ -156,6 +156,12 @@ _SECOND_LEVEL_TLDS = frozenset({"co", "com", "org", "gov", "edu", "ac", "net", "
 _REMEMBER_WORDS = frozenset(
     {"remember", "prefer", "preference", "always", "note", "save", "memorize", "memorise", "keep"}
 )
+# Beginnings of "save", "store", "keep" and "export" in the languages that the speech model knows best.
+_SAVING = (
+    "save", "saving", "store", "keep", "export", "ctrl", "control", "strg",
+    "enregistr", "sauv", "garde", "speicher", "sicher", "guard",
+    "salv", "opsla", "bewaar", "zapis", "spara",
+)  # fmt: skip
 _SECRET_MEMORY_RE = re.compile(r"\b(?:password|passcode|pin|api[_\s-]?key|secret|token|ssn|cvv)\b", re.I)
 
 
@@ -212,6 +218,10 @@ class Policy:
     def user_dictated(self, text: str) -> bool:
         """Return whether ``text`` only contains words the user said, apart from the fixed parts of web addresses."""
         return words(text) - _ADDRESS_PARTS <= self._said
+
+    def wants_saving(self) -> bool:
+        """Return whether the user asked for something to be saved."""
+        return any(word.startswith(_SAVING) for word in self._said)
 
     def _refusal(self, window: Window) -> Verdict | None:
         if window.elevated:

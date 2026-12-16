@@ -29,6 +29,7 @@ from openskydive.engine import EngineError
 from openskydive.geometry import Monitor, Rect
 from openskydive.guard import Guard
 from openskydive.hud import (
+    SPOTS,
     AnnotationOverlay,
     AnnotationStyle,
     Bar,
@@ -119,7 +120,8 @@ class App:
         self._last_window = 0
         self._monitor: Monitor | None = None
         # What is about to be clicked; the bar must not lie over it.
-        self._target: Rect | None = None
+        # What is about to be used, so the bar must not cover it.
+        self._targets: tuple[Rect, ...] = ()
         self._display = Display("loading", "Getting ready", "Loading the models. This takes about ten seconds.")
         self._hide_timer = QTimer(singleShot=True)
         self._hide_timer.timeout.connect(self.bar.hide)
@@ -419,7 +421,7 @@ class App:
                 shown = base
 
                 def show() -> None:
-                    self._target = None
+                    self._targets = ()
                     self._show(shown)
 
                 self._relay.soon.emit(show)
@@ -436,7 +438,7 @@ class App:
 
     def _finished(self, goal: str, said: str, result: Result) -> None:
         self._running -= 1
-        self._target = None
+        self._targets = ()
         if self._running:
             return  # the next request is already on its way; its display stays
         if result.end == "stopped":
@@ -469,7 +471,7 @@ class App:
                         picture=question.crop),
                 self._working_monitor(),
             )  # fmt: skip
-            self._target = question.target
+            self._targets = (question.target,) if question.target else ()
             self._keep_clear()
 
         def end() -> None:
@@ -494,25 +496,33 @@ class App:
         else:
             log.warning("a click on Yes without a real mouse button was ignored")
 
-    def highlight(self, rect: Rect) -> None:
-        """Frame the control that is about to be used, and get out of its way."""
+    def highlight(self, rect: Rect, *also: Rect) -> None:
+        """Frame the control that is about to be used, and get out of the way of it and of everything in ``also``."""
 
         def frame() -> None:
             monitor = screens.read_layout().monitor_of(rect)
             if monitor and rect.width and rect.height:
                 self.outline.around(rect, monitor)
-            self._target = rect
+            self._targets = (rect, *also)
             self._keep_clear()
 
         self._relay.now.emit(frame)
 
     def _keep_clear(self) -> None:
-        """Move the bar to the top of the screen while it would cover what is about to be used."""
-        if self._target is None or not self.bar.isVisible():
+        """Move the bar to where it covers nothing that is about to be used."""
+        if not self._targets or not self.bar.isVisible() or not self._covers_target():
             return
-        covered = windows.rect_of(int(self.bar.winId())).intersect(self._target)
-        if covered.width > 0 and covered.height > 0:
-            self.bar.place(self._monitor, top=True)
+        for spot in SPOTS:
+            self.bar.place(self._monitor, spot)
+            if not self._covers_target():
+                return
+        # Nowhere is free. The first target is the one that is used next, and it is rarely at the top of the screen.
+        self.bar.place(self._monitor, "top")
+
+    def _covers_target(self) -> bool:
+        mine = windows.rect_of(int(self.bar.winId()))
+        shared = [mine.intersect(target) for target in self._targets]
+        return any(s.width > 0 and s.height > 0 for s in shared)
 
     def waiting(self) -> None:
         """Tell the user why nothing happens."""

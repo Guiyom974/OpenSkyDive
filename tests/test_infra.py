@@ -354,3 +354,33 @@ def test_bar_show_display_emits_no_negative_size_warnings() -> None:
     finally:
         qInstallMessageHandler(previous)
     assert not [w for w in warnings if "Negative sizes" in w]
+
+
+def test_the_bar_moves_to_a_spot_that_covers_nothing_in_use(monkeypatch) -> None:
+    """Found live: moving off the sheet put the bar on top of Paint's colours, so the green button was "covered"."""
+    from openskydive import app as application
+    from openskydive.geometry import Rect
+
+    spots = {
+        "bottom": Rect(800, 1300, 1700, 1480),
+        "top": Rect(800, 20, 1700, 200),
+        "top right": Rect(1640, 20, 2540, 200),
+    }
+    bar = type("PretendBar", (), {"isVisible": lambda _: True, "winId": lambda _: 1, "spot": "bottom"})()
+    bar.place = lambda _monitor, spot: setattr(bar, "spot", spot)
+    app = object.__new__(application.App)
+    app.bar, app._monitor = bar, None
+    monkeypatch.setattr(application.windows, "rect_of", lambda _hwnd: spots.get(bar.spot, Rect(0, 0, 2560, 1600)))
+    sheet, colours = Rect(300, 300, 2300, 1400), Rect(1178, 108, 1540, 180)
+    app._targets = ()
+    app._keep_clear()
+    assert bar.spot == "bottom"
+    app._targets = (sheet,)
+    app._keep_clear()
+    assert bar.spot == "top"
+    app._targets = (sheet, colours)
+    app._keep_clear()
+    assert bar.spot == "top right"
+    app._targets = (Rect(0, 0, 2560, 1600),)
+    app._keep_clear()
+    assert bar.spot == "top"

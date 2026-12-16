@@ -34,7 +34,7 @@ class ConsoleInterface:
             return False
         return input("    Type yes to allow: ").strip().casefold() == "yes"
 
-    def highlight(self, rect: Rect) -> None:
+    def highlight(self, rect: Rect, *also: Rect) -> None:
         """Nothing to outline in a terminal."""
 
     def waiting(self) -> None:

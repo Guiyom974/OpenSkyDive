@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from openskydive import apps
 from openskydive.agent import Agent, Result, Step
 from openskydive.audit import Audit
+from openskydive.composer import Composer
 from openskydive.config import SPEED_PROFILES, Config, instructions
 from openskydive.decider import Decider, DeciderError
 from openskydive.desktop import Desktop, Interface, Question
@@ -56,6 +57,7 @@ class Session:
         self._planner: Planner | None = None
         self._decider: Decider | None = None
         self._grounder: Grounder | None = None
+        self._composer: Composer | None = None
 
     def start(self) -> Session:
         """Load the models and the app list, and warm the models up.
@@ -73,11 +75,12 @@ class Session:
         assert holo is not None  # noqa: S101 - start() raised otherwise
         self._planner = Planner(holo, instructions(), slot=PLANNER_SLOT)
         self._grounder = Grounder(holo, VISION_SLOT)
+        self._composer = Composer(holo, VISION_SLOT)
         if client := self.engine.client("decider"):
             self._decider = Decider(client)
         self._warm_up()
         # Only from now on: a stop key pressed while loading must not break the start.
-        self._planner.check = self._grounder.check = self.guard.check_running
+        self._planner.check = self._grounder.check = self._composer.check = self.guard.check_running
         return self
 
     def _warm_up(self) -> None:
@@ -125,6 +128,7 @@ class Session:
             self._decider,
             speed=speed,
             memory=self.memory,
+            composer=self._composer,
         )
 
         def record(step: Step) -> None:

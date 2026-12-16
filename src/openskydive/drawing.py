@@ -16,9 +16,10 @@ MAX_STROKES = 40
 MAX_POINTS_PER_STROKE = 200
 CIRCLE_SEGMENTS = 32
 
-_SYNTAX_HINT = (
-    "use ';' between shapes, for example: 'rect 250,450 750,850; triangle 200,450 500,180 800,450; circle 650,300 60'"
-)
+# Small models copy an example literally, so it must not look like a picture somebody could have asked for.
+_SYNTAX_HINT = "use ';' between shapes and 'x,y' for points, for example: 'line 100,100 900,100; circle 500,600 150'"
+# How many numbers a shape takes; the others take any even number.
+_NUMBERS = {"line": 4, "rect": 4, "triangle": 6, "circle": 3, "ellipse": 4, "arc": 5}
 
 
 class DrawSpecError(ValueError):
@@ -87,10 +88,19 @@ def _ellipse_points(
     return points
 
 
+def _arguments(cmd: str, text: str) -> list[str]:
+    """Split the numbers of a shape into points and single values, whether they are separated by commas or spaces."""
+    flat = [t for t in re.split(r"[\s,]+", text) if t]
+    paired = {"circle": 2, "arc": 2}.get(cmd, len(flat))
+    if len(flat) != _NUMBERS.get(cmd, len(flat)) or paired % 2:
+        return text.split()
+    return [f"{x},{y}" for x, y in zip(flat[:paired:2], flat[1:paired:2], strict=True)] + flat[paired:]
+
+
 def _parse_command(raw: str, canvas: Rect) -> list[Point]:
-    tokens = re.split(r"\s+", raw.strip())
+    tokens = raw.split(maxsplit=1)
     cmd = tokens[0].casefold()
-    args = tokens[1:]
+    args = _arguments(cmd, tokens[1]) if len(tokens) > 1 else []
 
     if cmd == "line":
         if len(args) != 2:

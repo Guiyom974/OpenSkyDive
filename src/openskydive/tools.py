@@ -63,8 +63,13 @@ TOOLS: dict[str, Tool] = {
         {"direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]}},
     ),
     "click_by_sight": Tool("click something in a picture or drawing that is not a listed element", {"what": _SHORT}),
+    "sketch": Tool(
+        "draw things or a whole scene on the sheet of a paint app, in colour. what: everything the goal wants drawn, "
+        "in one go, with numbers, colours and places, in English",
+        {"what": _SHORT},
+    ),
     "draw": Tool(
-        "draw shapes on the active canvas using 0..1000 coordinates, separated by ';'. Shapes: "
+        "draw exact geometric shapes on the active canvas using 0..1000 coordinates, separated by ';'. Shapes: "
         "line x1,y1 x2,y2; rect x1,y1 x2,y2; triangle x1,y1 x2,y2 x3,y3; poly x1,y1 x2,y2 ...; "
         "polygon x1,y1 x2,y2 x3,y3; circle cx,cy r; ellipse cx,cy rx,ry; arc cx,cy r a1 a2",
         {"shapes": _STR},

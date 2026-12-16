@@ -151,6 +151,14 @@ unrecognised tier 2 button covers the same kind of button in the same window for
 A small always-on-top bar, bottom centre of the monitor being worked on. It never takes focus, is left out of screen
 captures, and shows state as icon plus text. The element about to be clicked is outlined first.
 
+### 5.7 Pictures
+
+`sketch` splits a drawing between the model and code. `composer` asks Holo for the things, their number, size, place and
+colour, in a fixed form and from the user's own words, because the planner embellishes them. `sketch` (the module) looks
+them up in `sketches.json` and calculates the layout inside the largest empty part of the sheet. `desktop` chooses brush
+and colours through UI Automation, draws, continues after a takeover, and then follows every planned line on the screen.
+The bar moves to a place that covers neither the sheet nor the colours; before that, it once blocked its own click.
+
 ## 6. Build order
 
 1. Rules and maths with unit tests: `geometry`, `policy`, `tools`, `planner` evaluation. (done: geometry, planner)

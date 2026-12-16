@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -135,6 +135,11 @@ class Dial(QWidget):
             painter.drawArc(box, round(start * 16), round(-length * 16))
 
 
+Spot = Literal["bottom", "top", "top right", "top left", "bottom right", "bottom left"]
+# In the order of preference.
+SPOTS: tuple[Spot, ...] = get_args(Spot)
+
+
 class Strap(QWidget):
     """A floating window in the shape of a dial on a strap, at the bottom centre of a screen."""
 
@@ -166,12 +171,17 @@ class Strap(QWidget):
         body = QRectF(self.rect()).adjusted(theme.DIAL_PX / 2, inset, -1, -inset)
         painter.drawRoundedRect(body, theme.STRAP_RADIUS_PX, theme.STRAP_RADIUS_PX)
 
-    def place(self, monitor: Monitor | None, *, top: bool = False) -> None:
-        """Move to the bottom (or top) centre of ``monitor``."""
+    def place(self, monitor: Monitor | None, spot: Spot = "bottom") -> None:
+        """Move to ``spot`` of ``monitor``: the middle of an edge, or a corner."""
         self.adjustSize()
-        area = _screen_of(monitor).availableGeometry()
-        y = area.top() + theme.SCREEN_MARGIN_PX if top else area.bottom() - self.height() - theme.SCREEN_MARGIN_PX
-        self.move(area.center().x() - self.width() // 2, y)
+        area, margin = _screen_of(monitor).availableGeometry(), theme.SCREEN_MARGIN_PX
+        x = area.center().x() - self.width() // 2
+        if spot.endswith("left"):
+            x = area.left() + margin
+        elif spot.endswith("right"):
+            x = area.right() - self.width() - margin
+        y = area.top() + margin if spot.startswith("top") else area.bottom() - self.height() - margin
+        self.move(x, y)
 
     def _style(self, widget: QWidget, colour: str) -> None:
         widget.setStyleSheet(f"color: {colour}; background: transparent;")

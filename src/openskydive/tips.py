@@ -23,9 +23,8 @@ _TIPS: dict[str, str] = {
     ),
     "notepad.exe": "Save: press ctrl+s. To add a line, write with mode=add; no extra enter is needed.",
     "mspaint.exe": (
-        "Use draw(shapes=...) with 0..1000 canvas coordinates to draw lines, rects, triangles, circles, "
-        "ellipses, arcs or polygons in one step (e.g. rect 250,480 750,860; triangle 200,480 500,180 800,480). "
-        "Click a colour or brush in the ribbon first if needed. Undo: ctrl+z. Save: ctrl+s."
+        "Use sketch(what=...) once to draw things, animals or scenes; it picks pen and colours itself. Use draw only "
+        "for exact lines and shapes. Undo: ctrl+z."
     ),
     "calculatorapp.exe": (
         'Use write once with the whole sum as text, such as "12*34=", to any element. Then read the display.'

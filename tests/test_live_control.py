@@ -89,7 +89,7 @@ class FakeInterface:
         self.on_confirm()
         return self.reply
 
-    def highlight(self, rect) -> None:
+    def highlight(self, rect, *also) -> None:
         pass
 
     def waiting(self) -> None:

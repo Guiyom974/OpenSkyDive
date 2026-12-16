@@ -34,6 +34,7 @@ their own mouse and keyboard.
 | T10 | Our processes contact the outside (disclosure) | Loopback-only client, engine offline flag, no telemetry | Socket listing during a task |
 | T11 | Another local program uses our model servers (spoofing) | 127.0.0.1, random port, random key through the environment, listener must be our child | Request without key; port taken |
 | T12 | Tampered download (tampering) | Pinned SHA-256 for every file, engine files checked one by one, size cap | Empty hash, extra archive, changed file |
+| T13 | A small model saves or overwrites a file unasked | Ctrl+S and Ctrl+Shift+S are skipped unless the user's words ask for saving | "Draw a house" followed by Ctrl+S |
 
 ## Accepted risks
 

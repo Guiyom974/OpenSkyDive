@@ -33,6 +33,9 @@ from comtypes.gen import UIAutomationClient as UIA  # noqa: E402, N812 - generat
 log = logging.getLogger(__name__)
 T = TypeVar("T")
 
+# The operation timed out (0x800705B4) and UIA_E_TIMEOUT (0x80131505): the app hangs, its controls still exist.
+_NOT_ANSWERING = frozenset({0x800705B4 - 2**32, 0x80131505 - 2**32})
+
 CALL_TIMEOUT_S = 2.5
 SNAPSHOT_TIMEOUT_S = 6.0
 # Longer contents are cut, and then never written back.
@@ -140,6 +143,8 @@ class Uia:
             self._worker = _Worker()
             raise UiaTimeout("the app did not respond") from None
         except (comtypes.COMError, OSError, ValueError) as exc:
+            if getattr(exc, "hresult", 0) in _NOT_ANSWERING:
+                raise UiaTimeout("the app did not respond") from exc
             raise UiaError("the control is no longer available") from exc
 
     def _connect(self) -> None:

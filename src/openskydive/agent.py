@@ -13,6 +13,7 @@ from openskydive.decider import Choice, Decider, DeciderError
 from openskydive.desktop import Outcome
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.planner import Planner, PlannerError, Situation, clock
+from openskydive.quick import quick_call
 from openskydive.state import Snapshot, clean
 from openskydive.tips import tip_for
 from openskydive.tools import FINAL_TOOLS, Call, Choices
@@ -31,7 +32,9 @@ ANSWER_MIN, LOOK_MIN = 0.70, 0.60
 # finished one below 0.05 except a request that had failed.
 FINISHED_MIN, UNFINISHED_MAX = 0.6, 0.05
 # Actions whose result stays, so repeating one with the same words can only be a mistake.
-LASTING = frozenset({"open_app", "open_url", "write", "move_window", "arrange_window", "remember", "clear_annotations"})
+LASTING = frozenset(
+    {"open_app", "open_url", "write", "move_window", "arrange_window", "remember", "clear_annotations", "sketch"}
+)
 
 End = Literal["done", "ask", "fail", "stopped"]
 
@@ -44,6 +47,9 @@ class Hands(Protocol):
 
     def perform(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         """Carry out one action."""
+
+    def is_app(self, name: str) -> bool:
+        """Return whether ``name`` is exactly that of an installed app."""
 
 
 class Watch(Protocol):
@@ -109,6 +115,7 @@ def progress(call: Call, seen: Snapshot) -> str:
         "press": lambda: f"Pressing {clean(args['keys'], 30)}",
         "scroll": lambda: f"Scrolling {args['direction']}",
         "click_by_sight": lambda: f"Looking for {clean(args['what'], 50)}",
+        "sketch": lambda: f"Drawing {clean(args['what'], 60)}",
         "draw": lambda: "Drawing on the canvas",
         "drag": lambda: f"Dragging to {clean(args['end'], 40)}",
         "annotate": lambda: f"Highlighting {clean(args['label'], 50)}",
@@ -166,6 +173,8 @@ class Agent:
 
     def _run(self, goal: str, steps: list[Step]) -> Result:
         seen = self._hands.observe(goal)
+        if quick := self._quickly(goal, seen, steps):
+            return quick
         if direct := self._without_planning(goal, seen, steps):
             return direct
         history: list[str] = []
@@ -258,6 +267,23 @@ class Agent:
             goal, history[-HISTORY:], screens, *lines, choices, seems_finished, tip, clock(), self._memory()
         )
 
+    def _quickly(self, goal: str, seen: Snapshot, steps: list[Step]) -> Result | None:
+        """Carry out a plain everyday command at once; ``None`` means that it is none, or that it did not work."""
+        found = quick_call(goal, seen, self._hands.is_app)
+        if found is None:
+            return None
+        call, message = found
+        self._on_plan(progress(call, seen))
+        started = time.perf_counter()
+        outcome = self._act(call, seen, goal)
+        step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000)
+        self._on_step(step)
+        if outcome.status == "failed":
+            # The planner sees the whole screen and may know another way, so it starts afresh.
+            return None
+        steps.append(step)
+        return self._finish(Call("done", {"message": message}), steps)
+
     def _without_planning(self, goal: str, seen: Snapshot, steps: list[Step]) -> Result | None:
         """Answer questions that need no action on the computer; ``None`` means plan normally."""
         if self._decider is None:
@@ -290,6 +316,8 @@ class Agent:
             return Result("fail", message, steps)
         # The planner may believe it succeeded; the user hears it only as far as it was checked.
         last = steps[-1] if steps else None
+        # What the planner leaves out when it sums up, such as that a part of a drawing is missing.
+        message = " ".join([message, *(s.outcome.note for s in steps if s.outcome.note)])
         if last is not None and last.call.tool == "look" and last.outcome.status == "ok":
             # The answer came from looking; whatever was tried before no longer matters.
             return Result("done", message, steps)

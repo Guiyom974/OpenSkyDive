@@ -2,9 +2,9 @@
 
 Speak or type what you want done on your Windows laptop, and OpenSkyDive operates your apps locally on every monitor. Speech recognition, planning, vision and the voice all run on your own CPU and GPU; model calls that are not to this machine are refused in code.
 
-![OpenSkyDive draws a house in Microsoft Paint after the spoken request "Draw a house"](docs/media/draw-a-house.gif)
+![OpenSkyDive draws a sailboat in Microsoft Paint after the spoken request "Draw a sailboat on the water"](docs/media/draw-a-sailboat.gif)
 
-*Real captures of the spoken request "Draw a house" in Microsoft Paint on an RTX 5080 Laptop. Seven captured frames, not shown in real time.*
+*Real captures of the spoken request "Draw a sailboat on the water" in Microsoft Paint on an RTX 5080 Laptop. Twelve captured frames; the whole task took 12 seconds.*
 
 ## Requirements
 
@@ -34,7 +34,9 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive operate
 ## Capabilities
 
 - **Desktop & web control**: Open apps (`open_app`) or web addresses (`open_url`), focus/move/tile windows across mixed-DPI monitors, click UI Automation controls or visual targets (`click_by_sight`), type text, press shortcuts, scroll, and wait briefly for slow apps (`wait`).
-- **Canvas drawing & mouse drag**: Draw lines, rectangles, triangles, polylines, polygons, circles, ellipses, and arcs in canvas apps such as MS Paint (`draw`), or drag sliders and items (`drag`), with continuous guard checks and automatic mouse-button release on abort.
+- **Pictures**: Draw things and whole scenes in colour in MS Paint (`sketch`), such as "a lighthouse by the sea with two sailboats".
+- **Exact shapes & mouse drag**: Draw lines, rectangles, triangles, polylines, polygons, circles, ellipses, and arcs (`draw`), or drag sliders and items (`drag`), with continuous guard checks and automatic mouse-button release on abort.
+- **Everyday commands without the model**: "scroll down", "undo that", "open Paint", "maximize the window" and similar are recognised by code and start at once. The same safety rules apply.
 - **"Show me" on-screen annotations**: Highlight UI targets with click-through circles, boxes, arrows, and labels (`annotate` / `clear_annotations`) excluded from screen captures.
 - **Persistent local memory**: Save non-secret user preferences locally in `data/memory.md` (`remember`), inspect or clear them via the tray menu or `openskydive memory --clear`.
 
@@ -69,25 +71,37 @@ Both files are optional and ignored by git.
 - **Sensitive-window visual masking**: Visible password managers, blocked banking/payment titles, and elevated windows are masked with dark rectangles before frames reach the vision model.
 - **No content on disk**: Screenshots and audio live in memory only. Daily step logs in `data/log/` record timings and string lengths instead of text, and prune entries older than 14 days. Optional remembered preferences in `data/memory.md` are policy-gated (secrets and untrusted screen text are refused/asked) and can be cleared anytime.
 
-## Demo: drawing a house in Paint
+## Demo: drawing in Paint
 
-Two spoken requests, "Open Paint and maximize it" and "Draw a house". Holo plans the shapes, and the app draws them with the real mouse pointer. The bar moves out of the way of the canvas while it works.
-
-| While drawing | Finished |
+| "Draw a sailboat on the water" | "Draw a house with a door, two windows and a sun" |
 | --- | --- |
-| ![The bar at the top says "Drawing on the canvas" while the roof is half drawn](docs/media/01-drawing.png) | ![The finished house with the bar reporting that it is done](docs/media/02-house-done.png) |
+| ![A sailboat with two sails and a flag on blue waves in Microsoft Paint](docs/media/01-sailboat.png) | ![A brown house with a door, two windows and a green ground line under a yellow sun](docs/media/02-house-and-sun.png) |
 
-A harder request, "Draw a house with a door, two windows and a sun in the sky", gives a recognisable but clumsy result: extra windows, and a sun that overlaps the roof. An earlier try at this request got stuck and said so.
+More spoken requests from the same test: a cat next to a Christmas tree, a big whale and three small fish, a lighthouse by the sea with two sailboats, and a dinosaur under a rainbow, followed by "Now draw a rocket", which went into the free space.
 
-![A wide house with a flat roof, five openings and a sun cut off at the top](docs/media/03-detailed-house.png)
+![Four drawings made in Paint: cat and tree, whale and fish, lighthouse and boats, rocket and dinosaur with a rainbow](docs/media/03-more-drawings.png)
 
-How these were made, on 16 December 2026:
+### How it draws
 
-- The voice was synthetic and fed in where the microphone normally is. Recognition, planning, mouse and bar are the real app.
-- Only Holo was running; there was not enough free GPU memory for d1-2B.
-- The plain house took 4 to 8 seconds and came out recognisable in 3 of 3 runs on a blank sheet. A fourth run failed because Paint was still set to white: it drew white on white and said it was done. The check that let this through has since been tightened.
-- Paint's account photo is covered in the pictures.
-- The planner's prompt contains a house as its drawing example, so this is a familiar task. "Draw a sailboat on the water", which is not in the prompt, failed: it drew lines and boxes, opened the Save dialog unasked, and said it was done.
+In the first version the model had to invent every coordinate. A plain house worked, a sailboat became a heap of lines. Small models know what belongs in a picture, but not where a line has to go, so the work is now split:
+
+1. Holo names the things, their number, size, place and colour. Its answer is limited to a fixed form.
+2. Code looks up each thing in a library of 343 line drawings and does the layout: sizes, spacing, ground or water line, and room around what is already on the sheet.
+3. The app chooses the brush and the colours in Paint, draws with the real mouse pointer, and goes on where it stopped if you take the mouse for a moment.
+4. Afterwards it follows every planned line on the screen. Less than 90% there counts as failed.
+
+A thing that is not in the library is improvised by the model. That rarely looks right, and the app says so.
+
+### How well it works
+
+| Check, 16 December 2026 | Result |
+| --- | --- |
+| Pictures planned from requests never tried before, first run, judged by eye | 30 of 36 right |
+| The ten pictures requested by voice in real Paint, after the app was improved on such requests | 10 of 10 right, 6 to 17 seconds each |
+
+The six misses were things drawn twice, boats in the sky, a whale as small as a fish, and improvised things nobody would recognise. The first three kinds are fixed. The requests are in `evals/sketch_cases.json` (sets `final` and `spoken`).
+
+About the captures: the voice was synthetic and fed in where the microphone normally is; recognition, planning, mouse and bar are the real app. Only Holo was running, because there was not enough free GPU memory for d1-2B. Paint's account photo is covered.
 
 ## Measured performance and current limits
 
@@ -104,8 +118,10 @@ Expect something closer to the first row on tasks of your own.
 
 Known limits:
 
-- **It can say "done" when the result is wrong.** The app checks that something changed on screen, not that a drawing looks right. Look at the result.
-- Free-form drawing beyond a few simple shapes is unreliable.
+- **It can say "done" when the result is wrong.** For a drawing it checks that the planned lines are on the sheet, not that the picture looks right. Look at the result.
+- Drawings come from a library, so every cat looks like the same cat. It cannot copy a photo or a style.
+- "Undo that" takes back the last line of a drawing, not all of it.
+- Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so.
 - Long or unfamiliar workflows can get stuck. A task ends after 20 steps at the latest and says where it stopped.
 - No wake word, full-duplex voice, scheduled tasks, or opening arbitrary files by name.
 - Windows running as administrator cannot be controlled when OpenSkyDive runs as a normal user (by design).
@@ -124,7 +140,7 @@ uv run mypy                         # static type check (src/)
 uv run python scripts/fetch_models.py --check  # verify all 14 model/engine files
 ```
 
-Last full run, 16 December 2026: 292 unit tests passed; 29 live and model tests passed, and the two-monitor test was skipped because only one screen was connected.
+Last full run, 16 December 2026: 380 unit tests passed; 29 live and model tests passed, and the two-monitor test was skipped because only one screen was connected.
 
 ## Models and licences
 
@@ -138,5 +154,16 @@ The code is under the [MIT licence](LICENSE). Setup downloads these separately, 
 | Voice detection | Silero VAD | MIT |
 | Text to speech | Kokoro-82M | Apache-2.0 |
 | Engine | llama.cpp | MIT |
+
+Most of the line drawings in `src/openskydive/sketches.json` come from [The Quick, Draw! Dataset](https://github.com/googlecreativelab/quickdraw-dataset) by Google, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). They were picked by hand, smoothed and scaled (`scripts/make_sketches.py`); the rest were made for this project.
+
+## Related work
+
+Ideas that shaped this version, and projects to look at if this one does not fit:
+
+- [SketchAgent](https://arxiv.org/abs/2411.17673): a language model that draws stroke by stroke on a grid. It relies on a large cloud model; trying the same with a 4B model is what failed here.
+- [From Imperative to Declarative](https://arxiv.org/abs/2510.04607): let the model say what it wants and code carry out the steps on the screen.
+- [OSWorld-Human](https://arxiv.org/abs/2506.16042): most of the waiting time of computer-use agents is spent on model calls, so everyday commands skip them here.
+- Other open assistants in the same spirit: [localdive](https://github.com/EschatiaLabs/localdive), [opensky](https://github.com/Abhishek764/opensky), [openskydive by wr-web](https://github.com/wr-web/openskydive), and for macOS [freefall](https://github.com/walidboulanouar/freefall). The idea to handle simple commands without a model comes from the second and third. No code was taken from them.
 
 OpenSkyDive is an independent project and is not affiliated with or endorsed by OpenAI.

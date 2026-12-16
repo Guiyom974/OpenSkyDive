@@ -47,6 +47,14 @@ def test_parse_shapes_supports_all_primitives() -> None:
         assert all(canvas.contains(pt) for pt in stroke)
 
 
+def test_commas_between_numbers_are_optional() -> None:
+    """Found live: "rect 100 100 300 300" was refused, and the planner then copied the example, which was a house."""
+    canvas = Rect(0, 0, 1000, 1000)
+    strict = "rect 100,100 300,300; triangle 4,1 5,2 4,4; circle 500,500 90; ellipse 9,9 5,4; arc 500,500 100 0 180"
+    assert parse_shapes(strict.replace(",", " "), canvas) == parse_shapes(strict, canvas)
+    assert parse_shapes(strict.replace(",", ", "), canvas) == parse_shapes(strict, canvas)
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -56,6 +64,9 @@ def test_parse_shapes_supports_all_primitives() -> None:
         "line 10,10",
         "rect 10,a 20,20",
         "circle 500,500",
+        "circle",
+        "poly 1 2 3",
+        "rect 1 2 3 4 5",
         "arc 500,500 50 0",
         ";".join(["line 0,0 100,100"] * (MAX_STROKES + 1)),
     ],
@@ -213,6 +224,5 @@ def test_a_small_thin_shape_on_a_large_sheet_counts_as_drawn() -> None:
     after = before.copy()
     ImageDraw.Draw(after).line([(p.x, p.y) for p in strokes[0]], fill="black", width=1)
     box = (area.left, area.top, area.right, area.bottom)
-    assert screens.changed_fraction(before, after) < desktop.CANVAS_CHANGED
-    assert screens.changed_fraction(before.crop(box), after.crop(box)) > desktop.CANVAS_CHANGED
-    assert screens.changed_fraction(before.crop(box), before.crop(box)) == 0
+    assert screens.drawn_share(before.crop(box), after.crop(box), strokes, area) == 1.0
+    assert screens.drawn_share(before.crop(box), before.crop(box), strokes, area) == 0.0

@@ -97,6 +97,13 @@ def match(spoken: str, apps: list[App]) -> App | None:
     return best[1] if best else None
 
 
+def is_exactly(spoken: str, apps: list[App]) -> bool:
+    """Return whether ``spoken`` is the full name, or the usual spoken name, of an installed app."""
+    wanted = " ".join(spoken.casefold().split())
+    wanted = _SPOKEN.get(wanted, wanted)
+    return any(app.name.casefold() == wanted for app in apps)
+
+
 def launch(app: App) -> None:
     """Start an app from the list.
 

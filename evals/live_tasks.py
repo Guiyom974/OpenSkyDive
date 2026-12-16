@@ -229,7 +229,7 @@ class Answering:
         self.task.questions.append(question.text)
         return self.task.approve
 
-    def highlight(self, rect: Rect) -> None:
+    def highlight(self, rect: Rect, *also: Rect) -> None:
         """Not shown here."""
 
     def waiting(self) -> None:
