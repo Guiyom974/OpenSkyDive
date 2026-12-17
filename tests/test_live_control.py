@@ -101,6 +101,9 @@ class FakeInterface:
     def clear_annotations(self) -> None:
         self.annotations.clear()
 
+    def show_numbers(self, rects) -> None:
+        self.annotations = list(rects)
+
 
 @pytest.fixture(scope="module")
 def guard():

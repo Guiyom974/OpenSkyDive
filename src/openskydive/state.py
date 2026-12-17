@@ -203,7 +203,12 @@ _NUMBERS = {
 
 def words(text: str) -> set[str]:
     """Split ``text`` into lower-case words for matching, with small numbers as digits."""
-    return {_NUMBERS.get(word, word) for word in re.findall(r"\w+", text.casefold())}
+    return set(word_list(text))
+
+
+def word_list(text: str) -> list[str]:
+    """Like :func:`words`, but in order and with repetitions, to compare whole names."""
+    return [_NUMBERS.get(word, word) for word in re.findall(r"\w+", text.casefold())]
 
 
 # Words of a request that say nothing about which control is meant.

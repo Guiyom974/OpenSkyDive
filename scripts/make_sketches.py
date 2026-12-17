@@ -35,6 +35,7 @@ def fetch(name: str) -> list[dict]:
     request = urllib.request.Request(  # noqa: S310 - fixed https address
         BASE + urllib.parse.quote(name) + ".ndjson", headers={"Range": f"bytes=0-{FIRST_BYTES}"}
     )
+    # nosemgrep: dynamic-urllib-use-detected - the address is a constant that begins with https
     with urllib.request.urlopen(request, timeout=60) as reply:  # noqa: S310 - fixed https address
         lines = reply.read().rpartition(b"\n")[0].splitlines()
     return [json.loads(line) for line in lines]

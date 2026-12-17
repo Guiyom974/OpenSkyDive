@@ -1,6 +1,6 @@
 # OpenSkyDive
 
-Speak or type what you want done on your Windows laptop, and OpenSkyDive operates your apps locally on every monitor. Speech recognition, planning, vision and the voice all run on your own CPU and GPU; model calls that are not to this machine are refused in code.
+Speak or type what you want done on your Windows laptop, and OpenSkyDive operates your apps locally on every monitor. Speech recognition, planning, vision and the voice all run on your own CPU and GPU. Nothing goes to another model unless you switch on an optional helper (Claude, MiMo or Poe) in the settings.
 
 ![OpenSkyDive draws a sailboat in Microsoft Paint after the spoken request "Draw a sailboat on the water"](docs/media/draw-a-sailboat.gif)
 
@@ -15,6 +15,8 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive operate
   - ~8 GB free VRAM to run both **Holo3.1-4B** (planner and vision) and **LiquidAI d1-2B** (request router / finish check)
   - ~5 GB free VRAM to run **Holo3.1-4B** alone (if VRAM is tighter, d1-2B is skipped automatically and OpenSkyDive explains what is off)
 - Microphone (optional; typed requests work without one) and speakers (optional; replies are always shown on the bar)
+- Only for writing programs: Docker Desktop, and `uv run openskydive sandbox` once to build the sandbox
+- Only for mail drafts: a browser that is signed in to Gmail
 
 ## Quick start
 
@@ -28,7 +30,9 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive operate
 | Hold **Right Alt** | Record speech; release to transcribe and run (configurable `talk_key` in `config.toml`: e.g. `f9`, `right ctrl`) |
 | Tap **Right Alt** | Open the typed request bar |
 | Move mouse >= 15 px or press a physical key | Immediately pause injected input; resumes after 1.5 s of idle |
-| Press **Esc** | Silence speech and clear screen annotations; press **Esc** twice (within 0.6 s) to cancel the active task |
+| Press **Esc** | Silence speech and clear annotations and numbers; press **Esc** twice (within 0.6 s) to cancel the active task, or to stop watching if no task is running |
+| Speak during a task | A correction such as "no, type good morning instead" changes the task; any other request replaces it |
+| Tray menu > **Start with Windows** | Start at sign-in, without a console window; off by default |
 | Confirmation prompt | Standard actions: click **Yes**, press **talk key + Enter**, or say "yes". Strict actions (sending, unknown web/mail clicks, non-user text): physical click or **talk key + Enter** only |
 
 ## Capabilities
@@ -36,7 +40,13 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive operate
 - **Desktop & web control**: Open apps (`open_app`) or web addresses (`open_url`), focus/move/tile windows across mixed-DPI monitors, click UI Automation controls or visual targets (`click_by_sight`), type text, press shortcuts, scroll, and wait briefly for slow apps (`wait`).
 - **Pictures**: Draw things and whole scenes in colour in MS Paint (`sketch`), such as "a lighthouse by the sea with two sailboats".
 - **Exact shapes & mouse drag**: Draw lines, rectangles, triangles, polylines, polygons, circles, ellipses, and arcs (`draw`), or drag sliders and items (`drag`), with continuous guard checks and automatic mouse-button release on abort.
-- **Everyday commands without the model**: "scroll down", "undo that", "open Paint", "maximize the window" and similar are recognised by code and start at once. The same safety rules apply.
+- **Everyday commands without the model**: "scroll down", "undo that", "open Paint", "close this tab", "maximize the window" and similar are recognised by code and start at once. So is "click Save" when exactly one control has that name. "Again" and "a little more" repeat the last one. The same safety rules apply.
+- **Numbers on the screen**: "Show numbers" puts a number on everything that can be clicked; then say "click 7". They go after 30 seconds or with the next action. A number that is gone is never guessed.
+- **Routines**: "When I say good night, minimize everything", or "save the last two requests as a routine called morning". Say the name to run it. Also: "list my routines", "delete the routine morning". They are kept in `data/routines.json`.
+- **Macros**: "Enter macro mode", then describe or show a task with several steps, such as going through the rows of a Google Sheet. OpenSkyDive writes the steps down, with inputs, loops and conditions. You check and change them, and save them under a name. Later: "Run the sheet link checker macro for the first 15 rows." With preview, pause and cancel. See [docs/MACROS.md](docs/MACROS.md).
+- **Watching**: "Tell me when the page says order shipped". It reads the window every 3 seconds while you work in another one, for up to 2 hours. Also: "when ... disappears", "when the page changes", "stop watching".
+- **Requests with several steps**: "Look at the news about AI on Google News, then draft a mail to Marek about it". It reads Google News, Google, Wikipedia or the page that is open, and turns what it found into an answer, a Gmail draft or a text in Notepad. Other steps are done on the screen as usual.
+- **Small programs**: "Write a script that finds duplicate files". A model writes it, a sandbox without network or access to your files runs it, and errors go back to the model until the check passes. The result is put into `data/workshop/` and the folder is opened.
 - **"Show me" on-screen annotations**: Highlight UI targets with click-through circles, boxes, arrows, and labels (`annotate` / `clear_annotations`) excluded from screen captures.
 - **Persistent local memory**: Save non-secret user preferences locally in `data/memory.md` (`remember`), inspect or clear them via the tray menu or `openskydive memory --clear`.
 
@@ -49,6 +59,8 @@ uv run openskydive run                 # start the floating bar and listen for t
 uv run openskydive do "open Notepad"   # carry out one or more typed tasks in order
 uv run openskydive do --no-questions "check calculator"  # decline all confirmation prompts automatically
 uv run openskydive doctor              # check models, GPU memory, microphone, screens, guard, and rights
+uv run openskydive sandbox             # build the sandbox for programs (needs Docker and, once, the internet)
+uv run openskydive macros              # list the saved macros; add a name to see its steps and inputs
 uv run openskydive memory              # inspect saved local preferences (--clear to erase)
 ```
 
@@ -58,18 +70,44 @@ uv run openskydive memory              # inspect saved local preferences (--clea
 
 Copy `config.example.toml` to `config.toml` to change `talk_key`, `speak`, `voice`, `speech_speed`, `action_speed` (`"deliberate"`, `"balanced"`, or `"fast"`), `microphone`, `theme`, `use_decision_model`, `blocked_windows`, or per-app `[tips]`.
 
+For mails, `your_name` signs them and `[contacts]` links the names that you say to addresses. For programs and questions to other models there are `helpers`, `coder` and `skills`; see below.
+
 Copy `instructions.example.md` to `instructions.md` to add standing preferences for the planner.
 
 Both files are optional and ignored by git.
 
+## Several steps, mails and programs
+
+The local model only names the steps, such as "read Google News about AI" and "mail to Marek". Code opens the pages, copies the headlines word for word, and fills in Gmail.
+
+- **A mail is never sent.** The draft stays open for you to check and send. If Gmail knows several addresses for a name, the list stays open and you click the right one.
+- **Other models are off by default.** List them in `config.toml` to use them:
+
+| Helper | What it needs | Where the text goes |
+| --- | --- | --- |
+| `claude` | Claude Code, signed in | Anthropic |
+| `mimo` | the MiMo command line program, signed in | Xiaomi |
+| `poe` | a key in `.poe.env` in your user folder | Poe; every request has a limit in points |
+
+- `coder` sets who writes programs. The local model manages short scripts but not web pages. Name another one to use it once: "... with MiMo".
+- `skills` lists folders with Claude Code skills. The model sees their names and descriptions and can ask for the text; say "use the frontend design skill" to hand one over at once.
+- Text goes to a helper without a question only if you named the helper and the text is your own words. Anything else asks first, above all text from web pages. Texts that contain something like a key are refused.
+- Claude and MiMo are started without any tools, in an empty folder, and only return text. What they write runs in the sandbox and nowhere else.
+
 ## Safety and privacy
 
-- **Loopback-only runtime**: All model HTTP calls go through `openskydive.loopback.local_client`, which rejects any non-loopback address (including `localhost` hostname resolution), disables proxies, disables redirects, and attaches a per-run random API key via environment variables. `llama-server` is started with `LLAMA_ARG_OFFLINE=1` and bound inside a Windows job object.
+- **Local by default**: All calls to the local models go through `openskydive.loopback.local_client`, which rejects any non-loopback address (including `localhost` hostname resolution), disables proxies, disables redirects, and attaches a per-run random API key via environment variables. `llama-server` is started with `LLAMA_ARG_OFFLINE=1` and bound inside a Windows job object. Only the optional helpers (`openskydive.helpers`) contact other models, and none is on by default.
+- **Sandbox for programs**: A Docker container without network, without any folder of yours, read-only except for its work folder, as an ordinary user without special rights, limited in memory, processor and time. File names that come out are checked one by one.
+- **Pages are content, not orders**: What a page says is marked as content for the model. Permissions, the search words and the recipient of a mail are checked against your own words.
 - **Deterministic policy**: `openskydive.policy.Policy` judges the live target reported by Windows UI Automation (never planner-supplied wording). Password fields, password managers, banking/payment titles, and elevated (admin) windows are refused. Sending, deleting, terminals, and unknown controls ask first.
 - **Process-isolated input guard**: A dedicated guard process watches low-level keyboard/mouse hooks with a 100 ms heartbeat; if the guard stalls (> 1 s) or dies, all input injection stops.
 - **Verified downloads**: `scripts/fetch_models.py` checks byte sizes and SHA-256 digests against `models.lock.json` and verifies unpacked `llama.cpp` binaries one by one.
 - **Sensitive-window visual masking**: Visible password managers, blocked banking/payment titles, and elevated windows are masked with dark rectangles before frames reach the vision model.
-- **No content on disk**: Screenshots and audio live in memory only. Daily step logs in `data/log/` record timings and string lengths instead of text, and prune entries older than 14 days. Optional remembered preferences in `data/memory.md` are policy-gated (secrets and untrusted screen text are refused/asked) and can be cleared anytime.
+- **Routines and watching give no extra rights**: Only your own requests make a routine, and each of its requests is checked as if you had just said it. Passwords and card numbers are not saved. A watched page can only trigger a sentence made from your own words. "No, don't send it" takes back an earlier permission to send.
+- **Macros give no extra rights either**: A macro is a checked list of steps, not a program. It is saved only after you approved it, runs under the same rules as a spoken request, and asks once before it opens the addresses of a sheet. What a sheet or a page says never becomes an order.
+- **No content on disk**: Screenshots and audio live in memory only. Daily step logs in `data/log/` record timings and string lengths instead of text, and prune entries older than 14 days. Macros and routines hold the steps and usual values that you approved. Optional remembered preferences in `data/memory.md` are policy-gated (secrets and untrusted screen text are refused/asked) and can be cleared anytime.
+
+The design and its reasons are in [docs/PLAN.md](docs/PLAN.md); threats and their controls, with the tests that check them, in [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md).
 
 ## Demo: drawing in Paint
 
@@ -105,6 +143,10 @@ About the captures: the voice was synthetic and fed in where the microphone norm
 
 ## Measured performance and current limits
 
+Splitting requests into steps (`evals/eval_errands.py`), 16 December 2026: 17 of 20 and 18 of 20 new requests right on the first run, in about 0.3 seconds each. Both sets were used for improvements afterwards, so these first numbers are the honest ones.
+
+Times from single runs on the same day: news and mail draft 10 seconds, a question answered from Wikipedia 6 seconds, a small script with Claude 48 seconds, a web page with Claude about 3 minutes.
+
 Task benchmark (`evals/live_tasks.py --set new`): 18 short tasks in everyday Windows apps and a test window, results checked by code, two monitors, both GPU models, 15 December 2026, before the drawing features were added.
 
 | | Result |
@@ -122,7 +164,15 @@ Known limits:
 - Drawings come from a library, so every cat looks like the same cat. It cannot copy a photo or a style.
 - "Undo that" takes back the last line of a drawing, not all of it.
 - Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so.
+- Watching compares words; it does not judge whether something is finished. In a browser the watched tab must stay in front of its window, and the window must not be minimized.
+- A routine stops at the first request that fails or needs an answer.
+- Drafts of macros by the small model can be wrong: 5 of 8 new descriptions were right on the first run. Read the summary and say "test it" before you save. Macros work with Google Sheets, not with Excel files.
+- Corrections, numbers, routines, macros and watching are understood in English only.
 - Long or unfamiliar workflows can get stuck. A task ends after 20 steps at the latest and says where it stopped.
+- From Google News it reads headlines, sources and times, not the articles.
+- A draft is handed to Gmail inside a web address, so its text also ends up in your browser history.
+- "The program works" means that its last check in the sandbox passed. The model wrote that check too, so try the program before you rely on it.
+- MiMo Flash finished a photo renaming script here but not a tic tac toe page.
 - No wake word, full-duplex voice, scheduled tasks, or opening arbitrary files by name.
 - Windows running as administrator cannot be controlled when OpenSkyDive runs as a normal user (by design).
 
@@ -140,7 +190,7 @@ uv run mypy                         # static type check (src/)
 uv run python scripts/fetch_models.py --check  # verify all 14 model/engine files
 ```
 
-Last full run, 16 December 2026: 380 unit tests passed; 29 live and model tests passed, and the two-monitor test was skipped because only one screen was connected.
+Last full run, 17 December 2026: 831 unit tests passed; 29 live and model tests passed, and the two-monitor test was skipped because only one screen was connected.
 
 ## Models and licences
 
@@ -164,6 +214,13 @@ Ideas that shaped this version, and projects to look at if this one does not fit
 - [SketchAgent](https://arxiv.org/abs/2411.17673): a language model that draws stroke by stroke on a grid. It relies on a large cloud model; trying the same with a 4B model is what failed here.
 - [From Imperative to Declarative](https://arxiv.org/abs/2510.04607): let the model say what it wants and code carry out the steps on the screen.
 - [OSWorld-Human](https://arxiv.org/abs/2506.16042): most of the waiting time of computer-use agents is spent on model calls, so everyday commands skip them here.
-- Other open assistants in the same spirit: [localdive](https://github.com/EschatiaLabs/localdive), [opensky](https://github.com/Abhishek764/opensky), [openskydive by wr-web](https://github.com/wr-web/openskydive), and for macOS [freefall](https://github.com/walidboulanouar/freefall). The idea to handle simple commands without a model comes from the second and third. No code was taken from them.
+- Other open assistants in the same spirit, and the ideas that came from them. No code was taken.
+  - [opensky by saadkamal](https://github.com/saadkamal/opensky): numbered controls, named routines, "again"
+  - [OpenSkydive by nafisfaysal](https://github.com/nafisfaysal/OpenSkydive): exact names before any model
+  - [altitude](https://github.com/carbongotfound/altitude): "tell me when the page says ...", corrections during a task
+  - [localdive](https://github.com/EschatiaLabs/localdive): corrections during a task, starting with Windows
+  - [opendive](https://github.com/BOT-HARI-01/opendive): numbered controls
+  - [freefall](https://github.com/walidboulanouar/freefall): "a little more"
+  - [opensky by Abhishek764](https://github.com/Abhishek764/opensky) and [openskydive by wr-web](https://github.com/wr-web/openskydive): simple commands without a model
 
 OpenSkyDive is an independent project and is not affiliated with or endorsed by OpenAI.

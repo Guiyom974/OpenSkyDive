@@ -174,6 +174,17 @@ def foreground(own_pids: frozenset[int] = frozenset()) -> int:
     return 0 if _pid_of(hwnd) in own_pids else hwnd
 
 
+def visible_instead_of(hwnd: int, own_pids: frozenset[int] = frozenset()) -> int:
+    """Return ``hwnd``, or the frontmost visible window of the same program if ``hwnd`` itself cannot be seen.
+
+    When a running Firefox is given an address, Windows sometimes leaves the keyboard with a hidden helper window of it.
+    """
+    if user32.IsWindowVisible(hwnd):
+        return hwnd
+    pid = _pid_of(hwnd)
+    return next((w.hwnd for w in list_windows(own_pids) if w.pid == pid), 0)
+
+
 def exists(hwnd: int) -> bool:
     """Return whether the window is still there."""
     return bool(user32.IsWindow(hwnd))

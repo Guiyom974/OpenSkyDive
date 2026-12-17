@@ -1,0 +1,436 @@
+"""The browser for macros: open pages, click the first result, read a Google Sheet and write into its cells.
+
+Everything goes through the same policy, guard and confirmations as any other action (:class:`WebDesk` is a
+:class:`~openskydive.desktop.Desktop`). Nothing is taken for granted: a cell is written only after the editor has shown
+its name and its old content, and only tabs that were opened here are closed.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import re
+import time
+from typing import Any
+
+from openskydive import windows
+from openskydive.desktop import PAGE_LOAD_S, Desktop, Outcome, why_not_open
+from openskydive.keys import parse
+from openskydive.pages import (
+    BROWSERS,
+    Page,
+    asks_for_human,
+    first_result,
+    page_problem,
+    wants_sign_in,
+)
+from openskydive.sheets import Cell, SheetRef, Table, find_sheet, table_from_grid
+from openskydive.state import Element, Window, clean, word_list
+from openskydive.tools import Call
+from openskydive.uia import UiaError
+
+log = logging.getLogger(__name__)
+
+CELL_S, LINK_S = 4.0, 12.0
+# How long a page may keep changing before it is used as it is; some never come to rest.
+STILL_S = 8.0
+SHEETS_TITLE = re.compile(r"\s+-\s+Google (?:Drive|Sheets)\b.*$")
+
+
+class StepError(RuntimeError):
+    """A step of a macro did not work. ``fatal`` means that going on with the next row makes no sense."""
+
+    def __init__(self, text: str, *, fatal: bool = False) -> None:
+        """Keep the reason, which the user will hear."""
+        super().__init__(text)
+        self.fatal = fatal
+
+
+def _need(stop: Outcome | None) -> None:
+    """Turn a refusal by the policy or the user into an error."""
+    if stop is not None:
+        declined = stop.status == "declined"
+        raise StepError("you did not agree" if declined else stop.text, fatal=declined)
+
+
+class WebDesk(Desktop):
+    """Hands for the steps of a macro. One instance serves one run."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Take the same parts as :class:`Desktop`."""
+        super().__init__(*args, **kwargs)
+        # The editor tab for each sheet, kept open between rows: the window and the identity of the tab.
+        self._editors: dict[SheetRef, tuple[int, tuple[int, ...]]] = {}
+        # The tabs that were opened here. A tab that the user opens meanwhile is not among them.
+        self._own_tabs: set[tuple[int, ...]] = set()
+
+    # --- tabs --------------------------------------------------------------------------------------------------------
+
+    def open_tabs(self) -> frozenset[tuple[int, ...]]:
+        """Return the identities of all browser tabs, to find out later which ones are new."""
+        return frozenset(tab.number for _, tabs in self._all_tabs() for tab in tabs)
+
+    def _all_tabs(self) -> list[tuple[int, list[Any]]]:
+        found = []
+        for window in windows.list_windows(self._own_pids):
+            if window.exe.casefold() in BROWSERS and not window.minimized:
+                with contextlib.suppress(UiaError):
+                    found.append((window.hwnd, self._uia.tabs(window.hwnd)))
+        return found
+
+    def close_new_tabs(self, before: frozenset[tuple[int, ...]]) -> None:
+        """Close the tabs that were opened here since ``before``, except the editor of a sheet.
+
+        Ctrl+W goes out only while a new tab is in front, so that no tab of the user's can be closed.
+        """
+        keep = before | {number for _, number in self._editors.values()}
+        for hwnd, tabs in self._all_tabs():
+            for tab in tabs:
+                if tab.number not in self._own_tabs - keep or not self._uia.select_tab(hwnd, tab.number):
+                    continue
+                since = self._ready(windows.describe(hwnd))
+                front = self._soon(lambda h=hwnd, n=tab.number: self._is_front(h, n) or None)  # type: ignore[misc]
+                if front:
+                    self._inputs.press(parse("ctrl+w"), windows.foreground(self._own_pids), since)
+                    time.sleep(0.2)
+
+    def close_editors(self) -> None:
+        """Close the editor tabs at the end of a run. Call it only after the sheet has shown what was written."""
+        editors = frozenset(number for _, number in self._editors.values())
+        self._editors.clear()
+        self.close_new_tabs(frozenset(self._own_tabs) - editors)
+
+    def _is_front(self, hwnd: int, number: tuple[int, ...]) -> bool:
+        return any(tab.selected and tab.number == number for tab in self._uia.tabs(hwnd))
+
+    def _open_tab(self, url: str, look: Any) -> tuple[Any, Window]:
+        """Open ``url`` and wait until ``look`` finds what it needs in a tab that was not there before."""
+        before = self.open_tabs()
+
+        def in_new_tab(window: Window) -> Any:
+            front = [tab for tab in self._uia.tabs(window.hwnd) if tab.selected]
+            # Without any tabs to see, such as in full screen, the content alone has to decide.
+            if front and all(tab.number in before for tab in front):
+                return None
+            self._own_tabs |= {tab.number for tab in front}
+            return look(window)
+
+        found, window = self._open_page(url, in_new_tab)
+        if found is None or window is None:
+            signing = window is not None and wants_sign_in(window.title)
+            raise StepError(why_not_open("the page", window), fatal=window is None or signing)
+        return found, window
+
+    # --- pages -------------------------------------------------------------------------------------------------------
+
+    def allow_addresses(self, addresses: frozenset[str], source: str) -> None:
+        """Ask once for all addresses that a run will open.
+
+        Raises:
+            StepError: if the user does not agree.
+        """
+        _need(self._approve(self._policy.open_many(addresses, source)))
+        self._policy.allow_addresses(addresses)
+
+    def open_address(self, url: str) -> str:
+        """Open a page, wait until it is there and still, and return its title.
+
+        Raises:
+            StepError: if it does not load.
+        """
+        _need(self._approve(self._policy.open_url(url)))
+        looks: list[Page] = []
+        started = time.perf_counter()
+
+        def loaded(window: Window) -> Page | None:
+            page = self._uia.page(window.hwnd)
+            if page is None or not self._uia.address(window.hwnd).startswith(("https://", "http://")):
+                return None
+            looks.append(page)
+            still = len(looks) > 1 and looks[-1] == looks[-2] and bool(page.raw.strip() or page.pieces)
+            return page if still or time.perf_counter() - started > STILL_S else None
+
+        page, window = self._open_tab(url, loaded)
+        self._check_page(page, window)
+        return clean(page.title)
+
+    def _check_page(self, page: Page, window: Window) -> None:
+        links, _ = self._uia.links(window.hwnd)
+        if problem := page_problem(page.raw, [link.value for link in links]):
+            raise StepError(problem)
+        if asks_for_human(page.title, page.raw):
+            raise StepError("the site wants proof that you are a person; please do that yourself", fatal=True)
+
+    def page_values(self) -> dict[str, str]:
+        """Return title, address and text of the page in front, for conditions and for noting them in a sheet.
+
+        Raises:
+            StepError: if there is no page or it may not be read.
+        """
+        window = self._front_browser()
+        _need(self._approve(self._policy.read(window)))
+        page = self._uia.page(window.hwnd)
+        if page is None:
+            raise StepError("there is no web page in front")
+        return {"page.title": page.title, "page.address": self._uia.address(window.hwnd), "page.text": page.raw}
+
+    def settle(self) -> None:
+        """Wait until the page in front has stopped changing, or for :data:`STILL_S` at most."""
+        window = self._front_browser()
+        deadline = time.perf_counter() + STILL_S
+        last: Page | None = None
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(0.4)
+            with contextlib.suppress(UiaError):
+                now = self._uia.page(window.hwnd)
+                if now is not None and now == last:
+                    return
+                last = now
+
+    def wait_for(self, text: str) -> None:
+        """Wait until the window in front says ``text``.
+
+        Raises:
+            StepError: if it does not within :data:`~openskydive.desktop.PAGE_LOAD_S` seconds.
+        """
+        window = self._active(self.observe("", beyond=False))
+        _need(self._approve(self._policy.read(window)))
+        wanted = word_list(text)
+        deadline = time.perf_counter() + PAGE_LOAD_S
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            with contextlib.suppress(UiaError):
+                said = word_list(self._uia.text(window.hwnd))
+                if any(said[i : i + len(wanted)] == wanted for i in range(len(said) - len(wanted) + 1)):
+                    return
+            time.sleep(0.4)
+        raise StepError(f'"{clean(text, 60)}" did not appear')
+
+    def click_result(self, name: str = "") -> str:
+        """Click the link called ``name``, or the first result, and return the name of the link.
+
+        Raises:
+            StepError: if there is none, if it may not be clicked, or if nothing opens.
+        """
+        window = self._front_browser()
+        address = self._uia.address(window.hwnd)
+        links, areas = self._uia.links(window.hwnd)
+        if problem := page_problem("", [link.value for link in links]):
+            raise StepError(problem)
+        link = _called(name, links) if name else first_result(links, areas, address)
+        if link is None:
+            raise StepError(f'there is no link "{clean(name, 60)}"' if name else "there is no result link on the page")
+        self._uia.scroll_into_view(link)
+        self._ui.highlight(self._uia.live(link).rect)
+        _need(self._approve(self._policy.click(link, window, picked=bool(name)), link.rect))
+        self._ready(window)
+        before = (address, self._front_tab(window))
+        if self._uia.activate(link) is None:
+            raise StepError("the link cannot be clicked")
+        deadline = time.perf_counter() + LINK_S
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(0.25)
+            with contextlib.suppress(UiaError):
+                now = (self._uia.address(window.hwnd), self._front_tab(window))
+                if now != before and now[0].startswith(("https://", "http://")):
+                    if now[1] != before[1]:
+                        self._own_tabs.add(now[1])
+                    self.settle()
+                    if (page := self._uia.page(window.hwnd)) is not None:
+                        self._check_page(page, window)
+                    return clean(link.name)
+        raise StepError(f'nothing opened after clicking "{clean(link.name, 60)}"')
+
+    def _front_tab(self, window: Window) -> tuple[int, ...]:
+        return next((tab.number for tab in self._uia.tabs(window.hwnd) if tab.selected), ())
+
+    def _front_browser(self) -> Window:
+        window = self._active(self.observe("", beyond=False))
+        if window.exe.casefold() not in BROWSERS:
+            raise StepError("there is no web page in front")
+        return window
+
+    def front_address(self) -> str:
+        """Return the address of the page in front; empty if the window in front is no browser."""
+        window = self.observe("", beyond=False).active
+        if window is None or window.exe.casefold() not in BROWSERS or self._policy.is_sensitive(window):
+            return ""
+        return self._uia.address(window.hwnd)
+
+    def sheet_called(self, title: str) -> SheetRef | None:
+        """Find a sheet by the title of its open tab, bring it to the front and return it."""
+        wanted = word_list(title)
+        fitting = [
+            (hwnd, tab.number)
+            for hwnd, tabs in self._all_tabs()
+            for tab in tabs
+            if wanted and word_list(SHEETS_TITLE.sub("", tab.title)) == wanted and SHEETS_TITLE.search(tab.title)
+        ]
+        if len(fitting) != 1 or not self._uia.select_tab(*fitting[0]):
+            return None
+        windows.focus(fitting[0][0])
+        return self._soon(lambda: find_sheet(self._uia.address(fitting[0][0])))
+
+    def write_field(self, name: str, text: str, mode: str) -> bool:
+        """Write into the one field called ``name``; return ``False`` if it takes the planner to find it.
+
+        Raises:
+            StepError: if the field did not take the text.
+        """
+        seen = self.observe(name)
+        fields = [e for e in seen.elements if e.takes_text and word_list(e.name) == word_list(name)]
+        if len(fields) != 1:
+            return False
+        outcome = self.perform(Call("write", {"element": fields[0].id, "text": text, "mode": mode}), seen, name)
+        if outcome.status == "declined":
+            _need(outcome)
+        if outcome.status == "failed":
+            raise StepError(outcome.text)
+        return True
+
+    # --- sheets ------------------------------------------------------------------------------------------------------
+
+    def read_sheet(self, ref: SheetRef) -> Table:
+        """Read a sheet from Google's HTML view, in a tab that is closed again.
+
+        Raises:
+            StepError: if it cannot be read, for example because the browser is not signed in.
+        """
+        before = self.open_tabs()
+        looks: list[Any] = []
+
+        def complete(window: Window) -> Table | None:
+            found = self._uia.grid(window.hwnd)
+            if found is None:
+                return None
+            looks.append(found)
+            if len(looks) < 2 or looks[-1] != looks[-2]:
+                return None
+            return table_from_grid(SHEETS_TITLE.sub("", found[0]), found[1])
+
+        try:
+            table, _ = self._open_tab(ref.table_address, complete)
+        except StepError as exc:
+            hint = "I cannot read that sheet. Is the address right, and is the browser signed in to Google?"
+            raise StepError(hint, fatal=True) from exc
+        finally:
+            self.close_new_tabs(before)
+        return table
+
+    def write_cell(
+        self, ref: SheetRef, table: Table, row: int, letter: str, text: str, *, column: str, counted: bool
+    ) -> None:
+        """Write ``text`` into one cell, after making sure that the row is still the one that was read.
+
+        Raises:
+            StepError: if the sheet has changed, may not be edited, or did not take the text.
+        """
+        _need(self._approve(self._policy.fill_cell(text, column, counted)))
+        window = self._show_editor(ref, f"{letter}{row}")
+        if mark := _mark_of(table, row, letter):
+            shown = self._open_cell(window, ref, f"{mark}{row}")
+            self._press("esc", window)
+            if not shown.startswith("=") and _squeeze(shown) != _squeeze(table.cell(row, mark).text):
+                raise StepError("the sheet was changed meanwhile, so I stopped writing into it", fatal=True)
+        cell = f"{letter}{row}"
+        old = self._open_cell(window, ref, cell)
+        if old.strip() and not table.cell(row, letter).text.strip():
+            self._press("esc", window)
+            raise StepError(f"somebody has filled in {cell} meanwhile, so I left it", fatal=True)
+        # A leading sign would make a formula of the text.
+        typed = f"'{text}" if text[:1] in {"=", "+", "-", "@"} else text
+        self._press("ctrl+a", window)
+        if typed:
+            self._inputs.type_text(typed, windows.foreground(self._own_pids), self._ready(window))
+        else:
+            self._press("delete", window)
+        if not self._soon(lambda: self._holds(cell, typed) or None):
+            # Sheets completes a beginning that other cells have; Delete removes what it has added.
+            self._press("delete", window)
+            if not self._soon(lambda: self._holds(cell, typed) or None):
+                self._press("esc", window)
+                raise StepError(f"{cell} did not take the text")
+        self._press("enter", window)
+        time.sleep(0.2)
+        # The next write into this row must not take this change for somebody else's.
+        table.cells.setdefault(row, {})[letter] = Cell(text)
+
+    def _press(self, keys: str, window: Window) -> None:
+        self._inputs.press(parse(keys), windows.foreground(self._own_pids), self._ready(window))
+
+    def _show_editor(self, ref: SheetRef, cell: str) -> Window:
+        """Bring the editor of the sheet to the front, in a tab of its own that stays open."""
+        known = self._editors.get(ref)
+        if known and windows.exists(known[0]) and self._uia.select_tab(*known):
+            window = windows.describe(known[0])
+            self._ready(window)
+            return window
+
+        def editing(window: Window) -> bool | None:
+            return find_sheet(self._uia.address(window.hwnd)) == ref or None
+
+        _, window = self._open_tab(ref.cell_address(cell), editing)
+        self._editors[ref] = (window.hwnd, self._front_tab(window))
+        # The address is there before the editor is; it takes keys only once it has drawn the cells.
+        time.sleep(2.5)
+        return window
+
+    def _open_cell(self, window: Window, ref: SheetRef, cell: str) -> str:
+        """Select ``cell`` through the address bar, open it for editing, and return its content."""
+        self._press("ctrl+l", window)
+        bar = self._soon(self._address_bar)
+        if bar is None:
+            raise StepError("the address bar did not take the keyboard")
+        if not self._uia.set_value(bar, ref.cell_address(cell)):
+            self._inputs.type_text(ref.cell_address(cell), windows.foreground(self._own_pids), self._ready(window))
+        self._press("enter", window)
+        deadline = time.perf_counter() + CELL_S
+        while time.perf_counter() < deadline:
+            time.sleep(0.4)
+            self._press("f2", window)
+            time.sleep(0.15)
+            now = self._editor()
+            if now and now[0] == cell:
+                return now[1]
+            if now and now[0]:
+                # Still on the cell before: leave it as it is and look again.
+                self._press("esc", window)
+        raise StepError("I cannot edit that sheet. Do you have the right to change it?", fatal=True)
+
+    def _address_bar(self) -> Element | None:
+        focused = self._uia.focused()
+        is_bar = focused is not None and focused.type in {"Edit", "ComboBox"} and "docs.google" in focused.value
+        return focused if is_bar else None
+
+    def _editor(self) -> tuple[str, str] | None:
+        """Return the name of the cell that is being edited and its content, or ``None``."""
+        with contextlib.suppress(UiaError):
+            focused = self._uia.focused()
+            if focused is not None and re.fullmatch(r"[A-Z]{1,3}\d{1,7}", focused.name.strip()):
+                return focused.name.strip(), focused.value.replace("﻿", "")
+        return None
+
+    def _holds(self, cell: str, text: str) -> bool:
+        now = self._editor()
+        return now is not None and now[0] == cell and _squeeze(now[1]) == _squeeze(text)
+
+
+def _squeeze(text: str) -> str:
+    return re.sub(r"\s+", "", text).casefold()
+
+
+def _mark_of(table: Table, row: int, letter: str) -> str | None:
+    """Choose the cell by which a row is recognised: its longest text that is not just a number or a date."""
+    cells = table.cells.get(row, {})
+    useful = {name: c.text for name, c in cells.items() if name != letter and re.search(r"[^\W\d_]{3}", c.text)}
+    return max(useful, key=lambda name: len(useful[name]), default=None)
+
+
+def _called(name: str, links: tuple[Element, ...]) -> Element | None:
+    """Return the first link with exactly this name, or else the first whose name contains it."""
+    wanted = word_list(name)
+    exact = [link for link in links if word_list(link.name) == wanted]
+    part = [link for link in links if wanted and set(wanted) <= set(word_list(link.name))]
+    return next(iter(exact or part), None)

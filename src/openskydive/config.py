@@ -7,15 +7,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from openskydive.guard import TALK_KEYS
+from openskydive.pages import is_address
 from openskydive.paths import CONFIG_PATH, INSTRUCTIONS_PATH
 from openskydive.policy import DEFAULT_BLOCKED_TITLES
 
 MAX_INSTRUCTIONS = 2000
 
 ActionSpeed = Literal["deliberate", "balanced", "fast"]
+HelperName = Literal["mimo", "claude", "poe"]
+# Model names are passed to other programs, so nothing that could look like an option gets through.
+MODEL_NAME = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$"
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,32 @@ class Config(BaseModel):
     # Know-how per program, for example "excel.exe" = "...".
     tips: dict[str, str] = Field(default_factory=dict)
     blocked_windows: tuple[str, ...] = DEFAULT_BLOCKED_TITLES
+    # How mails are signed; empty leaves it to the signature in Gmail.
+    your_name: str = Field(default="", max_length=60)
+    # Mail addresses by the name that is said, for example "marek" = "marek@example.com".
+    contacts: dict[str, str] = Field(default_factory=dict)
+    # Models outside of this computer. None is used unless it is listed here.
+    helpers: tuple[HelperName, ...] = ()
+    coder: Literal["local", "mimo", "claude", "poe"] = "local"
+    skills: tuple[str, ...] = ()
+    mimo_model: str = Field(default="xiaomi/mimo-v2.6-flash", pattern=MODEL_NAME)
+    claude_model: str = Field(default="sonnet", pattern=MODEL_NAME)
+    poe_model: str = Field(default="claude-haiku-4.5", pattern=MODEL_NAME)
+    # The most that one task may cost on Poe.
+    poe_points: int = Field(default=2000, ge=0, le=100_000)
+
+    @field_validator("contacts")
+    @classmethod
+    def _real_addresses(cls, value: dict[str, str]) -> dict[str, str]:
+        if wrong := next((name for name, address in value.items() if not is_address(address)), None):
+            raise ValueError(f"the mail address of {wrong} is not valid")
+        return value
+
+    @model_validator(mode="after")
+    def _coder_is_switched_on(self) -> Config:
+        if self.coder != "local" and self.coder not in self.helpers:
+            raise ValueError(f"coder is {self.coder}, so helpers must contain it as well")
+        return self
 
     @field_validator("talk_key")
     @classmethod

@@ -1,0 +1,333 @@
+{
+  "about": "Requests and the kinds of steps they should be split into. An empty list means: an ordinary request for the agent. 'dev' was used while writing the prompt. 'new' and 'final' were each written before their first run; both scored 17 and 18 of 20 then, and their misses led to changes, so only those first numbers are honest estimates.",
+  "dev": [
+    {"say": "Look at the news about AI on Google News, then draft a mail to Taeko about it",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "0.about": "ai",
+        "1.to": "taeko"
+      }
+    },
+    {"say": "What is in the news about electric cars?",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google news",
+        "0.about": "electric cars"
+      }
+    },
+    {"say": "Write a Python script that renames photos by date",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Summarize this page and put the summary into Notepad",
+      "want": [
+        "read",
+        "note"
+      ],
+      "args": {
+        "0.site": "this page"
+      }
+    },
+    {"say": "Open Notepad and then write hello world",
+      "want": []
+    },
+    {"say": "Draft an email to Ben saying that I will be ten minutes late",
+      "want": [
+        "mail"
+      ],
+      "args": {
+        "0.to": "ben"
+      }
+    },
+    {"say": "Look up who designed the Sydney Opera House",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "wikipedia"
+      }
+    },
+    {"say": "Scroll down and then click on Save",
+      "want": []
+    },
+    {"say": "Open Paint, then draw a sailboat",
+      "want": []
+    },
+    {"say": "Search Google for flights to Tokyo and tell me what you find",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google"
+      }
+    }
+  ],
+  "new": [
+    {"say": "Check the latest headlines on climate change and write an email to Sophie with the three most important ones",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "1.to": "sophie"
+      }
+    },
+    {"say": "Find out what the James Webb telescope is and draft a short mail about it to my brother",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "1.to": "my brother"
+      }
+    },
+    {"say": "Make a small program that converts Celsius to Fahrenheit and test it",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Read this article and draft an e-mail to the team with the main points",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "this page",
+        "1.to": "the team"
+      }
+    },
+    {"say": "Google the opening hours of the Louvre and note them down in Notepad",
+      "want": [
+        "read",
+        "note"
+      ],
+      "args": {
+        "0.site": "google"
+      }
+    },
+    {"say": "Write me a web page with a tic tac toe game",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Open the calculator, then compute 17 times 23",
+      "want": []
+    },
+    {"say": "Open Settings and then turn on dark mode",
+      "want": []
+    },
+    {"say": "Maximize the window after that scroll to the bottom",
+      "want": []
+    },
+    {"say": "News about Nvidia please",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google news",
+        "0.about": "nvidia"
+      }
+    },
+    {"say": "Ask MiMo to explain recursion in two sentences",
+      "want": [
+        "ask"
+      ],
+      "args": {
+        "0.helper": "mimo"
+      }
+    },
+    {"say": "Use Claude to write a script that counts the words in a text file",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Write a mail to Jonas and Mia that the meeting moves to Friday at three",
+      "want": [
+        "mail"
+      ],
+      "args": {
+        "0.to": "jonas and mia"
+      }
+    },
+    {"say": "Look at the news on space, summarize it in Notepad and draft a mail to Li Wei about it",
+      "want": [
+        "read",
+        "note",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "2.to": "li wei"
+      }
+    },
+    {"say": "Move the mail window to the left half of the screen",
+      "want": []
+    },
+    {"say": "Open my mail",
+      "want": []
+    },
+    {"say": "Search for the file budget in File Explorer",
+      "want": []
+    },
+    {"say": "Draft a mail to anna@example.com that the invoice is paid",
+      "want": [
+        "mail"
+      ],
+      "args": {
+        "0.to": "anna@example.com"
+      }
+    },
+    {"say": "Write a script that draws a bar chart of the numbers 3, 7 and 5, then open the calculator",
+      "want": [
+        "code",
+        "computer"
+      ]
+    },
+    {"say": "How tall is Mount Fuji? Look it up on Wikipedia and mail it to Ken",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "wikipedia",
+        "1.to": "ken"
+      }
+    }
+  ],
+  "final": [
+    {"say": "Any news on the Mars mission? Put it in a mail to Priya",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "1.to": "priya"
+      }
+    },
+    {"say": "Create a small game where you guess a number",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Type good morning everyone into Notepad and then press enter",
+      "want": []
+    },
+    {"say": "Compose a poem about the sea and put it in Notepad",
+      "want": [
+        "note"
+      ]
+    },
+    {"say": "Send a mail to Tom that dinner is at eight",
+      "want": [
+        "mail"
+      ],
+      "args": {
+        "0.to": "tom"
+      }
+    },
+    {"say": "Look up the population of Norway on Wikipedia",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "wikipedia"
+      }
+    },
+    {"say": "Open Firefox, then go to wikipedia.org",
+      "want": []
+    },
+    {"say": "Make a script that finds duplicate files and run it",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "What does this page say about refunds? Draft a mail to the seller asking for one",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "this page",
+        "1.to": "the seller"
+      }
+    },
+    {"say": "Undo that and then zoom in",
+      "want": []
+    },
+    {"say": "Search the web for a pancake recipe and write it into Notepad",
+      "want": [
+        "read",
+        "note"
+      ],
+      "args": {
+        "0.site": "google"
+      }
+    },
+    {"say": "Ask Claude what a good name for a bakery would be and mail the answer to Nina",
+      "want": [
+        "ask",
+        "mail"
+      ],
+      "args": {
+        "0.helper": "claude",
+        "1.to": "nina"
+      }
+    },
+    {"say": "Create a new folder called reports, then open it",
+      "want": []
+    },
+    {"say": "Today's headlines about football",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google news",
+        "0.about": "football"
+      }
+    },
+    {"say": "Build me a web page that shows a clock",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Draw a cat in Paint, then write a mail to Emma that the picture is ready",
+      "want": [
+        "computer",
+        "mail"
+      ],
+      "args": {
+        "1.to": "emma"
+      }
+    },
+    {"say": "Find out when the next solar eclipse is",
+      "want": [
+        "read"
+      ]
+    },
+    {"say": "Write a program that sorts a list of names, use MiMo",
+      "want": [
+        "code"
+      ]
+    },
+    {"say": "Click on the search field",
+      "want": []
+    },
+    {"say": "Read the news about the weather in Singapore, then tell me if I need an umbrella",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google news"
+      }
+    }
+  ]
+}

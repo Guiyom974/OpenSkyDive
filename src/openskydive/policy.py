@@ -162,6 +162,8 @@ _SAVING = (
     "enregistr", "sauv", "garde", "speicher", "sicher", "guard",
     "salv", "opsla", "bewaar", "zapis", "spara",
 )  # fmt: skip
+# Words that show that the user wants a mail; "mail" is understood in most of the languages that the app hears.
+_MAIL_WORDS = frozenset("mail mails email emails gmail draft courriel correo posta".split())
 _SECRET_MEMORY_RE = re.compile(r"\b(?:password|passcode|pin|api[_\s-]?key|secret|token|ssn|cvv)\b", re.I)
 
 
@@ -173,6 +175,19 @@ def _kind_of_word(name: str) -> Tier | None:
     if found & _DESTROYING_WORDS or any(p in folded for p in _DESTROYING_PARTS):
         return Tier.ASK
     return None
+
+
+def without_risky_words(text: str) -> str:
+    """Return ``text`` without the words that would permit sending, deleting and the like.
+
+    Used when the user takes something back: "no, don't send it" must not count as having asked to send.
+    """
+    return " ".join(part for part in text.split() if _kind_of_word(part) is None)
+
+
+def holds_secret(text: str) -> bool:
+    """Return whether ``text`` seems to contain a password, a key or a card number, which is never stored."""
+    return _looks_like_card(text) or bool(_SECRET_MEMORY_RE.search(text))
 
 
 def _looks_like_card(text: str) -> bool:
@@ -198,11 +213,31 @@ class Policy:
         self._said_text = user_words.casefold()
         self._blocked = frozenset(w.casefold() for w in blocked_titles)
         self._grants: set[tuple[object, ...]] = set()
+        # Exact addresses that the user agreed to for this task, such as those in the rows of a sheet.
+        self._addresses: frozenset[str] = frozenset()
 
     def grant(self, verdict: Verdict) -> None:
         """Remember that the user approved this kind of action for the rest of the task."""
         if verdict.grant:
             self._grants.add(verdict.grant)
+
+    def open_many(self, addresses: frozenset[str], source: str) -> Verdict:
+        """Judge opening all ``addresses``, which were read from ``source`` and not said by the user."""
+        unknown = [a for a in sorted(addresses) if self.open_url(a).tier is not Tier.RUN]
+        if not unknown:
+            return RUN
+        hosts = sorted({(urlsplit(a).hostname or "").removeprefix("www.") for a in unknown})
+        shown = ", ".join(hosts[:4]) + (f" and {len(hosts) - 4} more sites" if len(hosts) > 4 else "")
+        pages = f"{len(unknown)} web pages" if len(unknown) > 1 else "1 web page"
+        return Verdict(
+            Tier.ASK_STRICT,
+            "these addresses are not your own words",
+            f'Open {pages} from "{clean(source, 60)}"? {clean(shown, 160)}',
+        )
+
+    def allow_addresses(self, addresses: frozenset[str]) -> None:
+        """Remember that the user agreed to exactly these addresses."""
+        self._addresses |= addresses
 
     def user_named(self, name: str) -> bool:
         """Return whether every meaningful word of ``name`` was said by the user."""
@@ -243,8 +278,12 @@ class Policy:
             return RUN
         return Verdict(tier, why, f'{action} in "{clean(window.title)}"?', grant)
 
-    def click(self, element: Element | None, window: Window, kind: str = "left") -> Verdict:
-        """Judge a click on ``element``, the control really found at the target; ``None`` if Windows reports none."""
+    def click(self, element: Element | None, window: Window, kind: str = "left", *, picked: bool = False) -> Verdict:
+        """Judge a click on ``element``, the control really found at the target; ``None`` if Windows reports none.
+
+        ``picked`` means that the user chose this very control by its number or full name. That answers the question
+        what an unknown button is, but buttons that send or delete still ask.
+        """
         if refusal := self._refusal(window):
             return refusal
         exe = window.exe.casefold()
@@ -271,7 +310,8 @@ class Policy:
                 return self._ask(Tier.ASK, "this may start a program", action, window)
             return RUN
         plain = re.sub(r"\s*\(.*?\)|\.\.\.$|…$", "", name.casefold()).strip()
-        if element.type in _SELECTING or plain in SAFE_NAMES or self.user_named(name) or exe in SIMPLE_APPS:
+        known = element.type in _SELECTING or plain in SAFE_NAMES or exe in SIMPLE_APPS
+        if known or picked or self.user_named(name):
             return RUN
         if exe in OUTWARD:
             return self._ask(Tier.ASK_STRICT, "I do not know this button", action, window)
@@ -376,6 +416,8 @@ class Policy:
             return Verdict(Tier.REFUSE, "that is not a normal web address")
         if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
             return Verdict(Tier.REFUSE, "that is not a normal web address")
+        if url in self._addresses:
+            return RUN
         host = parts.hostname.casefold().rstrip(".").removeprefix("www.")
         spoken = self._said_text.replace(" dot ", ".")
         labels = host.split(".")
@@ -389,6 +431,47 @@ class Policy:
         if (exact_host or named_site) and said_port and self.user_dictated(re.sub(r"[/?=&+%#._-]|%20", " ", rest)):
             return RUN
         return Verdict(Tier.ASK_STRICT, "you did not say this exact address", f'Open the web page "{clean(url, 300)}"?')
+
+    def search(self, site: str, about: str) -> Verdict:
+        """Judge opening the search page of a known site. Code makes the address; only the words tell anything."""
+        if self.user_dictated(about):
+            return RUN
+        return Verdict(
+            Tier.ASK_STRICT,
+            "these are not your exact words, and the site sees them",
+            f'Search {site} for "{clean(about)}"?',
+        )
+
+    def fill_cell(self, text: str, column: str, counted: bool) -> Verdict:
+        """Judge writing ``text`` into a cell of a sheet. ``counted`` means that code made it, such as a row number."""
+        if counted or not text or self.user_dictated(text):
+            return RUN
+        return Verdict(
+            Tier.ASK_STRICT,
+            "these are not your exact words, and others may see the sheet",
+            f'Write "{clean(text, 200)}" into the column {clean(column, 40)}?',
+        )
+
+    def read(self, window: Window) -> Verdict:
+        """Judge reading the whole text of the page or document in ``window``."""
+        return self._refusal(window) or RUN
+
+    def draft(self, subject: str) -> Verdict:
+        """Judge putting a mail into the user's mail account without sending it."""
+        if self._said & _MAIL_WORDS:
+            return RUN
+        return Verdict(Tier.ASK_STRICT, "you did not ask for a mail", f'Put the draft "{clean(subject)}" into Gmail?')
+
+    def send_to_helper(self, helper: str, place: str, text: str, attached: str) -> Verdict:
+        """Judge giving text to another model, which for all but the local one means that it leaves this computer."""
+        named = words(helper) <= self._said
+        if place == "this computer" or (named and not attached and self.user_dictated(text)):
+            return RUN
+        also = f" With it go {len(attached)} characters found by earlier steps." if attached else ""
+        return Verdict(
+            Tier.ASK_STRICT, f"this leaves your computer and goes to {place}",
+            f'Send this to {helper}? "{clean(text, 400)}"{also}',
+        )  # fmt: skip
 
     def draw(self, window: Window) -> Verdict:
         """Judge drawing canvas strokes in ``window``."""
@@ -420,7 +503,7 @@ class Policy:
 
     def remember(self, note: str) -> Verdict:
         """Judge saving a preference or note to local persistent memory."""
-        if _looks_like_card(note) or _SECRET_MEMORY_RE.search(note):
+        if holds_secret(note):
             return Verdict(Tier.REFUSE, "I do not save passwords, payment details or secrets in memory")
         asked_to_save = bool(self._said & _REMEMBER_WORDS)
         if asked_to_save and self.user_dictated(note):

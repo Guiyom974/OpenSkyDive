@@ -1,4 +1,4 @@
-"""Download and verify every file in ``models.lock.json`` into ``models/`` (the only networked step).
+"""Download and verify every file in ``models.lock.json`` into ``App/models`` (the only networked step).
 
 Downloads resume after an interruption, are checked against the pinned size and SHA-256, and are renamed into
 place only when the check passes, so a partial or tampered file is never used. The llama.cpp archives are

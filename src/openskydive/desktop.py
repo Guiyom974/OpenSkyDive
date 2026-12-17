@@ -11,28 +11,41 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, TypeVar
 
 from openskydive import apps, screens, windows
 from openskydive.composer import Composer, ComposerError
 from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.decider import Decider, DeciderError
 from openskydive.drawing import DrawSpecError, parse_shapes
+from openskydive.errands import Mail
 from openskydive.geometry import Point, Rect
 from openskydive.grounder import Grounder, GrounderError
 from openskydive.guard import Guard, Interrupted
 from openskydive.inputs import InputError, Inputs
 from openskydive.keys import UnknownKeyError, parse
 from openskydive.memory import MemoryStore
+from openskydive.pages import (
+    BROWSERS,
+    ComposeForm,
+    Page,
+    Site,
+    compose_form,
+    compose_url,
+    suggestions,
+    wants_sign_in,
+)
 from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict
+from openskydive.recent import Recent, worth_a_number
 from openskydive.sketch import Figure, arrange, find_drawing, free_area, is_house_part, unknown_things
 from openskydive.state import Element, Snapshot, Window, clean, show_breaks, words
 from openskydive.tools import Call
 from openskydive.uia import MAX_VALUE, Uia, UiaError, UiaTimeout
 
 log = logging.getLogger(__name__)
+T = TypeVar("T")
 
 SETTLE_MAX_S = 2.0
 APP_START_S = 12.0
@@ -56,6 +69,11 @@ _PAINT_COLOURS = {
     "green": "Green", "blue": "Turquoise", "purple": "Purple", "pink": "Rose",
 }  # fmt: skip
 SPOT_PX, SPOT_CHANGED = 120, 0.01
+PAGE_LOAD_S, REACTION_S = 25.0, 5.0
+# A page with less text than this is still loading.
+MIN_PIECES = 8
+# Actions after which numbers on the screen still fit.
+_LEAVES_SCREEN_ALONE = frozenset({"show_numbers", "look", "wait", "remember"})
 # How closely a planned stroke is checked for windows lying over it.
 STROKE_CHECK_PX = 24
 
@@ -105,6 +123,9 @@ class Interface(Protocol):
     def clear_annotations(self) -> None:
         """Hide any active visual annotations."""
 
+    def show_numbers(self, rects: Sequence[Rect]) -> None:
+        """Put the numbers 1, 2, 3 and so on next to ``rects``, in place of any other annotations."""
+
 
 class NeedsFreshLookError(RuntimeError):
     """The screen no longer matches what was planned or approved."""
@@ -130,6 +151,7 @@ class Desktop:
         speed: SpeedProfile | None = None,
         memory: MemoryStore | None = None,
         composer: Composer | None = None,
+        recent: Recent | None = None,
     ) -> None:
         """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short."""
         profile = speed or SPEED_PROFILES["balanced"]
@@ -140,6 +162,7 @@ class Desktop:
         self._settle_wait = profile.settle_wait
         self._memory = memory
         self._composer = composer
+        self._recent = recent or Recent()
         # Whether a colour of the current picture could not be chosen.
         self._pen_trouble = False
         # Only this process has windows of ours (the bar). Child processes must not be excluded: apps we start are some.
@@ -201,6 +224,10 @@ class Desktop:
             Stopped, Interrupted, GuardDead: from the guard; the task loop handles them.
         """
         handler: Callable[[Call, Snapshot, str], Outcome] = getattr(self, f"_do_{call.tool}")
+        if self._recent.numbers_shown and call.tool not in _LEAVES_SCREEN_ALONE:
+            # They would stay where they are while the controls below them move.
+            self._recent.hide()
+            self._ui.clear_annotations()
         try:
             return handler(call, seen, goal)
         except NeedsFreshLookError as exc:
@@ -265,7 +292,7 @@ class Desktop:
         kind = call.args["kind"]
         element = self._recheck(chosen)
         self._ui.highlight(element.rect)
-        verdict = self._policy.click(element, window, kind)
+        verdict = self._policy.click(element, window, kind, picked=self._recent.was_picked(chosen))
         if stop := self._approve(verdict, element.rect):
             return stop
         if verdict is not RUN:
@@ -892,6 +919,17 @@ class Desktop:
         self._ui.clear_annotations()
         return Outcome("ok", "cleared screen annotations")
 
+    def _do_show_numbers(self, _call: Call, seen: Snapshot, _goal: str) -> Outcome:
+        """Number what can be clicked. Only a spoken command leads here; the planner does not know this action."""
+        if stop := self._approve(self._policy.annotate(seen.active)):
+            return stop
+        chosen = worth_a_number(seen)
+        if not chosen:
+            return failed("there is nothing here that I could number")
+        self._recent.show(chosen)
+        self._ui.show_numbers([e.rect for e in chosen])
+        return Outcome("ok", f"numbered {len(chosen)} controls")
+
     def _do_wait(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
         seconds = int(call.args["seconds"])
         deadline = time.perf_counter() + seconds
@@ -953,6 +991,174 @@ class Desktop:
             return Outcome("ok", "the picture changed at that spot")
         return outcome
 
+    # --- whole pages and mails (used by openskydive.workflow) --------------------------------------------------------
+
+    def read_site(self, site: Site, about: str) -> tuple[Outcome, Page | None]:
+        """Open the search page of ``site`` for ``about`` in the browser and read it once it has finished loading."""
+        if stop := self._approve(self._policy.search(site.name, about)):
+            return stop, None
+        looks: list[Page] = []
+
+        def complete(window: Window) -> Page | None:
+            page = self._uia.page(window.hwnd)
+            if page is None or site.mark not in f"{page.title} {window.title}".casefold():
+                return None
+            looks.append(page)
+            # News pages fill up bit by bit; two equal looks in a row mean that nothing more is coming.
+            settled = len(looks) > 2 and looks[-1].pieces == looks[-2].pieces
+            return page if settled and len(page.pieces) >= MIN_PIECES else None
+
+        page, window = self._open_page(site.url(about), complete)
+        if page is None:
+            return failed(why_not_open(site.name, window)), None
+        return Outcome("ok", f"read {site.name}"), page
+
+    def read_front(self) -> tuple[Outcome, Page | None]:
+        """Read the page or document in front."""
+        window = self._active(self.observe("", beyond=False))
+        if stop := self._approve(self._policy.read(window)):
+            return stop, None
+        try:
+            page = self._uia.page(window.hwnd)
+        except UiaError as exc:
+            return failed(str(exc)), None
+        if page is None or not page.gist():
+            return failed(f'I cannot read the text in "{clean(window.title)}"'), None
+        return Outcome("ok", "read the page"), page
+
+    def draft_mail(self, mail: Mail, to: str, address: str) -> Outcome:
+        """Open Gmail with ``mail`` filled in. It is never sent, whatever the user asked for.
+
+        Args:
+            mail: Subject and text.
+            to: The person as the user named them; may be empty.
+            address: Their mail address, if it is known.
+        """
+        if stop := self._approve(self._policy.draft(mail.subject)):
+            return stop
+        try:
+            url = compose_url(mail.subject, mail.body, address)
+        except ValueError:
+            return failed("the mail is too long to open it in Gmail")
+
+        def filled(window: Window) -> ComposeForm | None:
+            elements, _ = self._uia.snapshot(window.hwnd, [], mail.subject)
+            return compose_form(elements, mail.subject, mail.body)
+
+        form, window = self._open_page(url, filled)
+        if form is None or window is None:
+            return failed(why_not_open("Gmail", window))
+        ready = "The draft is open in Gmail. I have not sent it."
+        if address:
+            return Outcome("ok", "the draft is open in Gmail", ready)
+        if not to:
+            return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add who it goes to.")
+        try:
+            return self._choose_recipient(to, form, window, ready)
+        except (InputError, UiaError, Interrupted) as exc:
+            log.info("recipient not chosen: %s", exc)
+            return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add {clean(to, 40)} yourself.")
+
+    def _choose_recipient(self, to: str, form: ComposeForm, window: Window, ready: str) -> Outcome:
+        """Type a name into Gmail's recipient field and take the suggestion if only one person fits."""
+        since = self._ready(window)
+        # Gmail folds the recipients away while the text has the keyboard. Going back from the subject opens them again.
+        self._uia.focus(form.subject)
+        self._inputs.press(parse("shift+tab"), windows.foreground(self._own_pids), since)
+        field = self._soon(lambda: _text_box(self._uia.focused()))
+        if field is None:
+            raise InputError("the recipient field did not open")
+        self._inputs.type_text(to, windows.foreground(self._own_pids), since)
+        looks: list[list[str]] = []
+
+        def offered() -> list[Element] | None:
+            found = suggestions(self._uia.snapshot(window.hwnd, [], to)[0], to)
+            looks.append([e.name for e in found])
+            # The list first shows what the browser knows and then what the server adds.
+            return found if found and _same_twice(looks) else None
+
+        people = self._soon(offered) or []
+        name = clean(to, 40)
+        if len(people) != 1:
+            many = f"Gmail knows {len(people)} addresses for {name}; please click the right one in the list."
+            none = f"Gmail knows nobody called {name}; please enter the address."
+            return Outcome("ok", "the draft is open in Gmail", f"{ready} {many if people else none}")
+        person = people[0]
+        self._click_at(person, window, "left", since)
+        left = self._soon(lambda: not suggestions(self._uia.snapshot(window.hwnd, [], to)[0], to) or None)
+        if not left:
+            raise InputError("the suggestion was not taken")
+        return Outcome("ok", "the draft is open in Gmail", f"The draft to {name} is open in Gmail. I have not sent it.")
+
+    def _soon(self, look: Callable[[], T | None]) -> T | None:
+        """Return the first result of ``look`` that is not ``None``, or ``None`` after a few seconds."""
+        deadline = time.perf_counter() + REACTION_S
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(0.25)
+            with contextlib.suppress(UiaError):
+                if (found := look()) is not None:
+                    return found
+        return None
+
+    def _open_page(self, url: str, look: Callable[[Window], T | None]) -> tuple[T | None, Window | None]:
+        """Open ``url``, already judged, and wait until ``look`` finds what it needs in the browser in front.
+
+        Returns:
+            What ``look`` returned, ``None`` after :data:`PAGE_LOAD_S`, and the browser window if one is in front.
+        """
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        apps.open_url(url)
+        deadline = time.perf_counter() + PAGE_LOAD_S
+        window: Window | None = None
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            time.sleep(0.4)
+            front = windows.foreground(self._own_pids)
+            shown = windows.visible_instead_of(front, self._own_pids) if front else 0
+            if shown != front and not (shown and windows.focus(shown)):
+                continue
+            described = windows.describe(shown) if shown else None
+            if described is None or described.exe.casefold() not in BROWSERS or self._policy.is_sensitive(described):
+                continue
+            window = described
+            with contextlib.suppress(UiaError):
+                if (found := look(window)) is not None:
+                    self._target = window.hwnd
+                    self._opened.add(window.hwnd)
+                    return found, window
+        return None, window
+
+    def write_note(self, text: str) -> Outcome:
+        """Put ``text`` into a new, empty Notepad tab, so that nothing of the user's is changed."""
+        app = apps.match("notepad", self._installed)
+        if app is None:
+            return failed("Notepad is not installed")
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        opened = self._start(lambda: apps.launch(app), app.name)
+        if opened.status != "ok":
+            return opened
+        window = self._active(self.observe("", beyond=False))
+        if window.exe.casefold() != "notepad.exe":
+            return failed("Notepad did not come to the front")
+
+        def empty_page() -> tuple[Snapshot, Element] | None:
+            seen = self.observe("", beyond=False)
+            page = next((e for e in seen.elements if e.type in {"Document", "Edit"} and e.multiline), None)
+            return (seen, page) if page and not page.value.strip() else None
+
+        # Notepad brings back the texts of last time, so a tab of our own is needed.
+        self._inputs.press(parse("ctrl+n"), windows.foreground(self._own_pids), self._ready(window))
+        found = self._soon(empty_page)
+        if found is None:
+            return failed("Notepad did not open an empty page")
+        seen, page = found
+        return self.perform(Call("write", {"element": page.id, "text": text, "mode": "add"}), seen, "")
+
+    def may_send(self, helper: str, place: str, text: str, attached: str) -> Outcome | None:
+        """Ask, if needed, whether text may go to another model; ``None`` means that it may."""
+        return self._approve(self._policy.send_to_helper(helper, place, text, attached))
+
     # --- verifying ---------------------------------------------------------------------------------------------------
 
     def _pixels(self, window: Window) -> tuple[Rect, Any]:
@@ -972,6 +1178,23 @@ class Desktop:
         if screens.changed_fraction(before, screens.capture(region)) > PIXELS_CHANGED:
             return Outcome("ok", "the picture in the window changed")
         return failed("nothing changed")
+
+
+def why_not_open(name: str, window: Window | None) -> str:
+    """Explain why a page did not appear."""
+    if window is None:
+        return f"the browser did not open {name}"
+    if wants_sign_in(window.title):
+        return f"{name} wants you to sign in or to agree to something in the browser first"
+    return f"{name} did not load as expected; please look at the browser"
+
+
+def _text_box(element: Element | None) -> Element | None:
+    return element if element is not None and element.type in {"ComboBox", "Edit"} and not element.value else None
+
+
+def _same_twice(looks: list[list[str]]) -> bool:
+    return len(looks) > 1 and looks[-1] == looks[-2]
 
 
 def _picture_request(goal: str, what: str) -> str:

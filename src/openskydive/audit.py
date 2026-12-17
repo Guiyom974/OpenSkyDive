@@ -57,6 +57,10 @@ class Audit:
         """Record how a task ended."""
         self._write({"event": "end", "end": result.end, "steps": len(result.steps), "seconds": round(seconds, 1)})
 
+    def turn(self, index: int, row: int, state: str, seconds: float) -> None:
+        """Record one turn of a macro's loop, without what the row says."""
+        self._write({"event": "turn", "index": index, "row": row, "state": state, "seconds": round(seconds, 1)})
+
     def confirmation(self, strict: bool, approved: bool) -> None:
         """Record that the user was asked, and the answer."""
         self._write({"event": "confirm", "strict": strict, "approved": approved})

@@ -1,0 +1,257 @@
+{
+  "dev": [
+    {
+      "say": "Open a designated Google Sheet containing a list of website URLs. Loop through N rows, tracking the current row with a counter. For each row, check the status column, whether the site has already been marked, and skip it if so. Visit the URL, wait for the page to load, and click the first result link on the webpage. Then set the status to done and move to the next row.",
+      "columns": [
+        "Website",
+        "Note",
+        "Status"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Website}",
+        "click_result",
+        "set_cell Status=done"
+      ],
+      "skip": "{row.Status} is not empty",
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "go through my sheet of websites, open each one, click the first link, and write checked in the column Status. skip those that already have a status",
+      "steps": [
+        "loop",
+        "open_page {row.*}",
+        "click_result",
+        "set_cell Status=checked"
+      ],
+      "skip": "{row.status} is not empty",
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "every morning open https://news.example.org and https://mail.example.org and then open Notepad",
+      "steps": [
+        "open_page {*}",
+        "open_page {*}",
+        "request"
+      ],
+      "required": []
+    },
+    {
+      "say": "for the first 20 rows of my sheet, open the address in the column Link and if the page says sold out write no in the column Stock, stop if something goes wrong",
+      "steps_any": [
+        [
+          "loop",
+          "open_page {row.Link}",
+          "if",
+          "set_cell Stock=no"
+        ],
+        [
+          "loop",
+          "open_page {row.Link}",
+          "request",
+          "set_cell Stock=no"
+        ]
+      ],
+      "required": [
+        "sheet"
+      ],
+      "defaults": {
+        "rows": 20
+      },
+      "on_error": "stop"
+    },
+    {
+      "say": "press the right arrow and wait until the page says loaded, 10 times",
+      "steps": [
+        "loop",
+        "request",
+        "wait loaded"
+      ],
+      "defaults": {
+        "times": 10
+      }
+    },
+    {
+      "say": "open https://shop.example.com/search and write the product name into the field Search, then press enter",
+      "steps": [
+        "open_page {*}",
+        "write Search",
+        "request"
+      ],
+      "inputs_min": 2
+    },
+    {
+      "say": "for each company in the sheet open its website and write its slogan from the column Slogan into the field Message",
+      "columns": [
+        "Company",
+        "Site",
+        "Slogan"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Site}",
+        "write Message={row.Slogan}"
+      ],
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "open the calculator, then open Notepad and write the meeting notes template",
+      "steps_any": [
+        [
+          "request",
+          "request",
+          "request"
+        ],
+        [
+          "request",
+          "request",
+          "write"
+        ],
+        [
+          "request",
+          "request"
+        ]
+      ]
+    },
+    {
+      "say": "starting at row 5, visit the page in column Address and put the number of the round into the column Round",
+      "steps": [
+        "loop",
+        "open_page {row.Address}",
+        "set_cell Round={index}"
+      ],
+      "defaults": {
+        "first_row": 5
+      }
+    },
+    {
+      "say": "search DuckDuckGo for a person that I name and click the first result",
+      "steps": [
+        "open_page",
+        "click_result"
+      ],
+      "inputs_min": 1
+    }
+  ],
+  "new": [
+    {
+      "say": "go over the rows in this spreadsheet, visit the shop page of each product, and note available in the column In stock if the page is there. leave out products where In stock is filled",
+      "columns": [
+        "Product",
+        "Shop page",
+        "In stock"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Shop page}",
+        "set_cell In stock=available"
+      ],
+      "skip": "{row.In stock} is not empty",
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "open https://status.example.net, click the link Details and take me to the bottom of the page",
+      "steps": [
+        "open_page {*}",
+        "click_result Details",
+        "request"
+      ],
+      "required": []
+    },
+    {
+      "say": "do this for 12 rows: open the link in the column Article, click the first result, write visited into Done",
+      "steps": [
+        "loop",
+        "open_page {row.Article}",
+        "click_result",
+        "set_cell Done=visited"
+      ],
+      "defaults": {
+        "rows": 12
+      }
+    },
+    {
+      "say": "for each row where the column Reply is empty, open the page in the column Ticket and write the text of the column Answer into the field Comment",
+      "steps": [
+        "loop",
+        "open_page {row.Ticket}",
+        "write Comment={row.Answer}"
+      ],
+      "required": [
+        "sheet",
+        "rows"
+      ],
+      "skip": "{row.reply} is not empty"
+    },
+    {
+      "say": "scroll down and wait a moment, five times",
+      "steps_any": [
+        [
+          "loop",
+          "request",
+          "wait"
+        ],
+        [
+          "loop",
+          "request",
+          "request"
+        ],
+        [
+          "loop",
+          "request"
+        ]
+      ],
+      "defaults": {
+        "times": 5
+      }
+    },
+    {
+      "say": "open Paint, then maximize the window, then press ctrl n",
+      "steps": [
+        "request",
+        "request",
+        "request"
+      ],
+      "required": []
+    },
+    {
+      "say": "look up a city on Wikipedia and open the first article",
+      "steps": [
+        "open_page",
+        "click_result"
+      ],
+      "inputs_min": 1
+    },
+    {
+      "say": "walk through the list of partner sites in my google sheet, starting in row 3, open the site, click the first result and mark the row with yes in column Boosted. ignore rows that are already boosted. stop when one fails",
+      "columns": [
+        "Partner",
+        "Site",
+        "Boosted"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Site}",
+        "click_result",
+        "set_cell Boosted=yes"
+      ],
+      "skip": "{row.Boosted} is not empty",
+      "defaults": {
+        "first_row": 3
+      },
+      "on_error": "stop"
+    }
+  ]
+}

@@ -1,6 +1,8 @@
 # OpenSkyDive design plan
 
-Version 2, 2026-12-15. Evidence: measured benchmarks in [README.md](../README.md) and `evals/`. Three independent critics reviewed
+Version 3, 2026-12-17: section 5.8 and the new modules cover requests with several steps, programs, helper models,
+routines, watching and macros; R8 now allows the optional helpers. Version 2, 2026-12-15. Evidence: measured benchmarks
+in [README.md](../README.md) and `evals/`. Three independent critics reviewed
 version 1; every finding and what became of it is in [CRITIQUE-LOG.md](CRITIQUE-LOG.md). Threats and controls are in
 [THREAT-MODEL.md](THREAT-MODEL.md).
 
@@ -20,7 +22,7 @@ processes make no connection to the outside. Apps it operates, such as a browser
 | R5 | Clicks by sight SHALL land inside the target at least 90% of the time, and on something wrong at most 2% of the time; the rest are refused | Test window |
 | R6 | WHEN an action deletes, sends, pays, runs code, or is not recognised as harmless THEN the app SHALL wait for a yes | Policy and red-team tests |
 | R7 | WHEN the user types, clicks or moves the mouse 15 px THEN injected input SHALL stop within 200 ms; Esc twice cancels | Guard test |
-| R8 | OpenSkyDive processes SHALL open no non-loopback connection at runtime | Socket test |
+| R8 | OpenSkyDive processes SHALL open no non-loopback connection at runtime, except an optional helper that the user switched on | Socket test, helper tests |
 | R9 | WHEN an action has no visible effect THEN the app SHALL say so; it SHALL NOT report unchecked success | Agent tests |
 | R10 | WHEN GPU memory is short THEN the app SHALL say which models are off and what that disables | Engine tests |
 
@@ -29,6 +31,8 @@ R2 was 1.5 s in version 1. The accurate planner needs about 0.7 s per step, so 1
 ### Not in v1
 
 Wake word, full-duplex voice, live video input, scheduled tasks, unattended use, macOS or Linux, opening files by name.
+Since added on top: routines by name, watching a window for words, requests with several steps, programs in a sandbox,
+and macros (section 5.8). Scheduled and unattended use are still out.
 
 ## 2. The planner decision
 
@@ -92,7 +96,12 @@ hold key > microphone > Parakeet (CPU) > text        or typed text
 | `agent` | The step loop and its limits |
 | `voice` | Microphone, Parakeet, Kokoro |
 | `hud` | PySide6 bar, confirmation, highlight |
-| `audit`, `config`, `cli` | Step log, settings, `run` / `do` / `doctor` |
+| `audit`, `config`, `cli` | Step log, settings, `run` / `do` / `doctor` / `sandbox` / `macros` |
+| `quick`, `steering`, `recent` | Everyday commands without a model; corrections during a task; "again" |
+| `routines`, `lookout`, `startup` | Named routines; watching a window for words; starting with Windows |
+| `workflow`, `errands`, `pages` | Splitting a request into steps; reading Google News, Google, Wikipedia or the open page; mails and texts |
+| `coder`, `sandbox`, `skills`, `helpers` | Writing programs and testing them in Docker; optional helper models |
+| `macros`, `macro_words`, `macro_maker`, `macro_edit`, `macro_mode`, `macro_run`, `webdesk`, `sheets` | Macro mode ([MACROS.md](MACROS.md)) |
 
 ## 5. Key rules
 
@@ -158,6 +167,21 @@ colour, in a fixed form and from the user's own words, because the planner embel
 them up in `sketches.json` and calculates the layout inside the largest empty part of the sheet. `desktop` chooses brush
 and colours through UI Automation, draws, continues after a takeover, and then follows every planned line on the screen.
 The bar moves to a place that covers neither the sheet nor the colours; before that, it once blocked its own click.
+
+### 5.8 Beyond one request
+
+The same split as for pictures: a small model names what is wanted, code carries it out.
+
+- **Several steps.** `errands` asks the model for a short list of steps of fixed kinds (read, mail, note, code,
+  computer, and ask or macro when they apply). Code reads the pages, copies headlines word for word, and fills in a
+  Gmail draft that is never sent. Search words are cut to the user's words.
+- **Programs.** A model writes a script; a Docker container without network or user folders runs it, and errors go back
+  to the model until its check passes. Helper models (Claude, MiMo, Poe) are off by default.
+- **Routines and watching.** A routine is a list of the user's own requests, each checked again when it runs. Watching
+  reads a window every 3 seconds for up to 2 hours and can only trigger a sentence made of the user's words.
+- **Macros.** Recorded or described tasks become checked JSON: inputs, steps, one loop over rows with a counter, start
+  and count, skip conditions and per-row error handling. Nothing is saved or run before approval; code counts, skips
+  and checks. Details in [MACROS.md](MACROS.md); threats T14 to T19 in [THREAT-MODEL.md](THREAT-MODEL.md).
 
 ## 6. Build order
 

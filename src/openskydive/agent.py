@@ -14,6 +14,7 @@ from openskydive.desktop import Outcome
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.planner import Planner, PlannerError, Situation, clock
 from openskydive.quick import quick_call
+from openskydive.recent import Recent
 from openskydive.state import Snapshot, clean
 from openskydive.tips import tip_for
 from openskydive.tools import FINAL_TOOLS, Call, Choices
@@ -22,6 +23,7 @@ log = logging.getLogger(__name__)
 
 MAX_STEPS = 20
 HISTORY = 6
+MAX_FOUND = 3000
 # One "no" leaves room for another way; being asked a third time would only annoy.
 MAX_DECLINED = 2
 RESUME_AFTER_S = 1.5
@@ -35,6 +37,9 @@ FINISHED_MIN, UNFINISHED_MAX = 0.6, 0.05
 LASTING = frozenset(
     {"open_app", "open_url", "write", "move_window", "arrange_window", "remember", "clear_annotations", "sketch"}
 )
+
+# Everyday commands that "again" may repeat. A click is left out: what lies under it may have changed.
+REPEATABLE = frozenset({"scroll", "press"})
 
 End = Literal["done", "ask", "fail", "stopped"]
 
@@ -71,6 +76,8 @@ class Step:
     outcome: Outcome
     plan_ms: float
     act_ms: float
+    # Type and name of the control that was used. Its number in ``call`` means nothing on another screen.
+    target: tuple[str, str] = ("", "")
 
 
 @dataclass
@@ -80,6 +87,10 @@ class Result:
     end: End
     message: str
     steps: list[Step] = field(default_factory=list)
+    # Shown below the message but not read aloud, such as the steps of a macro.
+    detail: str = ""
+    # Whether the bar stays until the user has reacted.
+    stays: bool = False
 
 
 _QUOTED = frozenset({"text", "what", "question", "name", "url", "shapes", "start", "end", "target", "label", "note"})
@@ -96,6 +107,11 @@ def describe_call(call: Call, seen: Snapshot) -> str:
         elif (name, value) not in {("kind", "left"), ("mode", "replace")}:
             parts.append(f'"{clean(value, 120)}"' if name in _QUOTED else str(value))
     return f"{call.tool} {', '.join(parts)}"
+
+
+def _target(call: Call, seen: Snapshot) -> tuple[str, str]:
+    element = seen.element(call.args["element"]) if "element" in call.args else None
+    return (element.type, element.name) if element else ("", "")
 
 
 def progress(call: Call, seen: Snapshot) -> str:
@@ -120,6 +136,7 @@ def progress(call: Call, seen: Snapshot) -> str:
         "drag": lambda: f"Dragging to {clean(args['end'], 40)}",
         "annotate": lambda: f"Highlighting {clean(args['label'], 50)}",
         "clear_annotations": lambda: "Clearing highlights",
+        "show_numbers": lambda: "Numbering the controls",
         "wait": lambda: f"Waiting {args['seconds']} s",
         "remember": lambda: f"Remembering {clean(args['note'], 50)}",
         "look": lambda: "Looking at the window",
@@ -140,6 +157,8 @@ class Agent:
         on_plan: Callable[[str], None] | None = None,
         own_tips: Mapping[str, str] | None = None,
         memory: Callable[[], str] | None = None,
+        found: str = "",
+        recent: Recent | None = None,
     ) -> None:
         """Connect the parts.
 
@@ -152,12 +171,17 @@ class Agent:
             on_plan: Called with a short description before an action runs.
             own_tips: The user's know-how per program, used before the built-in ones.
             memory: Returns remembered local preferences to include in the prompt; optional.
+            found: What earlier steps of the same request found.
+            recent: What the last requests left behind, for "again" and for numbers on the screen.
         """
         self._planner, self._hands, self._watch, self._decider = planner, hands, watch, decider
         self._on_step = on_step or (lambda _step: None)
         self._on_plan = on_plan or (lambda _text: None)
         self._own_tips = own_tips or {}
         self._memory = memory or (lambda: "")
+        # The prompt must stay within the model's context together with a full list of elements.
+        self._found = found[:MAX_FOUND]
+        self._recent = recent or Recent()
 
     def run(self, goal: str) -> Result:
         """Work on ``goal`` until it is done, needs the user, fails or is stopped."""
@@ -214,7 +238,9 @@ class Agent:
                 outcome = Outcome("failed", "this was already tried on this screen and did not help")
             else:
                 outcome = self._act(call, seen, goal)
-            step = Step(len(steps) + 1, call, outcome, plan_ms, (time.perf_counter() - started) * 1000)
+            step = Step(
+                len(steps) + 1, call, outcome, plan_ms, (time.perf_counter() - started) * 1000, _target(call, seen)
+            )
             steps.append(step)
             self._on_step(step)
             history.append(f"{name} -> {outcome}")
@@ -264,23 +290,36 @@ class Agent:
         lines = seen.window_lines(), seen.element_lines()
         tip = tip_for(seen.active.exe, self._own_tips) if seen.active else ""
         return Situation(
-            goal, history[-HISTORY:], screens, *lines, choices, seems_finished, tip, clock(), self._memory()
+            goal,
+            history[-HISTORY:],
+            screens,
+            *lines,
+            choices,
+            seems_finished,
+            tip,
+            clock(),
+            self._memory(),
+            self._found,
         )
 
     def _quickly(self, goal: str, seen: Snapshot, steps: list[Step]) -> Result | None:
         """Carry out a plain everyday command at once; ``None`` means that it is none, or that it did not work."""
-        found = quick_call(goal, seen, self._hands.is_app)
+        found = quick_call(goal, seen, self._hands.is_app, self._recent)
         if found is None:
             return None
-        call, message = found
+        call, message, plan_if_failed = found
+        if call.tool in FINAL_TOOLS:
+            return self._finish(call, steps)
         self._on_plan(progress(call, seen))
         started = time.perf_counter()
         outcome = self._act(call, seen, goal)
-        step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000)
+        step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, _target(call, seen))
         self._on_step(step)
-        if outcome.status == "failed":
+        if outcome.status == "failed" and plan_if_failed:
             # The planner sees the whole screen and may know another way, so it starts afresh.
             return None
+        if outcome.status in {"ok", "unverified"} and call.tool in REPEATABLE:
+            self._recent.did(call)
         steps.append(step)
         return self._finish(Call("done", {"message": message}), steps)
 

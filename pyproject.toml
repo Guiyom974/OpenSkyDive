@@ -30,7 +30,8 @@ dev = [
     "pytest-timeout>=2.4",
     "ruff>=0.14",
 ]
-# Only scripts/ may reach the network; the runtime package never imports these.
+# Only for scripts/; the runtime package never imports these. At runtime nothing but openskydive.helpers may reach
+# another computer, and only if the user switches a helper on.
 setup = ["truststore>=0.10"]
 
 # Dependencies are hash-pinned in uv.lock and installed with `uv sync --frozen`; several locked packages
@@ -57,6 +58,8 @@ markers = [
 [tool.ruff]
 line-length = 120
 src = ["src", "tests", "scripts", "evals"]
+# Programs that OpenSkyDive wrote for the user lie there.
+extend-exclude = ["data"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "SIM", "RET", "PTH", "D1", "S"]

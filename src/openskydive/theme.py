@@ -48,7 +48,7 @@ DAY = Palette(
 # Bahnschrift is the instrument lettering that comes with Windows; longer text reads better in Segoe UI.
 STATUS_FONT, TEXT_FONT = "Bahnschrift", "Segoe UI Variable Text"
 ICON_FONT = "Segoe Fluent Icons"
-STATUS_PX, TEXT_PX, ICON_PX = 17, 14, 20
+STATUS_PX, TEXT_PX, ICON_PX, BADGE_PX = 17, 14, 20, 13
 
 SPACE_S, SPACE_M, SPACE_L = 6, 12, 20
 DIAL_PX = 64
@@ -57,6 +57,8 @@ STRAP_INSET_PX = 6
 STRAP_RADIUS_PX = 14
 BUTTON_HEIGHT_PX, BUTTON_WIDTH_PX = 36, 92
 TEXT_WIDTH_PX = 440
+# Lists of steps have long lines and an indentation, which wrapping would hide.
+LIST_WIDTH_PX = 580
 LONG_TITLE = 90
 SCREEN_MARGIN_PX = 28
 

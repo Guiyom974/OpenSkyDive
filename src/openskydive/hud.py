@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
@@ -31,6 +32,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBox
 
 from openskydive import theme
 from openskydive.geometry import Monitor, Rect
+from openskydive.recent import NUMBERS_S
 from openskydive.theme import Palette, Tone
 from openskydive.win32 import user32
 
@@ -278,8 +280,10 @@ class Bar(Strap):
             label.setMinimumWidth(0)
             if asking:
                 self._update_hint()
-            natural = QFontMetrics(label.font()).horizontalAdvance(label.text()) + 4 if label.isVisibleTo(self) else 0
-            width = max(width, min(theme.TEXT_WIDTH_PX, natural))
+            lines = label.text().splitlines() if label.isVisibleTo(self) else []
+            natural = max((QFontMetrics(label.font()).horizontalAdvance(line) + 4 for line in lines), default=0)
+            most = theme.LIST_WIDTH_PX if len(lines) > 2 else theme.TEXT_WIDTH_PX
+            width = max(width, min(most, natural))
         label_width = max(width, 160)
         for label in (self.title, self.detail, self.hint):
             label.setFixedWidth(label_width)
@@ -341,7 +345,8 @@ class TypeBox(Strap):
         self.field = QLineEdit()
         self.field.setPlaceholderText("Type what to do, then press Enter")
         self.field.setAccessibleName("What to do")
-        self.field.setMaxLength(1000)
+        # Long enough for the description of a macro.
+        self.field.setMaxLength(2000)
         self.field.setFont(_font(theme.STATUS_FONT, theme.STATUS_PX))
         self.field.setFixedSize(theme.TEXT_WIDTH_PX, theme.BUTTON_HEIGHT_PX)
         self.field.setStyleSheet(
@@ -456,7 +461,8 @@ class AnnotationOverlay(QWidget):
         self._monitor: Monitor | None = None
         self._ratio = 1.0
         self._items: list[Annotation] = []
-        self._timer = QTimer(self, singleShot=True, interval=ANNOTATION_TTL_MS)
+        self._numbers: list[tuple[int, Rect]] = []
+        self._timer = QTimer(self, singleShot=True)
         self._timer.timeout.connect(self.clear)
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
@@ -466,26 +472,37 @@ class AnnotationOverlay(QWidget):
 
     def add_annotation(self, rect: Rect, style: AnnotationStyle, label: str, monitor: Monitor) -> None:
         """Add ``label`` callout on ``monitor`` and refresh the auto-hide timer."""
+        self._numbers.clear()
+        self._items.append(Annotation(rect, style, label))
+        if len(self._items) > MAX_ANNOTATIONS:
+            self._items = self._items[-MAX_ANNOTATIONS:]
+        self._appear(monitor, ANNOTATION_TTL_MS)
+
+    def show_numbers(self, numbered: Sequence[tuple[int, Rect]], monitor: Monitor) -> None:
+        """Put each number at the corner of its control on ``monitor``, in place of everything shown before."""
+        self._items.clear()
+        self._numbers = list(numbered)
+        self._appear(monitor, round(NUMBERS_S * 1000))
+
+    def _appear(self, monitor: Monitor, milliseconds: int) -> None:
         screen = _screen_of(monitor)
         self._monitor = monitor
         self._ratio = screen.devicePixelRatio()
         self.setGeometry(screen.geometry())
-        self._items.append(Annotation(rect, style, label))
-        if len(self._items) > MAX_ANNOTATIONS:
-            self._items = self._items[-MAX_ANNOTATIONS:]
         self.show()
         self.update()
-        self._timer.start()
+        self._timer.start(milliseconds)
 
     def clear(self) -> None:
         """Remove all annotations and hide the overlay."""
         self._timer.stop()
         self._items.clear()
+        self._numbers.clear()
         self.hide()
 
     def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802 - Qt name
         """Render all active callouts with high-contrast double strokes."""
-        if self._monitor is None or not self._items:
+        if self._monitor is None or not (self._items or self._numbers):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -498,6 +515,27 @@ class AnnotationOverlay(QWidget):
             self._draw_shape(painter, item.style, box)
             if item.label.strip():
                 self._draw_label(painter, metrics, item.label.strip(), box)
+        self._draw_numbers(painter)
+
+    def _draw_numbers(self, painter: QPainter) -> None:
+        """Draw the number badges over the top left corner of each control, inside the screen."""
+        font = _font(theme.TEXT_FONT, theme.BADGE_PX, QFont.Weight.Bold)
+        painter.setFont(font)
+        metrics = QFontMetrics(font)
+        for number, rect in self._numbers:
+            text = str(number)
+            height = float(metrics.height()) + 2.0
+            width = max(height, metrics.horizontalAdvance(text) + 8.0)
+            corner = self._local_rect(rect).topLeft()
+            # Mostly outside the control, so that the beginning of its name stays readable.
+            left = min(max(0.0, corner.x() - 6.0), self.width() - width)
+            top = min(max(0.0, corner.y() - 4.0), self.height() - height)
+            badge = QRectF(left, top, width, height)
+            painter.setPen(QPen(QColor(theme.NIGHT.face), 1.0))
+            painter.setBrush(QColor(theme.NIGHT.decide))
+            painter.drawRoundedRect(badge, 4, 4)
+            painter.setPen(QColor(theme.NIGHT.face))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, text)
 
     def _local_rect(self, rect: Rect) -> QRectF:
         assert self._monitor is not None  # noqa: S101 - checked by paintEvent

@@ -11,7 +11,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -20,7 +20,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from openskydive import screens, theme, windows
+from openskydive import macro_words, screens, theme, windows
 from openskydive.agent import Result, Step
 from openskydive.audio import AudioError, Microphone
 from openskydive.config import Config
@@ -41,6 +41,8 @@ from openskydive.hud import (
 )
 from openskydive.paths import APP_DIR
 from openskydive.session import Session
+from openskydive.startup import StartupError, set_start_with_windows, starts_with_windows
+from openskydive.steering import Earlier, steer
 from openskydive.voice import Ears, Mouth, understand_reply
 from openskydive.win32 import kernel32
 
@@ -106,6 +108,7 @@ class App:
         self.box.submitted.connect(self._typed)
         self.box.closed.connect(self._back_to_work)
         self.session = Session(config, guard)
+        self.session.on_news = lambda text: self._relay.soon.emit(lambda: self._news(text))
         self._tasks = ThreadPoolExecutor(1, "task")
         self._speech = ThreadPoolExecutor(1, "speech")
         self._microphone: Microphone | None = None
@@ -117,9 +120,13 @@ class App:
         self._pending: _Pending | None = None
         # A question of the agent that the next request may answer: (goal, the user's words, question, time).
         self._open_question: tuple[str, str, str, float] | None = None
+        # The request that runs or has just ended, and when it ended, for corrections such as "no, the other one".
+        self._earlier: Earlier | None = None
+        self._earlier_ended = 0.0
+        # What the lookout found while a task was using the bar.
+        self._unheard: list[str] = []
         self._last_window = 0
         self._monitor: Monitor | None = None
-        # What is about to be clicked; the bar must not lie over it.
         # What is about to be used, so the bar must not cover it.
         self._targets: tuple[Rect, ...] = ()
         self._display = Display("loading", "Getting ready", "Loading the models. This takes about ten seconds.")
@@ -155,6 +162,7 @@ class App:
         for text, action in (
             ("Type a request", self._open_box),
             ("Stop the current task", self.guard.request_stop),
+            ("Pause or continue the macro", self._toggle_pause),
             ("Clear screen annotations", self.clear_annotations),
             ("Clear saved memory", self._clear_memory),
             ("Open the app folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(APP_DIR)))),
@@ -163,6 +171,10 @@ class App:
             entry = QAction(text, menu)
             entry.triggered.connect(lambda _checked=False, run=action: run())
             menu.addAction(entry)
+        starting = QAction("Start with Windows", menu, checkable=True, checked=starts_with_windows())
+        starting.triggered.connect(self._set_startup)
+        menu.insertAction(menu.actions()[-1], starting)
+        self._starting = starting
         tray.setContextMenu(menu)
         self._menu = menu  # the tray icon does not keep it alive
         tray.show()
@@ -278,8 +290,7 @@ class App:
             elif kind == "esc":
                 if self._mouth:
                     self._mouth.hush()
-                for overlay in self._overlays.values():
-                    overlay.clear()
+                self._clear_overlays()
             elif kind == "stop":
                 self._stopped()
         if self._pending:
@@ -289,16 +300,28 @@ class App:
     def _is_armed(self) -> bool:
         return self._pending is not None and time.perf_counter() - self._pending.shown > ARM_S
 
+    def _clear_overlays(self) -> None:
+        """Take all drawings and numbers off the screen."""
+        self.session.recent.hide()
+        for overlay in self._overlays.values():
+            overlay.clear()
+
     def _stopped(self) -> None:
         if self._mouth:
             self._mouth.hush()
-        for overlay in self._overlays.values():
-            overlay.clear()
+        self._clear_overlays()
         if self._pending:
             self._pending.settle(False)
         self._open_question = None
+        macros = self.session.macros
         if self._running:
             self._show(Display("stopped", "Stopping"))
+        elif macros and macros.set_aside():
+            kept = 'Say "reopen the draft" to go on with it.' if macros.has_draft else ""
+            self._show(Display("stopped", "I left macro mode", kept), hide_after=5)
+        elif self.session.lookout.stop():
+            # Nothing else was running, so the stop can only mean the watching.
+            self._show(Display("stopped", "I stopped watching"), hide_after=4)
         elif self._ready:
             self.bar.hide()
 
@@ -377,7 +400,9 @@ class App:
             else:
                 hint = f"Hold {self.config.talk_key.title()} while you speak."
                 self._show(Display("ready", "I did not hear anything", hint), hide_after=4)
-        elif reply == "stop":
+        elif reply == "stop" and not self._running and self.session.macros and self.session.macros.listening:
+            self._stopped()
+        elif reply == "stop" or (reply == "no" and self._running and len(text.split()) == 1):
             self.guard.request_stop()
         else:
             self._request(text)
@@ -397,18 +422,47 @@ class App:
             self._say("Yes or no?")
 
     def _request(self, text: str) -> None:
-        """Queue a request. A request during a task replaces that task."""
+        """Queue a request. During a task it replaces that task, or corrects it if it sounds like a correction."""
+        if self.session.macro_running and (wanted := macro_words.steering(text)):
+            # The one thing that must not replace the task: it only holds the macro or lets it go on.
+            self._set_paused(wanted == "pause")
+            return
         if self._running:
             self.guard.request_stop()
         goal = said = text
-        if self._open_question and time.monotonic() - self._open_question[3] < FOLLOW_UP_S:
+        if self.session.macros and self.session.macros.listening:
+            # An answer, a change or a description for macro mode, which needs exactly these words.
+            self._open_question = None
+        elif self._open_question and time.monotonic() - self._open_question[3] < FOLLOW_UP_S:
             old_goal, old_said, question, _ = self._open_question
             goal = f'{old_goal}. (You asked: "{question}" The user answered: "{text}")'
             said = f"{old_said} {text}"
+        elif (
+            self._earlier
+            and (self._running or time.monotonic() - self._earlier_ended < FOLLOW_UP_S)
+            and (steered := steer(text, self._earlier))
+        ):
+            goal, said = steered
         self._open_question = None
+        self._earlier = Earlier(goal, said, "running")
         self._running += 1
         self._show(Display("thinking", text, "Deciding what to do"))
         self._tasks.submit(self._work, goal, said, text, self.guard.stops)
+
+    def _toggle_pause(self) -> None:
+        if self.session.macro_running:
+            self._set_paused(not self.session.pause.on)
+
+    def _set_paused(self, paused: bool) -> None:
+        """Hold the running macro after its current step, or let it go on."""
+        if paused:
+            self.session.pause.hold()
+            self._show(
+                replace(self._display, mode="waiting", detail='Pausing after this step. Say "continue" to go on')
+            )
+        else:
+            self.session.pause.release()
+            self._show(replace(self._display, mode="acting", detail="Going on"))
 
     def _work(self, goal: str, said: str, title: str, stops_before: int) -> None:
         """Carry out one request, in the task worker."""
@@ -441,18 +495,54 @@ class App:
         self._targets = ()
         if self._running:
             return  # the next request is already on its way; its display stays
+        self._earlier = Earlier(goal, said, "done" if result.end == "done" else "stopped")
+        self._earlier_ended = time.monotonic()
+        # What the lookout found meanwhile is said together with how the task ended; one would hide the other.
+        news, self._unheard = " ".join(self._unheard), []
         if result.end == "stopped":
-            self._show(Display("stopped", "Stopped"), hide_after=3)
+            # A macro says how far it got, which the user needs to go on later.
+            more = result.message if result.message.rstrip(".") != "Stopped" else ""
+            self._show(Display("stopped", "Stopped", more), hide_after=8 if more else 3)
+            if news:
+                self._news(news)
             return
-        if result.end == "ask":
+        text = f"{result.message} {news}".strip()
+        if result.stays:
+            self._show(
+                Display(
+                    "ready" if result.end == "done" else "failed" if result.end == "fail" else "ready",
+                    text,
+                    result.detail,
+                )
+            )
+        elif result.end == "ask":
             self._open_question = (goal, said, result.message, time.monotonic())
             hint = f"Hold {self.config.talk_key.title()} to answer, or tap it to type."
-            self._show(Display("ready", result.message, hint), hide_after=30)
+            self._show(Display("ready", text, hint), hide_after=30)
         else:
             mode: Mode = "done" if result.end == "done" else "failed"
-            reading_time = 4 + len(result.message) / 14
-            self._show(Display(mode, result.message, step=len(result.steps)), hide_after=reading_time)
-        self._say(result.message)
+            reading_time = 4 + len(text) / 14 + len(result.detail) / 20
+            self._show(Display(mode, text, result.detail, step=len(result.steps)), hide_after=reading_time)
+        self._say(text)
+
+    def _news(self, text: str) -> None:
+        """Pass on what the lookout found; during a task it waits until the bar is free."""
+        if self._running:
+            self._unheard.append(text)
+            return
+        self._show(Display("done", text), hide_after=30)
+        self._say(text)
+
+    def _set_startup(self, on: bool) -> None:
+        try:
+            set_start_with_windows(on)
+        except StartupError as exc:
+            log.warning("%s", exc)
+            self._starting.setChecked(not on)
+            self._show(Display("failed", str(exc)), hide_after=6)
+            return
+        text = "OpenSkyDive starts when you sign in" if on else "OpenSkyDive no longer starts by itself"
+        self._show(Display("ready", text), hide_after=4)
 
     # --- what the agent needs (called from the task worker) ----------------------------------------------------------
 
@@ -536,23 +626,37 @@ class App:
             monitor = screens.read_layout().monitor_of(rect)
             if monitor is None:
                 return
-            overlay = self._overlays.get(monitor.device)
-            if overlay is None:
-                overlay = AnnotationOverlay(self._palette)
-                self._overlays[monitor.device] = overlay
             chosen: AnnotationStyle = "circle" if style == "circle" else "arrow" if style == "arrow" else "box"
-            overlay.add_annotation(rect, chosen, label, monitor)
+            self._overlay_on(monitor).add_annotation(rect, chosen, label, monitor)
 
         self._relay.soon.emit(draw_callout)
+
+    def show_numbers(self, rects: Sequence[Rect]) -> None:
+        """Put the numbers 1, 2, 3 and so on next to ``rects``, on whichever screens they are."""
+
+        def draw() -> None:
+            for overlay in self._overlays.values():
+                overlay.clear()
+            layout = screens.read_layout()
+            placed: dict[str, tuple[Monitor, list[tuple[int, Rect]]]] = {}
+            for number, rect in enumerate(rects, 1):
+                if monitor := layout.monitor_of(rect):
+                    placed.setdefault(monitor.device, (monitor, []))[1].append((number, rect))
+            for monitor, numbered in placed.values():
+                self._overlay_on(monitor).show_numbers(numbered, monitor)
+
+        self._relay.soon.emit(draw)
+
+    def _overlay_on(self, monitor: Monitor) -> AnnotationOverlay:
+        """Return the overlay of ``monitor``; made once, in the interface thread."""
+        if monitor.device not in self._overlays:
+            self._overlays[monitor.device] = AnnotationOverlay(self._palette)
+        return self._overlays[monitor.device]
 
     def clear_annotations(self) -> None:
         """Hide all active on-screen visual annotations."""
 
-        def clear_all() -> None:
-            for overlay in self._overlays.values():
-                overlay.clear()
-
-        self._relay.soon.emit(clear_all)
+        self._relay.soon.emit(self._clear_overlays)
 
     def _clear_memory(self) -> None:
         removed = self.session.memory.clear()

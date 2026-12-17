@@ -17,7 +17,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -235,6 +235,15 @@ class Answering:
     def waiting(self) -> None:
         """The user is busy; just wait."""
         print("    (waiting for the user to pause)")
+
+    def annotate(self, rect: Rect, style: str, label: str) -> None:
+        """Not shown here."""
+
+    def clear_annotations(self) -> None:
+        """Nothing is shown, so nothing has to go."""
+
+    def show_numbers(self, rects: Sequence[Rect]) -> None:
+        """Not shown here."""
 
 
 def _files(world: World) -> None:

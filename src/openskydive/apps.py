@@ -11,10 +11,12 @@ import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 
 import comtypes
 import comtypes.client
 
+from openskydive.paths import DATA_DIR
 from openskydive.state import words
 
 log = logging.getLogger(__name__)
@@ -111,6 +113,18 @@ def launch(app: App) -> None:
         OSError: if Windows cannot start it.
     """
     os.startfile(f"shell:AppsFolder\\{app.target}")  # noqa: S606 - target comes from Windows, never from a model
+
+
+def open_result_folder(folder: Path) -> None:
+    """Show the folder of a finished program in File Explorer. Nothing in it is started.
+
+    Raises:
+        ValueError: if it is not a folder inside this app's data.
+    """
+    folder = folder.resolve()
+    if not folder.is_dir() or not folder.is_relative_to(DATA_DIR.resolve()):
+        raise ValueError("not a result folder")
+    os.startfile(folder, "explore")  # noqa: S606 - a folder of our own
 
 
 def open_url(url: str) -> None:

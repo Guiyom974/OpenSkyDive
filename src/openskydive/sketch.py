@@ -16,7 +16,7 @@ import math
 import re
 from dataclasses import dataclass, field, replace
 from functools import cache
-from importlib.resources import files
+from importlib.resources import files  # nosemgrep: python37-compatibility-importlib2 - needs Python 3.12
 from typing import Literal
 
 import numpy as np

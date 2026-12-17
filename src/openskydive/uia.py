@@ -15,6 +15,7 @@ import dataclasses
 import functools
 import logging
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -25,6 +26,7 @@ import comtypes.client
 
 from openskydive import win32
 from openskydive.geometry import Point, Rect
+from openskydive.pages import Area, Page, Piece, Tab
 from openskydive.state import ACTIONABLE, Element, rank, unseen
 
 comtypes.client.GetModule("UIAutomationCore.dll")
@@ -42,6 +44,14 @@ SNAPSHOT_TIMEOUT_S = 6.0
 MAX_VALUE = 8000
 # Long pages and lists hold thousands of controls out of view; reading all of them would take seconds.
 MAX_HIDDEN = 1500
+# Enough for a long article; only the beginning of it is used.
+MAX_PIECES, MAX_PAGE = 2000, 60_000
+# A sheet of 500 rows and 20 columns.
+MAX_CELLS, TABLE_TIMEOUT_S = 12_000, 20.0
+# What an address bar shows; its name depends on the language of the browser.
+_ADDRESS = re.compile(r"(?:https?://)?[\w-]+(?:\.[\w-]+)+(?::\d+)?/\S*")
+# Parts of a page that matter for finding its results, by their ARIA role.
+_AREA_ROLES = frozenset("navigation banner contentinfo search complementary heading listitem main".split())
 # Read for information even though nobody clicks them.
 _READABLE = frozenset({"Text", "Image", "HeaderItem"})
 _LISTED = ACTIONABLE | _READABLE
@@ -126,6 +136,8 @@ class Uia:
         self._request: Any = None
         self._condition: Any = None
         self._hidden_condition: Any = None
+        self._page_condition: Any = None
+        self._piece_condition: Any = None
         self._call(self._connect, 10)
 
     def close(self) -> None:
@@ -161,6 +173,11 @@ class Uia:
         visible = self._automation.CreatePropertyCondition(UIA.UIA_IsOffscreenPropertyId, False)
         any_kind = functools.reduce(self._automation.CreateOrCondition, kinds)
         self._condition = self._automation.CreateAndCondition(visible, any_kind)
+        of_type = functools.partial(self._automation.CreatePropertyCondition, UIA.UIA_ControlTypePropertyId)
+        self._page_condition = self._automation.CreateAndCondition(visible, of_type(_TYPE_IDS["Document"]))
+        self._piece_condition = self._automation.CreateOrCondition(
+            of_type(_TYPE_IDS["Text"]), of_type(_TYPE_IDS["Hyperlink"])
+        )
         hidden = self._automation.CreatePropertyCondition(UIA.UIA_IsOffscreenPropertyId, True)
         self._hidden_condition = self._automation.CreateAndCondition(hidden, any_kind)
 
@@ -208,7 +225,8 @@ class Uia:
         chosen = rank(useful, goal)
         if beyond:
             hidden = []
-            root = self._automation.ElementFromHandle(hwnd)
+            # Firefox also lists the pages of all other tabs as hidden; those are not "further down".
+            root = (_is_browser_window(hwnd) and self._front_page(hwnd)) or self._automation.ElementFromHandle(hwnd)
             out_of_view = root.FindAllBuildCache(UIA.TreeScope_Subtree, self._hidden_condition, self._request)
             for i in range(min(out_of_view.Length, MAX_HIDDEN)):
                 ref = out_of_view.GetElement(i)
@@ -281,12 +299,221 @@ class Uia:
         )
 
     @staticmethod
-    def _text_of(ref: Any) -> str:
+    def _text_of(ref: Any, limit: int = MAX_VALUE) -> str:
         with contextlib.suppress(comtypes.COMError, ValueError):
             pattern = ref.GetCurrentPattern(UIA.UIA_TextPatternId)
-            text = pattern.QueryInterface(UIA.IUIAutomationTextPattern).DocumentRange.GetText(MAX_VALUE)
+            text = pattern.QueryInterface(UIA.IUIAutomationTextPattern).DocumentRange.GetText(limit)
             return str(text or "").rstrip("\r\n")
         return ""
+
+    def page(self, hwnd: int) -> Page | None:
+        """Read the whole page or document that a window shows, including what is scrolled out of view.
+
+        Returns:
+            The page, or ``None`` if the window shows none.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+
+        def read() -> Page | None:
+            front = self._front_page(hwnd)
+            if front is None:
+                return None
+            found = front.FindAllBuildCache(UIA.TreeScope_Subtree, self._piece_condition, self._request)
+            pieces = []
+            for i in range(min(found.Length, MAX_PIECES)):
+                piece = found.GetElement(i)
+                kind = _TYPE_NAMES.get(piece.CachedControlType, "")
+                if text := str(piece.CachedName or "").strip():
+                    pieces.append(Piece(kind, text))
+            return Page(str(front.CachedName or ""), tuple(pieces), self._text_of(front, MAX_PAGE))
+
+        return self._call(read, SNAPSHOT_TIMEOUT_S)
+
+    def text(self, hwnd: int) -> str:
+        """Return everything that a window says: names and contents of its controls, and its page if it shows one.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+
+        def read() -> str:
+            said = [win32.window_text(hwnd)]
+            for ref in self._descendants(hwnd):
+                if not ref.GetCachedPropertyValue(UIA.UIA_IsPasswordPropertyId):
+                    said += [
+                        str(ref.CachedName or ""),
+                        str(ref.GetCachedPropertyValue(UIA.UIA_ValueValuePropertyId) or ""),
+                    ]
+            front = self._front_page(hwnd)
+            if front is not None:
+                said.append(self._text_of(front, MAX_PAGE))
+            return "\n".join(part for part in said if part.strip())
+
+        return self._call(read, SNAPSHOT_TIMEOUT_S)
+
+    def _front_page(self, hwnd: int) -> Any:
+        """Return the largest visible document of a window, or ``None``.
+
+        Browsers report one document per tab and per embedded frame. Only the tab in front is visible, and the page
+        itself is larger than anything embedded in it.
+        """
+        root = self._automation.ElementFromHandle(hwnd)
+        found = root.FindAllBuildCache(UIA.TreeScope_Subtree, self._page_condition, self._request)
+        best, best_area = None, 0
+        for i in range(found.Length):
+            document = found.GetElement(i)
+            box = document.CachedBoundingRectangle
+            area = (box.right - box.left) * (box.bottom - box.top)
+            if area > best_area:
+                best, best_area = document, area
+        return best
+
+    def links(self, hwnd: int) -> tuple[tuple[Element, ...], tuple[Area, ...]]:
+        """Read all links of the page in front, with their addresses, and the areas that tell what they are for.
+
+        The links can be used with :meth:`activate` and :meth:`scroll_into_view` like the controls of a snapshot.
+
+        Raises:
+            UiaError: if the window shows no page or cannot be read in time.
+        """
+
+        def read() -> tuple[tuple[Element, ...], tuple[Area, ...]]:
+            front = self._front_page(hwnd)
+            if front is None:
+                raise ValueError("no page")
+            request = self._automation.CreateCacheRequest()
+            for prop in (*_PROPERTIES, UIA.UIA_AriaRolePropertyId):
+                request.AddProperty(prop)
+            found = front.FindAllBuildCache(UIA.TreeScope_Subtree, self._automation.CreateTrueCondition(), request)
+            links: list[Element] = []
+            areas: list[Area] = []
+            refs: dict[int, Any] = {}
+            for i in range(found.Length):
+                ref = found.GetElement(i)
+                role = str(ref.GetCachedPropertyValue(UIA.UIA_AriaRolePropertyId) or "").casefold()
+                is_link = ref.CachedControlType == _TYPE_IDS["Hyperlink"]
+                if not is_link and ref.CachedControlType == _TYPE_IDS["ListItem"]:
+                    role = "listitem"
+                if not is_link and role not in _AREA_ROLES:
+                    continue
+                element = self._read(ref, len(links) + 1, hwnd)
+                if element is None:
+                    continue
+                if is_link:
+                    links.append(element)
+                    refs[element.id] = ref
+                else:
+                    areas.append(Area(role, element.rect))
+            self._refs = refs
+            return tuple(links), tuple(areas)
+
+        return self._call(read, SNAPSHOT_TIMEOUT_S)
+
+    def grid(self, hwnd: int) -> tuple[str, list[tuple[int, int, str, str]]] | None:
+        """Read the table on the page in front: the page's title, and row, column, text and link of every cell.
+
+        Returns:
+            ``None`` if the window shows no page with a table.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+
+        def read() -> tuple[str, list[tuple[int, int, str, str]]] | None:
+            front = self._front_page(hwnd)
+            if front is None:
+                return None
+            request = self._automation.CreateCacheRequest()
+            for prop in (
+                UIA.UIA_ControlTypePropertyId,
+                UIA.UIA_NamePropertyId,
+                UIA.UIA_ValueValuePropertyId,
+                UIA.UIA_IsGridItemPatternAvailablePropertyId,
+                UIA.UIA_GridItemRowPropertyId,
+                UIA.UIA_GridItemColumnPropertyId,
+            ):
+                request.AddProperty(prop)
+            found = front.FindAllBuildCache(UIA.TreeScope_Subtree, self._automation.CreateTrueCondition(), request)
+            cells: list[tuple[int, int, str, str]] = []
+            for i in range(min(found.Length, MAX_CELLS)):
+                ref = found.GetElement(i)
+                if ref.GetCachedPropertyValue(UIA.UIA_IsGridItemPatternAvailablePropertyId):
+                    row = int(ref.GetCachedPropertyValue(UIA.UIA_GridItemRowPropertyId))
+                    column = int(ref.GetCachedPropertyValue(UIA.UIA_GridItemColumnPropertyId))
+                    cells.append((row, column, str(ref.CachedName or ""), ""))
+                elif cells and ref.CachedControlType == _TYPE_IDS["Hyperlink"]:
+                    # A link follows the cell that it is in.
+                    link = str(ref.GetCachedPropertyValue(UIA.UIA_ValueValuePropertyId) or "")
+                    cells[-1] = (*cells[-1][:3], cells[-1][3] or link)
+            return (str(front.CachedName or ""), cells) if cells else None
+
+        return self._call(read, TABLE_TIMEOUT_S)
+
+    def address(self, hwnd: int) -> str:
+        """Return the web address that a browser window shows, or an empty text.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+
+        def read() -> str:
+            front = self._front_page(hwnd)
+            if front is not None and (shown := str(front.GetCachedPropertyValue(UIA.UIA_ValueValuePropertyId) or "")):
+                return shown
+            # The Google Sheets editor is not reported as a visible page; then only the address bar tells.
+            for ref in self._descendants(hwnd):
+                if ref.CachedControlType in {_TYPE_IDS["Edit"], _TYPE_IDS["ComboBox"]}:
+                    value = str(ref.GetCachedPropertyValue(UIA.UIA_ValueValuePropertyId) or "")
+                    if _ADDRESS.fullmatch(value):
+                        return value if "://" in value else f"https://{value}"
+            return ""
+
+        return self._call(read, SNAPSHOT_TIMEOUT_S)
+
+    def tabs(self, hwnd: int) -> list[Tab]:
+        """Return the tabs of a browser window, without things called tabs inside its pages.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+        return self._call(lambda: [tab for tab, _ in self._tabs(hwnd)], SNAPSHOT_TIMEOUT_S)
+
+    def _tabs(self, hwnd: int) -> list[tuple[Tab, Any]]:
+        root = self._automation.ElementFromHandle(hwnd)
+
+        def of_type(name: str) -> list[Any]:
+            kind = self._automation.CreatePropertyCondition(UIA.UIA_ControlTypePropertyId, _TYPE_IDS[name])
+            found = root.FindAllBuildCache(UIA.TreeScope_Subtree, kind, self._request)
+            return [found.GetElement(i) for i in range(found.Length)]
+
+        pages = [box for box in (_box(page) for page in of_type("Document")) if box.width > 1 and box.height > 1]
+        found = []
+        for ref in of_type("TabItem"):
+            middle = _box(ref).center
+            if not any(page.contains(middle) for page in pages):
+                number = tuple(ref.GetCachedPropertyValue(UIA.UIA_RuntimeIdPropertyId) or ())
+                selected = bool(ref.GetCachedPropertyValue(UIA.UIA_SelectionItemIsSelectedPropertyId))
+                found.append((Tab(number, str(ref.CachedName or ""), selected), ref))
+        return found
+
+    def select_tab(self, hwnd: int, number: tuple[int, ...]) -> bool:
+        """Bring the tab with this identity to the front; return ``False`` if it is gone.
+
+        Raises:
+            UiaError: if the browser refused.
+        """
+
+        def select() -> bool:
+            for tab, ref in self._tabs(hwnd):
+                if tab.number == number:
+                    pattern = ref.GetCurrentPattern(UIA.UIA_SelectionItemPatternId)
+                    pattern.QueryInterface(UIA.IUIAutomationSelectionItemPattern).Select()
+                    return True
+            return False
+
+        return self._call(select, SNAPSHOT_TIMEOUT_S)
 
     def live(self, element: Element) -> Element:
         """Read the current state of a control from the last snapshot.
@@ -352,6 +579,8 @@ class Uia:
 
         def read() -> Element | None:
             ref = self._automation.GetFocusedElementBuildCache(self._request)
+            # Snapshots count from 1, so 0 is free; with it, set_value() works on this control as well.
+            self._refs[0] = ref
             return self._read(ref, 0, 0) if ref else None
 
         return self._call(read)
@@ -441,6 +670,11 @@ class Uia:
             UiaError: if the app refused.
         """
         self._call(lambda: self._refs[element.id].SetFocus())
+
+
+def _box(ref: Any) -> Rect:
+    box = ref.CachedBoundingRectangle
+    return Rect(box.left, box.top, box.right, box.bottom)
 
 
 def _renumber(element: Element, number: int) -> Element:

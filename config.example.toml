@@ -31,6 +31,30 @@ use_decision_model = true
 # Window title words that OpenSkyDive will always refuse to operate.
 blocked_windows = ["bank", "banking", "paypal", "coinbase", "binance", "kraken", "revolut"]
 
+# How mails are signed; empty leaves it to your signature in Gmail.
+your_name = ""
+
+# Other models that OpenSkyDive may use: "claude" (Claude Code), "mimo" (MiMo command line program), "poe".
+# Their text leaves this computer. Empty means that everything stays local.
+helpers = []
+
+# Who writes programs, unless you name another: "local" or one of the helpers. Needs the sandbox: openskydive sandbox
+coder = "local"
+
+# Folders with Claude Code skills for writing programs. "*" may stand for a version, for example:
+# skills = ["~/.claude/skills", "~/.claude/plugins/cache/claude-plugins-official/frontend-design/*/skills"]
+skills = []
+
+# Models of the helpers, and the most that one request may cost on Poe, in points.
+mimo_model = "xiaomi/mimo-v2.6-flash"
+claude_model = "sonnet"
+poe_model = "claude-haiku-4.5"
+poe_points = 2000
+
+# Mail addresses by the name that you say, so that no list has to be clicked.
+[contacts]
+# marek = "marek@example.com"
+
 # Per-app hints shown to the planner only when that app is active (overrides built-in tips).
 [tips]
 # "excel.exe" = "Go to a cell: write its name, such as B7, into the Name Box and press enter."

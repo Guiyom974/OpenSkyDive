@@ -11,12 +11,14 @@ from typing import Literal
 import numpy as np
 import sounddevice as sd
 
-from openskydive import screens, windows
+from openskydive import sandbox, screens, windows
 from openskydive.audio import AudioError, Microphone, default_devices
 from openskydive.config import Config
 from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
 from openskydive.guard import Guard, GuardDead
+from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
 from openskydive.paths import LOCK_PATH, MODELS_DIR
+from openskydive.skills import find_skills
 
 Level = Literal["ok", "note", "problem"]
 
@@ -110,6 +112,26 @@ def check_rights() -> Iterator[Finding]:
         yield Finding("ok", "Rights", "normal user; windows running as administrator stay out of reach")
 
 
+def check_helpers(config: Config) -> Iterator[Finding]:
+    """Check the sandbox for programs and the models outside of this computer. Nothing is sent to them."""
+    state = sandbox.status()
+    yield Finding("ok" if state == "ready" else "note", "Sandbox", state)
+    problems = {
+        "mimo": lambda: MimoHelper(config.mimo_model).problem(),
+        "claude": lambda: ClaudeHelper(config.claude_model).problem(),
+        "poe": lambda: PoeHelper(config.poe_model, config.poe_points).problem(),
+    }
+    for name in config.helpers:
+        problem = problems[name]()
+        yield Finding(
+            "problem" if problem else "ok", f"Helper {name}", problem or "installed; the sign-in is not checked"
+        )
+    if not config.helpers:
+        yield Finding("ok", "Helpers", "none switched on; nothing is sent to other models")
+    if config.skills:
+        yield Finding("ok", "Skills", f"{len(find_skills(config.skills))} for programming tasks")
+
+
 def run_checks(config: Config) -> int:
     """Run all checks, print the findings, and return 1 if something needs fixing."""
     checks: tuple[Callable[[], Iterator[Finding]], ...] = (
@@ -119,6 +141,7 @@ def run_checks(config: Config) -> int:
         check_screens,
         lambda: check_guard(config),
         check_rights,
+        lambda: check_helpers(config),
     )
     problems = 0
     for check in checks:
