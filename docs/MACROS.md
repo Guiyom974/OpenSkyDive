@@ -70,6 +70,7 @@ Anything else goes to the local model, which changes the steps as you asked; the
 | "Do a dry run of sheet link checker for 3 rows" | Preview only |
 | "Run sheet link checker for 5 rows, then draft a mail to Marek about the result" | One step of a longer request |
 | "What macros do I have?", "show the macro ...", "edit the macro ...", "delete the macro ..." | Manages them |
+| "Lance la macro vérificateur de liens pour les quinze premières lignes", "teste la macro prix en mode test" | The same in French |
 
 Inputs without a usual value are asked for one by one. If part of a request cannot be matched to an input, the macro does not start and says which words it did not understand.
 
@@ -135,6 +136,12 @@ Each macro is one file, `data/macros/<name>.json`. It holds data only: no code a
 | `request` | `text` | Anything else in plain words, carried out by the agent |
 | `if` | `when`, `then`, `otherwise` | Does some steps only if a condition is met |
 | `loop` | `sheet`, `start`, `count`, `skip_when`, `on_error`, `steps` | Repeats steps for rows, or a number of times if `sheet` is empty |
+| `extract` | `what`, `column`, `kind`, `near` | Finds one value on the page (`kind`: text, number, money, date, email, phone, url; `near`: a label next to it) and writes it into the column. Rules find the candidates; only when several remain does a model pick one, by number. The value must stand on the page word for word, else nothing is written. Sheet loops only |
+| `fill` | `fields` | Types values into a web form by the fields' names, such as `{"Name": "{row.Name}"}`. One question before the first row shows the fields, the columns and the first three rows; it allows exactly those texts. Password fields stay refused |
+| `draft_mail` | `to`, `about`, `facts` | Writes a mail from `about` and `facts` and leaves it as a Gmail draft once Gmail says it saved it. Never sent. `to` must be one mail address |
+| `download` | `click`, `name`, `folder`, `types`, `max_mb` | Clicks a link or button, waits until the browser has finished the file, and moves it into `folder` as `name` plus its own ending. Never overwrites; programs and scripts (`exe`, `msi`, `bat`, `ps1`, `js`, `lnk`, ...) are never filed |
+
+The newer steps (`extract`, `fill`, `draft_mail`, `download`) are drafted from a description only by the bigger local model ([CR1](../README.md#configuration)); Holo drafted worse with them in its context. They can always be added by hand or by recording.
 
 **Conditions** compare two texts: `is`, `is not`, `contains`, `does not contain`, `is empty`, `is not empty`. Capital letters and extra spaces do not count.
 
@@ -148,6 +155,8 @@ Each macro is one file, `data/macros/<name>.json`. It holds data only: no code a
 | `{row.Website}`, `{row.b}` | A column by its name or letter | Inside a loop over a sheet |
 | `{page.title}`, `{page.address}` | The page in front | Conditions and `set_cell` |
 | `{page.text}` | The text of the page in front | Conditions only |
+| `{found}` | What `extract` found in this turn | Conditions and `set_cell` |
+| `{download.name}` | The name that `download` gave the file in this turn | Conditions and `set_cell` |
 
 ## How macros reach the conversation
 
@@ -176,6 +185,8 @@ The model drafts and never decides the order of events. It fills in a fixed form
 - **The usual rules stay.** Sending, deleting, paying, password fields and blocked windows are treated as they are everywhere else. A macro gives no extra rights.
 - **It stops by itself** after three failures in a row, when the sheet changes under it, or when a page asks whether you are a robot.
 - **Only its own tabs are closed.**
+- **Found values and file names stay data.** `{found}` and `{download.name}` come from a page, so like `{page.text}` they can never become an address, a field, a mail recipient, a request or a folder. A found value that looks like a password, key or card number is not written.
+- **Downloads stay in your folders.** The folder must lie inside Documents, Downloads, Desktop or a folder in `macro_folders` in the settings, after following links; it can only come from your inputs, never from a row.
 - **Secrets are not saved.** A macro that contains something like a password or a card number is refused.
 - The log notes row numbers, results and times, not contents.
 
@@ -184,11 +195,11 @@ Each row is visited once. Use it on lists that you are allowed to check this way
 ## Limits
 
 - Up to 25 steps, 500 turns and 100 macros. Loops cannot be nested, and a condition compares one pair of texts.
-- The sheet needs the names of its columns in row 1, and the browser must be signed in if the sheet is private. Google Sheets only, no Excel files yet.
+- The sheet needs the names of its columns in row 1, and the browser must be signed in if the sheet is private. A sheet can also be an `.xlsx` or `.csv` file on this computer.
 - The small model makes mistakes in drafts: 5 of 8 new descriptions were right on the first run (`evals/eval_macros.py`). Read the summary, and test it on a few rows.
-- "The first result" is the first link in the main part of the page that is neither an ad nor navigation. On unusual pages that can be another one than you expect; naming the link is safer.
-- A page that answers "not found" in a normal layout looks like any other page. Add a condition on `{page.title}` if that matters.
-- Macros are understood in English only.
+- "The first result" is the first link in the main part of the page that is neither an ad nor navigation. On unusual pages that can be another one than you expect; naming the link is safer. With the browser bridge on (`browser_bridge = "own-profile"`), ads are recognised by the page's own markers and `rel="sponsored"`.
+- A page that answers "not found" in a normal layout looks like any other page, unless the browser bridge is on: then a status of 400 or more fails the row with its code. Without the bridge, add a condition on `{page.title}` if that matters.
+- Macros are understood in English and French. French descriptions are drafted well by the brain (9 of 10 French test cases) and less well by Holo alone (5 of 10).
 
 ## Files
 
@@ -209,8 +220,8 @@ Each row is visited once. Use it on lists that you are allowed to check this way
 | --- | --- | --- |
 | **Check links**: open every address in a list and note the title or the final address of the page | Yes, with `{page.title}` and `{page.address}` | - |
 | **Look for a word on many pages**: "sold out", "we are hiring", your company's name | Yes: `if` on `{page.text}`, then `set_cell` | - |
-| **Compare prices or stock** in a list of product pages | Only for fixed words | A step that reads one value from a page into a column: the model proposes it, code accepts it only if it stands on the page word for word |
-| **Type rows into a web form**, such as contacts into a CRM | Yes, but every row asks before a text from the sheet is typed | One question for the whole run, showing the fields and the first rows, as there is for addresses |
-| **Draft a mail for each row**, with the name and the matter from the sheet | Partly: the mail step works in requests, not yet inside a loop | A `draft_mail` step. Sending stays with you |
+| **Compare prices or stock** in a list of product pages | Yes, with `extract` (`kind` money, `near` "Price") | Prices that a page only shows as pictures are not in its text |
+| **Type rows into a web form**, such as contacts into a CRM | Yes, with `fill`: one question for the whole run | - |
+| **Draft a mail for each row**, with the name and the matter from the sheet | Yes, with `draft_mail`; sending stays with you | Gmail must say "Draft saved" (English or French) |
 | **Weekly report**: open five fixed pages and collect what they say in Notepad | Partly: one topic works as a normal request without a macro | A `note` step that collects texts from all turns |
-| **Download invoices** from a portal, one per month | Partly: signing in stays with you | A `download` step that waits for the file and gives it a name |
+| **Download invoices** from a portal, one per month | Yes, with `download`; signing in stays with you | A portal that opens the PDF in a viewer instead of downloading it is not handled yet |

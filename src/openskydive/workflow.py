@@ -17,6 +17,7 @@ from typing import Protocol
 from openskydive.agent import Result, Step, Watch
 from openskydive.coder import Coder, CoderError
 from openskydive.desktop import Outcome
+from openskydive.documents import DocumentError
 from openskydive.errands import Errand, ErrandError, Mail, Note, Writer, in_user_words, may_have_parts
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.helpers import Helper, HelperError
@@ -38,6 +39,9 @@ class Desk(Protocol):
 
     def read_front(self) -> tuple[Outcome, Page | None]:
         """Read the page or document in front."""
+
+    def front_identity(self) -> tuple[str, str]:
+        """Return the title and, for a browser, the address of the window in front."""
 
     def draft_mail(self, mail: Mail, to: str, address: str) -> Outcome:
         """Put a mail into Gmail without sending it."""
@@ -81,8 +85,9 @@ class Workflow:
         coder: str = "local",
         make_coder: Callable[[Helper, Callable[[str], None]], Coder] | None = None,
         show_folder: Callable[[Path], None] = lambda _path: None,
+        read_document: Callable[[Desk, str, Callable[[str], None]], list[Note] | None] | None = None,
     ) -> None:
-        """Connect the parts.
+        """Connect the parts. ``read_document`` reads an open file or a long page whole (CR8), else ``None``.
 
         Args:
             writer: Splits requests and writes texts.
@@ -96,6 +101,7 @@ class Workflow:
         self._writer, self._watch, self._helpers, self._coder = writer, watch, helpers, coder
         self._contacts = {name.casefold(): address for name, address in contacts.items()}
         self._make_coder, self._show_folder = make_coder, show_folder
+        self._read_document = read_document
         self._paused: _Progress | None = None
         self._run_macro: Callable[[str, str], Result] | None = None
 
@@ -236,6 +242,15 @@ class Workflow:
 
     def _read(self, args: dict[str, str], work: _Progress, desk: Desk, plan: Callable[[str], None]) -> Outcome:
         site = SITES.get(args["site"])
+        if site is None and self._read_document is not None:
+            # An open PDF or Word file, or a page too long for one note, is read whole (CR8).
+            try:
+                notes = self._read_document(desk, work.goal, plan)
+            except DocumentError as exc:
+                return Outcome("failed", str(exc))
+            if notes:
+                work.notes.extend(notes)
+                return Outcome("ok", "read the document")
         if site is None:
             plan("Reading the page")
             outcome, page = desk.read_front()

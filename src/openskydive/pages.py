@@ -260,9 +260,7 @@ def first_result(links: Sequence[Element], areas: Sequence[Area], address: str) 
             and link.rect.height > 2
             and link.value.startswith(("https://", "http://"))
             and urldefrag(link.value)[0] != here
-            and not _ADVERT.search(link.value)
-            and not _ADVERT_NAME.search(link.name.strip())
-            and not _SKIPPING.search(link.name.strip())
+            and not not_a_result(link.value, link.name)
             and not any(rect.contains(link.rect.center) for rect in aside)
         )
 
@@ -277,6 +275,12 @@ def first_result(links: Sequence[Element], areas: Sequence[Area], address: str) 
     in_list = [link for link in useful if any(rect.contains(link.rect.center) for rect in entries)]
     lists = in_list if len(entries) >= MIN_LIST else []
     return next(iter(in_heading or lists or useful), None)
+
+
+def not_a_result(address: str, name: str) -> bool:
+    """Return whether a link is an advertisement or a jump link ("Skip to content"), which never count as results."""
+    name = name.strip()
+    return bool(_ADVERT.search(address) or _ADVERT_NAME.search(name) or _SKIPPING.search(name))
 
 
 def page_problem(text: str, links: Iterable[str]) -> str:

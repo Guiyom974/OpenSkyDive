@@ -16,6 +16,7 @@ import numpy as np
 import onnx_asr
 import onnxruntime as ort
 
+from openskydive import language
 from openskydive.audio import RATE, AudioError, Loudspeaker, Samples
 from openskydive.paths import MODELS_DIR
 from openskydive.state import words
@@ -29,9 +30,14 @@ MAX_SPOKEN = 500
 
 Reply = Literal["yes", "no", "stop", "other"]
 
-_YES = frozenset("yes yeah yep sure ok okay confirm approve oui ouais si sí ja sim tak ano".split())
-_NO = frozenset("no nope nein non não nie dont cancel annule annuler abbrechen cancela annulla".split())
-_STOP = frozenset("stop stopp halt arrête arrete arrêter para parar ferma fermati abort quit".split())
+# The words of the language packs (CR10), and those of languages that have no pack yet.
+_YES = language.words_for("yes") | frozenset("si sí ja sim tak ano".split())
+_NO = (
+    language.words_for("no")
+    | language.words_for("cancel")
+    | frozenset("nein não nie abbrechen cancela annulla".split())
+)
+_STOP = language.words_for("stop") | frozenset("stopp para parar ferma fermati".split())
 # Words that may stand next to one of the above without changing it.
 _POLITE = frozenset("please do it go ahead now that thanks thank you merci bitte fais le la vas y i said".split())
 

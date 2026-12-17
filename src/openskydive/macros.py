@@ -20,6 +20,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from openskydive.language import fold
 from openskydive.paths import MACROS_DIR
 from openskydive.sheets import find_sheet, heading
 from openskydive.state import word_list
@@ -34,6 +35,9 @@ FIRST_ROW = 2
 
 _PLACEHOLDER = re.compile(r"\{([^{}]*)\}")
 PAGE_VALUES = frozenset({"page.title", "page.address", "page.text"})
+# Values that steps of a turn produce: what ``extract`` found and the name that ``download`` gave a file. Both come from
+# a page, so they are treated like the text of a page: conditions and columns only.
+FOUND_VALUES = frozenset({"found", "download.name"})
 _COUNTERS = frozenset({"index", "row"})
 # These words answer questions or steer a running task, and must keep doing so.
 _RESERVED = frozenset(
@@ -140,7 +144,98 @@ class Request(_Part):
     text: Annotated[str, Field(min_length=1, max_length=600)]
 
 
-Simple = Annotated[OpenPage | ClickResult | Wait | WriteField | SetCell | Request, Field(discriminator="do")]
+ValueKind = Literal["text", "number", "money", "date", "email", "phone", "url"]
+
+
+class Extract(_Part):
+    """Copy one value from the page in front into a column of the current row (CR3).
+
+    Code finds the candidates; a model may only pick one of them by number, and the value must stand on the page word
+    for word. Later steps of the same turn can use it as ``{found}``, but only in conditions and columns.
+    """
+
+    do: Literal["extract"] = "extract"
+    what: Short
+    column: Short
+    kind: ValueKind = "text"
+    # A label on the page next to the value, such as "Price".
+    near: str = Field(default="", max_length=80)
+
+
+class Fill(_Part):
+    """Type values into the fields of a web form, by the fields' names (CR4). One question covers the whole run."""
+
+    do: Literal["fill"] = "fill"
+    fields: dict[Short, Short] = Field(min_length=1, max_length=12)
+
+
+class DraftMail(_Part):
+    """Write a mail and leave it as a draft in Gmail; it is never sent (CR4)."""
+
+    do: Literal["draft_mail"] = "draft_mail"
+    to: Short
+    about: Short
+    facts: list[Short] = Field(default_factory=list, max_length=6)
+
+
+# Programs and scripts are never filed, whatever a macro says (CR5).
+BLOCKED_TYPES = frozenset(
+    {
+        "exe",
+        "msi",
+        "bat",
+        "cmd",
+        "com",
+        "ps1",
+        "psm1",
+        "vbs",
+        "vbe",
+        "js",
+        "jse",
+        "wsf",
+        "wsh",
+        "scr",
+        "lnk",
+        "dll",
+        "reg",
+        "hta",
+        "cpl",
+        "jar",
+        "msix",
+        "appx",
+        "iso",
+        "img",
+        "vhd",
+        "vhdx",
+    }
+)
+
+
+class Download(_Part):
+    """Click a link or button, wait for the file it downloads, name it and put it into a folder (CR5)."""
+
+    do: Literal["download"] = "download"
+    click: Short
+    # The new name without its ending, such as "invoice-{row.Month}".
+    name: Short
+    # Inside Documents, Downloads, Desktop or a folder listed in the settings, such as "Documents/Invoices".
+    folder: Short
+    types: list[Annotated[str, Field(pattern=r"^[a-z0-9]{1,8}$")]] = Field(
+        default_factory=lambda: ["pdf"], min_length=1, max_length=8
+    )
+    max_mb: int = Field(default=50, ge=1, le=500)
+
+    @model_validator(mode="after")
+    def _no_programs(self) -> Download:
+        if blocked := sorted(set(self.types) & BLOCKED_TYPES):
+            raise ValueError(f"files of the type {blocked[0]} are never downloaded by a macro")
+        return self
+
+
+Simple = Annotated[
+    OpenPage | ClickResult | Wait | WriteField | SetCell | Request | Extract | Fill | DraftMail | Download,
+    Field(discriminator="do"),
+]
 
 
 class If(_Part):
@@ -166,7 +261,10 @@ class Loop(_Part):
     skip_when: Condition | None = None
     on_error: Literal["continue", "stop"] = "continue"
     steps: list[
-        Annotated[OpenPage | ClickResult | Wait | WriteField | SetCell | Request | If, Field(discriminator="do")]
+        Annotated[
+            OpenPage | ClickResult | Wait | WriteField | SetCell | Request | Extract | Fill | DraftMail | Download | If,
+            Field(discriminator="do"),
+        ]
     ]
 
     @model_validator(mode="after")
@@ -176,7 +274,9 @@ class Loop(_Part):
         return self
 
 
-Step = OpenPage | ClickResult | Wait | WriteField | SetCell | Request | If | Loop
+Step = (
+    OpenPage | ClickResult | Wait | WriteField | SetCell | Request | Extract | Fill | DraftMail | Download | If | Loop
+)
 
 
 def placeholders(part: BaseModel) -> set[str]:
@@ -214,7 +314,7 @@ class Macro(_Part):
         if len(outline(self)) > MAX_STEPS:
             raise ValueError(f"a macro can have {MAX_STEPS} steps at most")
         for step in self.steps:
-            known = set(names) | PAGE_VALUES
+            known = set(names) | PAGE_VALUES | FOUND_VALUES
             if isinstance(step, Loop):
                 outside = placeholders(Loop(sheet=step.sheet, start=step.start, count=step.count, steps=[Wait()]))
                 _require_known(outside, set(names))
@@ -229,12 +329,18 @@ class Macro(_Part):
     @model_validator(mode="after")
     def _no_orders_from_pages(self) -> Macro:
         """What a page says may be compared and noted. It must never become a request or decide where to go next."""
+        steering = (Request, OpenPage, WriteField, Fill, DraftMail, Download)
         for _, step in outline(self):
-            used = placeholders(step) & PAGE_VALUES if isinstance(step, (Request, OpenPage, WriteField)) else set()
+            used = placeholders(step) & (PAGE_VALUES | FOUND_VALUES) if isinstance(step, steering) else set()
             if used or (isinstance(step, SetCell) and "page.text" in placeholders(step)):
                 raise ValueError(
-                    "what a page says can only be used in conditions, and its title or address in a column"
+                    "what a page says can only be used in conditions, and its title, its address or a found value "
+                    "in a column"
                 )
+            if isinstance(step, Download) and any(
+                name.startswith("row.") or name in _COUNTERS for name in _PLACEHOLDER.findall(step.folder)
+            ):
+                raise ValueError("the folder of a download can only come from your inputs, never from a row")
         return self
 
     def loop(self) -> Loop | None:
@@ -279,7 +385,7 @@ def _require_known(used: set[str], known: set[str]) -> None:
 
 def _writes_cells(step: Step) -> bool:
     inner = [*step.then, *step.otherwise] if isinstance(step, If) else step.steps if isinstance(step, Loop) else []
-    return isinstance(step, SetCell) or any(_writes_cells(s) for s in inner)
+    return isinstance(step, SetCell | Extract) or any(_writes_cells(s) for s in inner)
 
 
 def make(data: object) -> Macro:
@@ -303,7 +409,8 @@ def macro_name(text: str) -> str:
     Raises:
         MacroError: if nothing usable is left.
     """
-    parts = re.findall(r"[a-z0-9]+", " ".join(word_list(text.replace("_", " "))))
+    # Without accents: "vérificateur" must not lose its "é" and become "v_rificateur" (CR10).
+    parts = re.findall(r"[a-z0-9]+", " ".join(word_list(fold(text).replace("_", " "))))
     if not parts or len(parts) > MAX_NAME_WORDS or " ".join(parts) in _RESERVED:
         raise MacroError("That name does not work. Choose one to six words, and not a word like stop or yes")
     return "_".join(parts)[:60].strip("_")
@@ -375,6 +482,20 @@ def step_text(step: Step) -> str:
     if isinstance(step, Request):
         text = _shown(step.text)
         return text[:1].upper() + text[1:]
+    if isinstance(step, Extract):
+        near = f' next to "{_shown(step.near)}"' if step.near else ""
+        kind = "" if step.kind == "text" else f" ({step.kind})"
+        return f"Find {_shown(step.what)}{kind}{near} on the page and write it into the column {_shown(step.column)}"
+    if isinstance(step, Fill):
+        pairs = ", ".join(f"{_shown(field)} = {_shown(value)}" for field, value in step.fields.items())
+        return f"Fill in the form: {pairs}"
+    if isinstance(step, DraftMail):
+        facts = f", with {', '.join(_shown(f) for f in step.facts)}" if step.facts else ""
+        return f"Draft a mail to {_shown(step.to)} about {_shown(step.about)}{facts} (not sent)"
+    if isinstance(step, Download):
+        types = "/".join(step.types)
+        where = f"save it as {_shown(step.name)} in {_shown(step.folder)}"
+        return f'Click "{_shown(step.click)}", wait for the {types} file and {where}'
     if isinstance(step, If):
         return f"If {step.when.text()}:"
     if step.sheet:

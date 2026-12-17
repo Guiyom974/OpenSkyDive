@@ -23,7 +23,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from openskydive.chat import ChatError, chat
+from openskydive.chat import ChatError, Route, as_route
 from openskydive.processes import ProcessError, run
 
 log = logging.getLogger(__name__)
@@ -84,14 +84,17 @@ def _guarded(prompt: str) -> str:
 
 
 class LocalHelper(Helper):
-    """Holo itself. Nothing leaves the computer, but it is a small model and only good for short scripts."""
+    """A model on this computer: Holo, or the bigger local model when one runs. Nothing leaves the computer.
+
+    Holo is small and only good for short scripts; Qwen4 on Strata also manages web pages.
+    """
 
     name = "local"
     place = "this computer"
 
-    def __init__(self, client: httpx.Client, slot: int = -1) -> None:
-        """Use the model server behind ``client``."""
-        self._client, self._slot = client, slot
+    def __init__(self, client: httpx.Client | Route, slot: int = -1) -> None:
+        """Use the model server behind ``client``, or the route that picks the server."""
+        self._route = as_route(client, slot, "code")
 
     def problem(self) -> str:
         """Nothing can be missing: the app does not run without this model."""
@@ -103,16 +106,16 @@ class LocalHelper(Helper):
         Raises:
             HelperError: if the server fails.
         """
+        budget = self._route.budget
         body = {
-            # The context of one slot has 8192 tokens; a little over three characters are one token.
-            "messages": [{"role": "user", "content": prompt[-16_000:]}],
+            # Holo's slot has 8192 tokens, the brain 32K; the end of a prompt holds the task, so the start is cut.
+            "messages": [{"role": "user", "content": prompt[-budget.prompt :]}],
             "temperature": 0,
-            "max_tokens": 2600,
-            "id_slot": self._slot,
+            "max_tokens": budget.answer,
             "chat_template_kwargs": {"enable_thinking": False},
         }
         try:
-            return chat(self._client, body, check)
+            return self._route.chat(body, check)
         except ChatError as exc:
             raise HelperError("the local model did not answer") from exc
 

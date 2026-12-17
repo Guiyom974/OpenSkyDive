@@ -51,6 +51,26 @@ claude_model = "sonnet"
 poe_model = "claude-haiku-4.5"
 poe_points = 2000
 
+# A bigger model on this computer for texts, macro drafts and programs, such as Qwen4 on Strata. Holo keeps seeing and
+# clicking. Nothing leaves the computer; if it stops answering, Holo takes over. Empty: Holo does everything.
+brain = ""
+# Only an address of this computer: http://127.0.0.1:<port> or http://[::1]:<port>.
+brain_url = "http://127.0.0.1:8080"
+# Which jobs it takes: "split" (requests with several steps), "draft" (macros), "write" (mails, notes, answers),
+# "code" (programs, when coder = "local"), "sort" (what kind of request it is, only when d1-2B does not fit).
+brain_jobs = ["split", "draft", "write", "code", "sort"]
+# "manual": use a brain that you started. "auto": OpenSkyDive starts Strata after Holo with the run config below, keeps
+# only the GPU memory free that Strata needs for itself, and stops it when OpenSkyDive closes.
+brain_start = "manual"
+brain_config = ""        # for example "C:/Models/Strata-custom/swift-qwen4-heretic-iq4xs/run-config.json"
+strata_control = ""      # empty: the newest folder in %LOCALAPPDATA%/Strata/components/control
+
+# Web steps of macros through "the OpenSkyDive browser": Firefox in a profile of its own (data/browser-profile),
+# controlled over its automation port on 127.0.0.1. It knows the HTTP status of a page, skips ads exactly and knows
+# when a page has loaded. It is asked once per start; sign in there once to the sites your macros use.
+# "off": web steps use your browser through UI Automation, as before.
+browser_bridge = "off"   # "off" or "own-profile"
+
 # Mail addresses by the name that you say, so that no list has to be clicked.
 [contacts]
 # marek = "marek@example.com"

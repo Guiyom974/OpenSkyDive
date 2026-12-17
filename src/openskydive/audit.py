@@ -61,6 +61,10 @@ class Audit:
         """Record one turn of a macro's loop, without what the row says."""
         self._write({"event": "turn", "index": index, "row": row, "state": state, "seconds": round(seconds, 1)})
 
+    def served(self, job: str, model: str) -> None:
+        """Record which local model served a job (split, draft, write, code)."""
+        self._write({"event": "model", "job": job, "model": model[:80]})
+
     def confirmation(self, strict: bool, approved: bool) -> None:
         """Record that the user was asked, and the answer."""
         self._write({"event": "confirm", "strict": strict, "approved": approved})

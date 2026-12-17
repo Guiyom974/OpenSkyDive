@@ -11,19 +11,17 @@ import sys
 import time
 from pathlib import Path
 
-from openskydive.engine import HOLO, VISION_SLOT, Engine
+from brains import brain_or_holo
 from openskydive.errands import ErrandError, Writer, may_have_parts
 
 CASES = json.loads((Path(__file__).parent / "errand_cases.json").read_text(encoding="utf-8"))
 
 
 def main() -> int:
-    """Run one set and print every miss."""
-    name = sys.argv[1] if len(sys.argv) > 1 else "dev"
-    with Engine().start((HOLO,)) as engine:
-        client = engine.client("holo")
-        assert client is not None
-        writer = Writer(client, VISION_SLOT, ("mimo", "claude", "poe"))
+    """Run one set and print every miss. ``--brain URL`` splits with the bigger local model instead of Holo."""
+    name = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else "dev"
+    with brain_or_holo() as (client, slot):
+        writer = Writer(client, slot, ("mimo", "claude", "poe"))
         right, times = 0, []
         for case in CASES[name]:
             started = time.perf_counter()

@@ -1,0 +1,192 @@
+{
+  "code": "fr",
+  "name": "Français",
+  "reviewed": false,
+  "stop": ["arrête", "arrete", "arrêter", "arrêtez", "stop", "stoppe", "halte", "abandonne"],
+  "yes": ["oui", "ouais", "confirme", "ok"],
+  "no": ["non", "nan", "pas"],
+  "cancel": ["annule", "annuler", "annulez"],
+  "takes_back": ["non", "ne", "n", "pas", "jamais", "sans", "annule", "plutôt", "plutot", "attends", "arrête"],
+  "polite": [
+    "s'il te plaît", "s'il te plait", "s'il vous plaît", "s'il vous plait", "stp", "svp",
+    "est-ce que tu peux", "est-ce que tu pourrais", "est-ce que vous pouvez", "peux-tu", "pourrais-tu", "pouvez-vous",
+    "tu peux", "tu pourrais", "veux-tu", "merci de", "merci", "je voudrais que tu", "j'aimerais que tu",
+    "ok", "okay", "d'accord", "bon", "maintenant"
+  ],
+  "verbs": {
+    "ouvrir": "ouvre", "lancer": "lance", "démarrer": "démarre", "fermer": "ferme", "cliquer": "clique",
+    "appuyer": "appuie", "faire": "fais", "afficher": "affiche", "montrer": "montre", "cacher": "cache",
+    "enlever": "enlève", "supprimer": "supprime", "effacer": "efface", "enregistrer": "enregistre",
+    "sauvegarder": "sauvegarde", "copier": "copie", "sélectionner": "sélectionne", "annuler": "annule",
+    "rétablir": "rétablis", "exécuter": "exécute", "agrandir": "agrandis", "maximiser": "maximise",
+    "réduire": "réduis", "minimiser": "minimise", "actualiser": "actualise", "rafraîchir": "rafraîchis",
+    "recharger": "recharge", "rouvrir": "rouvre", "entrer": "entre", "passer": "passe", "quitter": "quitte",
+    "sortir": "sors", "prévenir": "préviens", "avertir": "avertis", "arrêter": "arrête", "lister": "liste",
+    "créer": "crée", "tester": "teste", "essayer": "essaie", "mettre": "mets", "revenir": "reviens",
+    "zoomer": "zoome", "dézoomer": "dézoome", "souligner": "souligne", "descendre": "descends",
+    "remonter": "remonte", "recommencer": "recommence", "refaire": "refais", "répéter": "répète",
+    "oublier": "oublie", "retirer": "retire", "numéroter": "numérote", "reprendre": "reprends",
+    "continuer": "continue", "renouveler": "renouvelle", "suspendre": "suspends", "entourer": "entoure",
+    "planifier": "planifie", "programmer": "programme"
+  },
+  "numbers": {
+    "un": 1, "une": 1, "premier": 1, "deux": 2, "trois": 3, "quatre": 4, "cinq": 5, "six": 6, "sept": 7,
+    "huit": 8, "neuf": 9, "dix": 10, "onze": 11, "douze": 12, "treize": 13, "quatorze": 14, "quinze": 15,
+    "seize": 16, "vingt": 20, "vingts": 20, "trente": 30, "quarante": 40, "cinquante": 50, "soixante": 60,
+    "septante": 70, "huitante": 80, "octante": 80, "nonante": 90, "cent": 100
+  },
+  "slots": {
+    "key": {
+      "entrée": "enter", "entree": "enter", "échap": "esc", "echap": "esc", "échappement": "esc",
+      "tabulation": "tab", "tab": "tab", "espace": "space", "retour arrière": "backspace",
+      "effacement arrière": "backspace", "suppr": "delete", "haut": "up", "flèche du haut": "up",
+      "flèche haut": "up", "bas": "down", "flèche du bas": "down", "flèche bas": "down", "gauche": "left",
+      "flèche de gauche": "left", "flèche gauche": "left", "droite": "right", "flèche de droite": "right",
+      "flèche droite": "right", "début": "home", "fin": "end", "f5": "f5"
+    },
+    "day": {
+      "lundi": "monday", "lundis": "monday", "mardi": "tuesday", "mardis": "tuesday", "mercredi": "wednesday",
+      "mercredis": "wednesday", "jeudi": "thursday", "jeudis": "thursday", "vendredi": "friday",
+      "vendredis": "friday", "samedi": "saturday", "samedis": "saturday", "dimanche": "sunday",
+      "dimanches": "sunday"
+    },
+    "type": {
+      "pdf": "pdf", "csv": "csv", "xlsx": "xlsx", "excel": "excel", "docx": "docx", "word": "word",
+      "txt": "txt", "png": "png", "jpg": "jpg", "zip": "zip"
+    },
+    "folder": {
+      "téléchargements": "downloads", "telechargements": "downloads", "documents": "documents",
+      "bureau": "desktop"
+    }
+  },
+  "commands": [
+    {"say": "(?:entre en|entre dans le|passe en|active(?: le)?|lance(?: le)?|ouvre(?: le)?|démarre(?: le)?) mode macro[ ,.:;]+{request}", "mean": "enter macro mode, {request}"},
+    {"say": "(?:entre en|entre dans le|passe en|active(?: le)?|lance(?: le)?|ouvre(?: le)?|démarre(?: le)?) mode macro", "mean": "enter macro mode"},
+    {"say": "(?:quitte(?: le)?|sors du|ferme(?: le)?|désactive(?: le)?) mode macro", "mean": "leave macro mode"},
+    {"say": "(?:liste|montre(?:-moi)?|affiche|lis) (?:toutes )?(?:mes|les) macros(?: enregistrées)?|quelles (?:sont mes )?macros(?: ai-je| est-ce que j'ai| existent)?", "mean": "list my macros"},
+    {"say": "que fait (?:la |ma )?macro {name}", "mean": "what does the {name} macro do"},
+    {"say": "(?:supprime|efface|oublie) (?:la |ma )?macro {name}", "mean": "delete the macro {name}"},
+    {"say": "(?:teste|essaie|simule) (?:la |ma )?macro {tail}", "mean": "test the macro {tail}"},
+    {"say": "(?:lance|exécute|démarre|utilise|joue|applique|fais tourner) (?:la |ma )?macro {tail}", "mean": "run the macro {tail}"},
+    {"say": "(?:crée|fais|construis|définis|écris|ajoute) (?:une |la )?(?:nouvelle )?macro (?:appelée|nommée) {name}(?: ?[,:;.] ?| qui | pour | où ){request}", "mean": "create a macro called {name} that {request}"},
+    {"say": "(?:crée|fais|construis|définis|écris|ajoute) (?:une )?(?:nouvelle )?macro (?:qui|pour) {request}", "mean": "create a macro that {request}"},
+    {"say": "(?:enregistre|commence à enregistrer) une macro (?:appelée|nommée) {name}", "mean": "record a macro called {name}"},
+    {"say": "(?:enregistre|commence à enregistrer) une macro", "mean": "record a macro"},
+    {"say": "(?:arrête|termine|finis) l'enregistrement|c'est tout|c'est fini|j'ai (?:fini|terminé)", "mean": "stop recording"},
+    {"say": "(?:annule|abandonne|jette) (?:la macro|l'enregistrement|tout)", "mean": "discard it"},
+    {"say": "(?:oublie|supprime|retire|annule) (?:la )?dernière étape", "mean": "forget the last step"},
+    {"say": "(?:enregistre|sauvegarde|garde)(?:-la| la macro) sous(?: le nom)? {name}", "mean": "save it as {name}"},
+    {"say": "(?:enregistre|sauvegarde|garde)-la|enregistre la macro|sauvegarde la macro", "mean": "save it"},
+    {"say": "(?:teste|essaie)-la{tail}", "mean": "test it {tail}"},
+    {"say": "(?:teste|essaie)-la|fais un essai", "mean": "test it"},
+    {"say": "supprime l'étape {n}", "mean": "delete step {n}"},
+    {"say": "annule la dernière modification", "mean": "undo"},
+
+    {"say": "(?:quand|lorsque|chaque fois que|à chaque fois que) je dis {name}(?: ?[,:;] ?(?:alors )?| alors ){request}", "mean": "when i say {name}, {request}"},
+    {"say": "(?:enregistre|garde|retiens|sauvegarde) (?:les |mes )?{n} dernières (?:demandes|requêtes|commandes) comme (?:une |la |ma )?(?:nouvelle )?routine(?: appelée| nommée)?,? {name}", "mean": "save the last {n} requests as a routine called {name}"},
+    {"say": "(?:enregistre|garde|retiens|sauvegarde) (?:ça|cela|ce que je viens de dire|(?:la |ma )?dernière (?:demande|requête|commande)) comme (?:une |la |ma )?(?:nouvelle )?routine(?: appelée| nommée)?,? {name}", "mean": "save that as a routine called {name}"},
+    {"say": "(?:crée|fais|ajoute) (?:une |la |ma )?(?:nouvelle )?routine(?: appelée| nommée)? {name}(?: ?[,:;] ?| qui | pour ){request}", "mean": "create a routine called {name}: {request}"},
+    {"say": "(?:lance|exécute|démarre|joue|fais) (?:la |ma )?routine {name}", "mean": "run the routine {name}"},
+    {"say": "(?:supprime|efface|oublie|retire) (?:la |ma )?routine {name}", "mean": "delete the routine {name}"},
+    {"say": "(?:liste|montre(?:-moi)?|affiche|lis) (?:toutes )?(?:mes|les) routines(?: enregistrées)?|quelles (?:sont mes )?routines(?: ai-je| est-ce que j'ai)?", "mean": "list my routines"},
+
+    {"say": "(?:tous les|chaque) {day} à {time}[ ,]*{request}", "mean": "every {day} at {time}, {request}"},
+    {"say": "(?:tous les jours|chaque jour) à {time}[ ,]*{request}", "mean": "every day at {time}, {request}"},
+    {"say": "(?:tous les jours ouvrés|chaque jour ouvré|en semaine|du lundi au vendredi) à {time}[ ,]*{request}", "mean": "every weekday at {time}, {request}"},
+    {"say": "le {n}(?:er|e|ème)? (?:de )?chaque mois à {time}[ ,]*{request}", "mean": "on the {n} of every month at {time}, {request}"},
+    {"say": "(?:quand|lorsque|chaque fois que|à chaque fois que) je déverrouille (?:l'ordinateur|l'ordi|le pc|mon pc|mon ordinateur)[ ,]*{request}", "mean": "when i unlock the computer, {request}"},
+    {"say": "(?:quand |lorsque |chaque fois qu'|à chaque fois qu')un (?:fichier )?{type} (?:arrive|apparaît|est enregistré) dans (?:mes |les |le dossier |le )?{folder}[ ,]*{request}", "mean": "when a {type} file lands in {folder}, {request}"},
+    {"say": "(?:liste|montre(?:-moi)?|affiche) (?:toutes )?(?:mes|les) (?:planifications|programmations|tâches planifiées)|quelles sont (?:mes|les) (?:planifications|programmations)", "mean": "list my schedules"},
+    {"say": "(?:mets en pause|suspends) (?:toutes )?(?:mes |les )?(?:planifications|programmations)", "mean": "pause all schedules"},
+    {"say": "(?:reprends|réactive|relance) (?:toutes )?(?:mes |les )?(?:planifications|programmations)", "mean": "resume schedules"},
+    {"say": "(?:supprime|efface|annule) (?:la |ma )?(?:planification|programmation) {name}", "mean": "delete the schedule {name}"},
+    {"say": "(?:renouvelle|prolonge) (?:la |ma )?(?:planification|programmation) {name}", "mean": "renew the schedule {name}"},
+
+    {"say": "(?:préviens|avertis|alerte|signale|dis)[- ]moi (?:quand|lorsque|dès que|une fois que) (?:la page|la page web|l'écran|la fenêtre|le site|l'onglet|l'appli|le document|ça|il|elle) (?:dit|affiche|indique|montre|contient|écrit) {x}", "mean": "tell me when the page says {x}"},
+    {"say": "(?:préviens|avertis|alerte|signale|dis)[- ]moi (?:quand|lorsque|dès que|une fois que) (?:la page|l'écran|la fenêtre|ça|quelque chose|il|elle) change", "mean": "tell me when the page changes"},
+    {"say": "(?:préviens|avertis|alerte|signale|dis)[- ]moi (?:quand|lorsque|dès que|une fois que) {x} (?:disparaît|n'est plus là|n'est plus affiché|n'est plus affichée|s'en va)", "mean": "tell me when {x} disappears"},
+    {"say": "(?:préviens|avertis|alerte|signale|dis)[- ]moi (?:quand|lorsque|dès que|une fois que) {x} (?:apparaît|s'affiche|est affiché|est affichée)", "mean": "tell me when {x} appears"},
+    {"say": "(?:arrête|cesse) de (?:surveiller|guetter|regarder)(?: la page| l'écran| la fenêtre)?|arrête la surveillance", "mean": "stop watching"},
+
+    {"say": "(?:mets en pause|pause|attends(?: un (?:instant|moment|peu))?|un instant|une seconde)", "mean": "pause"},
+    {"say": "(?:continue|reprends|poursuis|on continue)", "mean": "continue"},
+
+    {"say": "(?:fais |faire )?(?:défiler|défile) (?:la page )?(?:vers le |en )bas|descends(?: la page)?", "mean": "scroll down"},
+    {"say": "(?:fais |faire )?(?:défiler|défile) (?:la page )?(?:vers le |en )haut|remonte(?: la page)?|monte", "mean": "scroll up"},
+    {"say": "(?:fais défiler |va |descends )?tout en bas(?: de la page)?", "mean": "scroll to the bottom"},
+    {"say": "(?:fais défiler |va |remonte )?tout en haut(?: de la page)?", "mean": "scroll to the top"},
+    {"say": "(?:annule|défais) (?:ça|cela|ceci|la dernière action)|défais", "mean": "undo that"},
+    {"say": "rétablis(?: ça| cela)?", "mean": "redo"},
+    {"say": "copie(?: ça| cela| ceci)?", "mean": "copy"},
+    {"say": "sélectionne tout|tout sélectionner", "mean": "select all"},
+    {"say": "zoome|zoom avant|agrandis le texte", "mean": "zoom in"},
+    {"say": "dézoome|zoom arrière|réduis le texte", "mean": "zoom out"},
+    {"say": "(?:reviens|retourne) (?:en arrière|à la page précédente)|retour en arrière|page précédente", "mean": "go back"},
+    {"say": "avance(?: d'une page)?|page suivante dans l'historique", "mean": "go forward"},
+    {"say": "(?:affiche|montre)(?:-moi)? le bureau", "mean": "show the desktop"},
+    {"say": "(?:ouvre )?(?:un )?nouvel onglet", "mean": "new tab"},
+    {"say": "onglet suivant", "mean": "next tab"},
+    {"say": "onglet précédent", "mean": "previous tab"},
+    {"say": "ferme (?:l'|cet |l |ce |le )onglet", "mean": "close this tab"},
+    {"say": "rouvre (?:l'|le dernier |l )onglet(?: fermé)?", "mean": "reopen the last tab"},
+    {"say": "(?:actualise|rafraîchis|recharge)(?: la page)?", "mean": "refresh the page"},
+    {"say": "(?:mets |met )?(?:ça |le |la |le texte )?en gras", "mean": "make it bold"},
+    {"say": "(?:mets |met )?(?:ça |le |la |le texte )?en italique", "mean": "make it italic"},
+    {"say": "souligne(?:-le|-la| ça| cela)?", "mean": "underline it"},
+    {"say": "(?:agrandis|maximise)(?: la fenêtre| cette fenêtre)?", "mean": "maximize the window"},
+    {"say": "minimise(?: la fenêtre| cette fenêtre)?|réduis (?:la|cette) fenêtre", "mean": "minimize the window"},
+    {"say": "(?:affiche|montre)(?:-moi)? les numéros|numérote (?:les boutons|tout)", "mean": "show numbers"},
+    {"say": "(?:cache|enlève|efface|retire) les numéros", "mean": "hide the numbers"},
+    {"say": "encore un peu|un peu plus|encore plus|plus loin|continue de défiler", "mean": "a little more"},
+    {"say": "encore une fois|encore|recommence|refais(?:-le|-la| ça| le| la)?|une fois de plus|répète(?: ça)?", "mean": "again"},
+    {"say": "appuie sur (?:la touche )?{key}", "mean": "press {key}"},
+    {"say": "(?:clique|appuie|tape)(?: sur)?(?: le)? numéro {n}", "mean": "click {n}"},
+    {"say": "(?:clique|appuie|tape)(?: sur)? (?:le )?{n}", "mean": "click {n}"},
+    {"say": "numéro {n}", "mean": "number {n}"},
+    {"say": "(?!.* (?:et|puis|ensuite) )double[- ]clique(?: sur)? (?:le |la |l')?{x}", "mean": "double click {x}"},
+    {"say": "(?!.* (?:et|puis|ensuite) )(?:fais un )?clic droit sur (?:le |la |l')?{x}", "mean": "right click {x}"},
+    {"say": "(?!.* (?:et|puis|ensuite) )(?:clique|appuie|tape)(?: sur)? (?:le |la |les |l')?(?:bouton |lien |onglet |menu |case )?{x}", "mean": "click {x}"},
+    {"say": "(?!.* (?:et|puis|ensuite) )(?:montre-moi où (?:est|se trouve)|où (?:est|se trouve)|entoure|surligne) (?:le |la |l')?{x}", "mean": "where is {x}"},
+    {"say": "(?!.* (?:et|puis|ensuite|alors) )(?:ouvre|lance|démarre)(?: l'application| l'appli| le programme)? (?:le |la |l')?{x}", "mean": "open {x}"},
+
+    {"say": "(?:non|nan)[ ,.:;!-]+{request}", "mean": "no, {request}"},
+    {"say": "en fait[ ,.:;-]+{request}", "mean": "actually, {request}"},
+    {"say": "attends[ ,.:;-]+{request}", "mean": "wait, {request}"},
+    {"say": "(?:pardon|désolé|désolée|oups)[ ,.:;-]+{request}", "mean": "sorry, {request}"},
+    {"say": "plutôt[ ,.:;-]+{request}", "mean": "rather, {request}"},
+    {"say": "je (?:voulais|veux) dire[ ,.:;-]+{request}", "mean": "i meant {request}"},
+    {"say": "mais[ ,]+{request}", "mean": "but {request}"},
+    {"say": "{request}[ ,]+(?:à la place|plutôt)", "mean": "{request} instead"},
+    {"say": "{request}[ ,]+(?:aussi|également)", "mean": "{request} as well"}
+  ],
+  "arguments": [
+    {"say": "(?:pour|sur) les {n} premières lignes", "mean": "for the first {n} rows"},
+    {"say": "les {n} premières lignes", "mean": "the first {n} rows"},
+    {"say": "(?:pour |sur )?les lignes {n} à {m}", "mean": "for rows {n} to {m}"},
+    {"say": "(?:de la|des) lignes? {n} à {m}", "mean": "rows {n} to {m}"},
+    {"say": "à partir de la ligne {n}", "mean": "from row {n}"},
+    {"say": "(?:pour |sur )?toutes les lignes", "mean": "for all rows"},
+    {"say": "en (?:mode )?test|à blanc|sans rien (?:changer|faire|toucher|cliquer)", "mean": "as a dry run"}
+  ],
+  "risk": {
+    "send": [
+      "envoyer", "envoie", "envoi", "envoyez", "soumettre", "publier", "publie", "partager", "partage", "payer",
+      "paie", "paiement", "payez", "acheter", "achète", "achat", "commander", "commande", "réserver", "réserve",
+      "souscrire", "abonner", "inscrire", "connecter", "connexion", "autoriser", "accepter", "valider",
+      "confirmer", "transférer", "virement", "téléverser", "inviter", "appeler"
+    ],
+    "destroy": [
+      "supprimer", "supprime", "suppression", "effacer", "efface", "désinstaller", "installer", "réinitialiser",
+      "formater", "remplacer", "écraser", "redémarrer", "éteindre", "vider", "désactiver", "exécuter", "révoquer",
+      "détruire", "désabonner", "résilier", "purger"
+    ],
+    "send_parts": ["se connecter", "passer la commande", "faire un don", "acheter maintenant", "payer maintenant"],
+    "destroy_parts": ["ne pas enregistrer", "se déconnecter", "fin de tâche", "mettre fin", "tout effacer"]
+  },
+  "replies": {
+    "Done.": "C'est fait.",
+    "Here it is.": "C'est ici.",
+    "I stopped watching.": "J'ai arrêté de surveiller.",
+    "I was not watching anything.": "Je ne surveillais rien."
+  }
+}

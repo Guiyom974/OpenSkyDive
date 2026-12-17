@@ -253,5 +253,135 @@
       },
       "on_error": "stop"
     }
+  ],
+  "fr": [
+    {
+      "say": "parcours les lignes de cette feuille, ouvre la page boutique de chaque produit et note disponible dans la colonne En stock si la page existe. ignore les produits où En stock est rempli",
+      "columns": [
+        "Produit",
+        "Page boutique",
+        "En stock"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Page boutique}",
+        "set_cell En stock=disponible"
+      ],
+      "skip": "{row.En stock} is not empty",
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "ouvre https://status.example.net, clique sur le lien Détails et descends tout en bas de la page",
+      "steps": [
+        "open_page {*}",
+        "click_result Détails",
+        "request"
+      ],
+      "required": []
+    },
+    {
+      "say": "pour chaque ligne de la feuille, ouvre l'adresse de la colonne Site et écris le titre de la page dans la colonne Titre",
+      "columns": [
+        "Nom",
+        "Site",
+        "Titre"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Site}",
+        "set_cell Titre={page.title}"
+      ],
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "va sur https://news.example.com et attends que la page affiche Dernières nouvelles",
+      "steps": [
+        "open_page {*}",
+        "wait Dernières nouvelles"
+      ],
+      "required": []
+    },
+    {
+      "say": "pour chaque ligne, ouvre la page de la colonne Lien, clique sur le premier résultat et note fait dans la colonne Statut",
+      "columns": [
+        "Lien",
+        "Statut"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Lien}",
+        "click_result",
+        "set_cell Statut=fait"
+      ],
+      "required": [
+        "sheet",
+        "rows"
+      ]
+    },
+    {
+      "say": "ouvre https://example.org puis clique sur Contact",
+      "steps": [
+        "open_page {*}",
+        "click_result Contact"
+      ],
+      "required": []
+    },
+    {
+      "say": "parcours la feuille et pour chaque ligne visite le site de la colonne Page ; arrête tout si une page ne marche pas",
+      "columns": [
+        "Nom",
+        "Page"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Page}"
+      ],
+      "on_error": "stop"
+    },
+    {
+      "say": "fais défiler vers le bas et attends un peu, cinq fois",
+      "steps_any": [
+        [
+          "loop",
+          "request",
+          "wait"
+        ],
+        [
+          "loop",
+          "request",
+          "request"
+        ],
+        [
+          "loop",
+          "request"
+        ]
+      ]
+    },
+    {
+      "say": "ouvre Paint, puis agrandis la fenêtre, puis appuie sur ctrl n",
+      "steps": [
+        "request",
+        "request",
+        "request"
+      ]
+    },
+    {
+      "say": "pour les 12 premières lignes, ouvre le lien de la colonne Article et écris visité dans la colonne Fait",
+      "columns": [
+        "Article",
+        "Fait"
+      ],
+      "steps": [
+        "loop",
+        "open_page {row.Article}",
+        "set_cell Fait=visité"
+      ]
+    }
   ]
 }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +19,10 @@ MAX_INSTRUCTIONS = 2000
 
 ActionSpeed = Literal["deliberate", "balanced", "fast"]
 HelperName = Literal["mimo", "claude", "poe"]
+# The jobs that the bigger local model can take over from Holo. Seeing and clicking always stay with Holo.
+BrainJob = Literal["split", "draft", "write", "code", "sort"]
+# Only an address of this computer; a name such as "localhost" could be pointed elsewhere.
+LOOPBACK_URL = re.compile(r"http://(?:127\.0\.0\.1|\[::1\]):\d{2,5}/?")
 # Model names are passed to other programs, so nothing that could look like an option gets through.
 MODEL_NAME = r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}$"
 
@@ -72,6 +77,26 @@ class Config(BaseModel):
     poe_model: str = Field(default="claude-haiku-4.5", pattern=MODEL_NAME)
     # The most that one task may cost on Poe.
     poe_points: int = Field(default=2000, ge=0, le=100_000)
+    # A bigger model on this computer for texts, drafts and programs: "strata" (Qwen4 on Strata), or "" for Holo alone.
+    brain: Literal["", "strata"] = ""
+    brain_url: str = "http://127.0.0.1:8080"
+    brain_jobs: tuple[BrainJob, ...] = ("split", "draft", "write", "code", "sort")
+    # Folders besides Documents, Downloads and Desktop into which macros may save downloaded files.
+    macro_folders: tuple[str, ...] = ()
+    # "manual": use a brain that is already running. "auto": start Strata after Holo and stop it at the end.
+    brain_start: Literal["manual", "auto"] = "manual"
+    # For "auto": the Strata run config to serve, and Strata Control's folder (empty: the newest installed one).
+    brain_config: str = Field(default="", max_length=400)
+    strata_control: str = Field(default="", max_length=400)
+    # Web steps of macros through Firefox in a profile of OpenSkyDive's own (CR9), after asking once per start.
+    browser_bridge: Literal["off", "own-profile"] = "off"
+
+    @field_validator("brain_url")
+    @classmethod
+    def _on_this_computer(cls, value: str) -> str:
+        if not LOOPBACK_URL.fullmatch(value):
+            raise ValueError("must be http://127.0.0.1:<port> or http://[::1]:<port>: the brain runs on this computer")
+        return value.rstrip("/")
 
     @field_validator("contacts")
     @classmethod

@@ -10,7 +10,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from openskydive import language
 from openskydive.policy import without_risky_words
+from openskydive.state import words
 
 # Beyond this, a chain of corrections would crowd out the screen in the prompt.
 MAX_GOAL = 900
@@ -54,7 +56,8 @@ def steer(text: str, earlier: Earlier) -> tuple[str, str] | None:
         # What was finished must not be done a second time, so its words permit nothing any more.
         return f'{text} (This follows the request "{earlier.goal}", which is done already. Do only what is new.)', text
     said = f"{earlier.said} {text}"
-    if _TAKES_BACK.search(text):
+    # "n'envoie pas" takes back a permission just as "don't send it" does (CR10).
+    if _TAKES_BACK.search(text) or words(text) & language.words_for("takes_back"):
         said = without_risky_words(said)
     how = "While you were working on this" if earlier.state == "running" else "This was stopped before the end. Then"
     goal = (

@@ -1,7 +1,7 @@
 {
-  "about": "Requests and the kinds of steps they should be split into. An empty list means: an ordinary request for the agent. 'dev' was used while writing the prompt. 'new' and 'final' were each written before their first run; both scored 17 and 18 of 20 then, and their misses led to changes, so only those first numbers are honest estimates.",
+  "about": "Requests and the kinds of steps they should be split into. An empty list means: an ordinary request for the agent. 'dev' was used while writing the prompt. 'new' and 'final' were each written before their first run; both scored 17 and 18 of 20 then, and their misses led to changes, so only those first numbers are honest estimates. 'fr' (French, 17 December 2026) was written before its first run and scored 12 of 12 with the Strata brain and 12 of 12 with Holo; nothing was changed for it.",
   "dev": [
-    {"say": "Look at the news about AI on Google News, then draft a mail to Taeko about it",
+    {"say": "Look at the news about AI on Google News, then draft a mail to Alex about it",
       "want": [
         "read",
         "mail"
@@ -9,7 +9,7 @@
       "args": {
         "0.site": "google news",
         "0.about": "ai",
-        "1.to": "taeko"
+        "1.to": "alex"
       }
     },
     {"say": "What is in the news about electric cars?",
@@ -327,6 +327,107 @@
       ],
       "args": {
         "0.site": "google news"
+      }
+    }
+  ],
+  "fr": [
+    {
+      "say": "Regarde les actualités sur l'intelligence artificielle et écris un mail à Sophie avec les trois plus importantes",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "1.to": "sophie"
+      }
+    },
+    {
+      "say": "Cherche sur Wikipédia la hauteur de la tour Eiffel et envoie-la par mail à Marc",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "wikipedia",
+        "1.to": "marc"
+      }
+    },
+    {
+      "say": "Écris un petit programme qui convertit des euros en dollars",
+      "want": [
+        "code"
+      ]
+    },
+    {
+      "say": "Ouvre la calculatrice puis calcule 17 fois 23",
+      "want": []
+    },
+    {
+      "say": "Lis cet article et rédige un courriel à l'équipe avec les points principaux",
+      "want": [
+        "read",
+        "mail"
+      ],
+      "args": {
+        "0.site": "this page"
+      }
+    },
+    {
+      "say": "Des nouvelles de Nvidia s'il te plaît",
+      "want": [
+        "read"
+      ],
+      "args": {
+        "0.site": "google news"
+      }
+    },
+    {
+      "say": "Demande à MiMo d'expliquer la récursivité en deux phrases",
+      "want": [
+        "ask"
+      ],
+      "args": {
+        "0.helper": "mimo"
+      }
+    },
+    {
+      "say": "Écris un mail à Jonas pour lui dire que la réunion est déplacée à vendredi à 15 h",
+      "want": [
+        "mail"
+      ],
+      "args": {
+        "0.to": "jonas"
+      }
+    },
+    {
+      "say": "Déplace la fenêtre du mail sur la moitié gauche de l'écran",
+      "want": []
+    },
+    {
+      "say": "Cherche les horaires du Louvre sur Google et note-les dans le Bloc-notes",
+      "want": [
+        "read",
+        "note"
+      ],
+      "args": {
+        "0.site": "google"
+      }
+    },
+    {
+      "say": "Ouvre les paramètres puis active le mode sombre",
+      "want": []
+    },
+    {
+      "say": "Regarde les actualités sur l'espace, résume-les dans le Bloc-notes et rédige un mail à Li Wei à ce sujet",
+      "want": [
+        "read",
+        "note",
+        "mail"
+      ],
+      "args": {
+        "0.site": "google news",
+        "2.to": "li wei"
       }
     }
   ]

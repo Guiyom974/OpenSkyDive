@@ -3,6 +3,10 @@
 Everything goes through the same policy, guard and confirmations as any other action (:class:`WebDesk` is a
 :class:`~openskydive.desktop.Desktop`). Nothing is taken for granted: a cell is written only after the editor has shown
 its name and its old content, and only tabs that were opened here are closed.
+
+With the browser bridge on (CR9, :meth:`WebDesk.use_bridge`), pages are opened, read and their links clicked through
+the OpenSkyDive browser instead: it knows the HTTP status, the real page structure and when a page has loaded. The
+same policy judges each click. When that browser is closed, the steps go on through UI Automation and the user is told.
 """
 
 from __future__ import annotations
@@ -11,10 +15,14 @@ import contextlib
 import logging
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
 from openskydive import windows
+from openskydive.browser_bridge import ERROR_PAGES, Bridge, BridgeError, BridgeGone, Visit, pick_link
 from openskydive.desktop import PAGE_LOAD_S, Desktop, Outcome, why_not_open
+from openskydive.errands import Mail
+from openskydive.geometry import Rect
 from openskydive.keys import parse
 from openskydive.pages import (
     BROWSERS,
@@ -34,6 +42,9 @@ log = logging.getLogger(__name__)
 CELL_S, LINK_S = 4.0, 12.0
 # How long a page may keep changing before it is used as it is; some never come to rest.
 STILL_S = 8.0
+# Gmail shows "Draft saved" a few seconds after a mail was opened; English and French, as the app understands them.
+DRAFT_SAVED_S = 12.0
+DRAFT_SAVED = ("draft saved", "brouillon enregistré")
 SHEETS_TITLE = re.compile(r"\s+-\s+Google (?:Drive|Sheets)\b.*$")
 
 
@@ -63,6 +74,79 @@ class WebDesk(Desktop):
         self._editors: dict[SheetRef, tuple[int, tuple[int, ...]]] = {}
         # The tabs that were opened here. A tab that the user opens meanwhile is not among them.
         self._own_tabs: set[tuple[int, ...]] = set()
+        # The browser bridge (CR9): how to get it, the bridge once started, its tabs opened here, and the current one.
+        self._get_bridge: Callable[[], Bridge | None] | None = None
+        self._bridge: Bridge | None = None
+        self._bridge_tabs: set[str] = set()
+        self._page_tab = ""
+        self._tell: Callable[[str], None] = log.info
+
+    # --- browser bridge ----------------------------------------------------------------------------------------------
+
+    def use_bridge(self, get: Callable[[], Bridge | None], tell: Callable[[str], None]) -> None:
+        """Let web steps go through the OpenSkyDive browser. ``get`` is called once, at the first page to open."""
+        self._get_bridge, self._tell = get, tell
+
+    def _bridge_now(self) -> Bridge | None:
+        if self._get_bridge is not None:
+            get, self._get_bridge = self._get_bridge, None
+            self._bridge = get()
+        return self._bridge if self._bridge is not None and self._bridge.alive else None
+
+    def _lose_bridge(self) -> None:
+        """Go on without the bridge after its browser was closed, and say so."""
+        self._bridge, self._bridge_tabs, self._page_tab = None, set(), ""
+        self._tell("The OpenSkyDive browser was closed, so I go on in the normal browser")
+
+    def _on_page(self) -> Bridge | None:
+        """Return the bridge if the page that the macro works on is one of its tabs."""
+        bridge = self._bridge
+        return bridge if bridge is not None and bridge.alive and self._page_tab else None
+
+    def _bridge_window(self, bridge: Bridge) -> Window:
+        """Return the window of the OpenSkyDive browser, brought to the front for the steps that use the screen.
+
+        Raises:
+            StepError: if it has no window that can be seen.
+        """
+        found = [w for w in windows.list_windows(self._own_pids) if w.pid == bridge.pid and not w.minimized]
+        if not found:
+            raise StepError("the OpenSkyDive browser has no window on the screen")
+        windows.focus(found[0].hwnd)
+        return windows.describe(found[0].hwnd)
+
+    def _check_visit(self, bridge: Bridge, visit: Visit) -> None:
+        if visit.url.startswith(ERROR_PAGES):
+            raise StepError("the page did not load")
+        if visit.status is not None and visit.status >= 400:
+            raise StepError(f"the page returned {visit.status}")
+        if asks_for_human(visit.title, bridge.text(visit.context)):
+            raise StepError("the site wants proof that you are a person; please do that yourself", fatal=True)
+
+    def _open_through(self, bridge: Bridge, url: str) -> str:
+        visit = bridge.open(url, self._guard.check_running)
+        self._bridge_tabs.add(visit.context)
+        self._page_tab = visit.context
+        self._bridge_window(bridge)
+        self._check_visit(bridge, visit)
+        return clean(visit.title)
+
+    def _click_through(self, bridge: Bridge, name: str) -> str:
+        context = self._page_tab
+        link = pick_link(bridge.links(context), name, bridge.address(context))
+        if link is None:
+            raise StepError(f'there is no link "{clean(name, 60)}"' if name else "there is no result link on the page")
+        window = self._bridge_window(bridge)
+        # The policy judges the real link: its name and where it goes, in the browser window it is in.
+        element = Element(0, "Hyperlink", link.name, Rect(0, 0, 0, 0), window.hwnd, value=link.href)
+        _need(self._approve(self._policy.click(element, window, picked=bool(name))))
+        self._guard.wait_idle(on_wait=self._ui.waiting)
+        visit = bridge.click(context, link, self._guard.check_running)
+        if visit.context != context:
+            self._bridge_tabs.add(visit.context)
+            self._page_tab = visit.context
+        self._check_visit(bridge, visit)
+        return clean(link.name)
 
     # --- tabs --------------------------------------------------------------------------------------------------------
 
@@ -81,8 +165,14 @@ class WebDesk(Desktop):
     def close_new_tabs(self, before: frozenset[tuple[int, ...]]) -> None:
         """Close the tabs that were opened here since ``before``, except the editor of a sheet.
 
-        Ctrl+W goes out only while a new tab is in front, so that no tab of the user's can be closed.
+        Ctrl+W goes out only while a new tab is in front, so that no tab of the user's can be closed. Tabs of the
+        OpenSkyDive browser are closed through the bridge.
         """
+        if self._bridge is not None:
+            for context in self._bridge_tabs:
+                with contextlib.suppress(BridgeError):
+                    self._bridge.close(context)
+            self._bridge_tabs, self._page_tab = set(), ""
         keep = before | {number for _, number in self._editors.values()}
         for hwnd, tabs in self._all_tabs():
             for tab in tabs:
@@ -132,6 +222,33 @@ class WebDesk(Desktop):
         _need(self._approve(self._policy.open_many(addresses, source)))
         self._policy.allow_addresses(addresses)
 
+    def allow_typing(self, mapping: str, rows: int, source: str, texts: frozenset[str]) -> None:
+        """Ask once whether the mapped cells of a sheet may be typed into a form (CR4), and allow exactly those texts.
+
+        Raises:
+            StepError: if the user does not agree.
+        """
+        _need(self._approve(self._policy.fill_many(mapping, rows, source)))
+        self._policy.allow_texts(texts)
+
+    def draft_row_mail(self, mail: Mail, address: str) -> None:
+        """Put a mail into Gmail as a draft and wait until Gmail says that it saved it; it is never sent (CR4).
+
+        Raises:
+            StepError: if Gmail did not open the draft or did not save it.
+        """
+        outcome = self.draft_mail(mail, "", address)
+        if outcome.status != "ok":
+            raise StepError(outcome.text)
+        deadline = time.perf_counter() + DRAFT_SAVED_S
+        while time.perf_counter() < deadline:
+            self._guard.check_running()
+            text = self.page_values()["page.text"].casefold()
+            if any(sign in text for sign in DRAFT_SAVED):
+                return
+            time.sleep(0.5)
+        raise StepError("Gmail did not say that it saved the draft; it is still open")
+
     def open_address(self, url: str) -> str:
         """Open a page, wait until it is there and still, and return its title.
 
@@ -139,6 +256,14 @@ class WebDesk(Desktop):
             StepError: if it does not load.
         """
         _need(self._approve(self._policy.open_url(url)))
+        if (bridge := self._bridge_now()) is not None:
+            try:
+                return self._open_through(bridge, url)
+            except BridgeGone:
+                self._lose_bridge()
+            except BridgeError as exc:
+                raise StepError(str(exc)) from exc
+        self._page_tab = ""
         looks: list[Page] = []
         started = time.perf_counter()
 
@@ -167,6 +292,20 @@ class WebDesk(Desktop):
         Raises:
             StepError: if there is no page or it may not be read.
         """
+        if (bridge := self._on_page()) is not None:
+            try:
+                window = self._bridge_window(bridge)
+                _need(self._approve(self._policy.read(window)))
+                tab = self._page_tab
+                return {
+                    "page.title": bridge.title(tab),
+                    "page.address": bridge.address(tab),
+                    "page.text": bridge.text(tab),
+                }
+            except BridgeGone:
+                self._lose_bridge()
+            except BridgeError as exc:
+                raise StepError(str(exc)) from exc
         window = self._front_browser()
         _need(self._approve(self._policy.read(window)))
         page = self._uia.page(window.hwnd)
@@ -176,6 +315,14 @@ class WebDesk(Desktop):
 
     def settle(self) -> None:
         """Wait until the page in front has stopped changing, or for :data:`STILL_S` at most."""
+        if (bridge := self._on_page()) is not None:
+            try:
+                bridge.settle(self._page_tab, self._guard.check_running)
+                return
+            except BridgeGone:
+                self._lose_bridge()
+            except BridgeError as exc:
+                raise StepError(str(exc)) from exc
         window = self._front_browser()
         deadline = time.perf_counter() + STILL_S
         last: Page | None = None
@@ -213,6 +360,13 @@ class WebDesk(Desktop):
         Raises:
             StepError: if there is none, if it may not be clicked, or if nothing opens.
         """
+        if (bridge := self._on_page()) is not None:
+            try:
+                return self._click_through(bridge, name)
+            except BridgeGone:
+                self._lose_bridge()
+            except BridgeError as exc:
+                raise StepError(str(exc)) from exc
         window = self._front_browser()
         address = self._uia.address(window.hwnd)
         links, areas = self._uia.links(window.hwnd)

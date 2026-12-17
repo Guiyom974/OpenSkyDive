@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from openskydive.language import fold
 from openskydive.paths import ROUTINES_PATH
 from openskydive.state import word_list
 
@@ -75,8 +76,8 @@ class Command:
 
 
 def routine_name(text: str) -> str:
-    """Return ``text`` as a name: lower-case words, so that speech and typing find the same routine."""
-    return " ".join(re.findall(r"[\w']+", text.casefold()))
+    """Return ``text`` as a name: lower-case words without accents, so that speech and typing find the same routine."""
+    return " ".join(re.findall(r"[\w']+", fold(text).casefold()))
 
 
 class Routines:

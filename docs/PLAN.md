@@ -1,7 +1,9 @@
 # OpenSkyDive design plan
 
-Version 3, 2026-12-17: section 5.8 and the new modules cover requests with several steps, programs, helper models,
-routines, watching and macros; R8 now allows the optional helpers. Version 2, 2026-12-15. Evidence: measured benchmarks
+Version 4, 2026-12-17: section 5.9 and the new modules cover the change requests CR1 to CR10 (the brain, the model
+line-up, new macro steps, schedules, local files, long documents, the browser bridge and French). Version 3,
+2026-12-17: section 5.8 and the new modules cover requests with several steps, programs, helper models, routines,
+watching and macros; R8 now allows the optional helpers. Version 2, 2026-12-15. Evidence: measured benchmarks
 in [README.md](../README.md) and `evals/`. Three independent critics reviewed
 version 1; every finding and what became of it is in [CRITIQUE-LOG.md](CRITIQUE-LOG.md). Threats and controls are in
 [THREAT-MODEL.md](THREAT-MODEL.md).
@@ -102,6 +104,13 @@ hold key > microphone > Parakeet (CPU) > text        or typed text
 | `workflow`, `errands`, `pages` | Splitting a request into steps; reading Google News, Google, Wikipedia or the open page; mails and texts |
 | `coder`, `sandbox`, `skills`, `helpers` | Writing programs and testing them in Docker; optional helper models |
 | `macros`, `macro_words`, `macro_maker`, `macro_edit`, `macro_mode`, `macro_run`, `webdesk`, `sheets` | Macro mode ([MACROS.md](MACROS.md)) |
+| `chat`, `lineup` | Which model answers which job (the brain or Holo), health and fallback; which models fit and start (CR1, CR2) |
+| `extract`, `downloads` | Values found on pages, downloads filed into known folders (CR3, CR5) |
+| `schedule` | Schedules that ask before they run (CR6) |
+| `tables`, `files` | Excel and CSV sheets on this computer; opening files by name (CR7) |
+| `documents` | Reading PDFs, Word and text files and long pages whole (CR8) |
+| `browser_bridge` | Firefox in its own profile over WebDriver BiDi for web steps of macros (CR9) |
+| `language`, `lang/*.json` | French commands put into their English twins; word lists of the packs (CR10) |
 
 ## 5. Key rules
 
@@ -182,6 +191,22 @@ The same split as for pictures: a small model names what is wanted, code carries
 - **Macros.** Recorded or described tasks become checked JSON: inputs, steps, one loop over rows with a counter, start
   and count, skip conditions and per-row error handling. Nothing is saved or run before approval; code counts, skips
   and checks. Details in [MACROS.md](MACROS.md); threats T14 to T19 in [THREAT-MODEL.md](THREAT-MODEL.md).
+
+### 5.9 Change requests CR1 to CR10
+
+The same rule again: models choose among what code offers, and code acts. Threats T20 to T27.
+
+- **The brain (CR1, CR2).** A bigger model on this computer (Qwen4 on Strata) writes, drafts, splits and sorts when it
+  is there; Holo takes over when it fails twice. The line-up starts what fits in GPU memory and RAM, Holo first.
+- **New macro steps (CR3 to CR5).** Values found on pages (the model picks a numbered candidate), forms filled from
+  columns after one question, mail drafts per row (never sent), downloads filed into known folders.
+- **Schedules (CR6).** Only saved macros and routines; when due, a question while the user is idle; nothing unattended.
+- **Local files (CR7, CR8).** Excel and CSV as macro sheets, with a copy before the first write; files opened by name;
+  PDFs, Word and text files read whole, with page or section in the answer.
+- **Browser bridge (CR9).** Optional; HTTP status, page structure and load state come from Firefox itself. Falls back to
+  UI Automation when that browser is closed. Forms, downloads and Sheets still go through the screen.
+- **French (CR10).** Packs translate whole commands into their English twins; stop/yes/no/cancel and risk words come
+  from the packs. English stays the language of the code.
 
 ## 6. Build order
 

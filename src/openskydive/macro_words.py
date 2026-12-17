@@ -11,6 +11,8 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Literal
 
+from openskydive import language
+from openskydive.language import fold
 from openskydive.macros import MAX_TURNS, Condition, Input, Macro, MacroError, Step, macro_name
 from openskydive.macros import ClickResult as _Click
 from openskydive.macros import OpenPage as _Open
@@ -137,7 +139,8 @@ def find_name(text: str, names: Collection[str]) -> tuple[str, int, int] | None:
     for token in re.finditer(r"[^\W_]+", text):
         if not joined and re.search(r"\w", text[: token.start()]):
             break
-        joined += "".join(word_list(token[0]))
+        # Names are stored without accents; "vérificateur" is said with one (CR10).
+        joined += "".join(word_list(fold(token[0])))
         if name := wanted.get(joined):
             best = (name, 0, token.end())
     return best
@@ -197,7 +200,7 @@ def _run(text: str, known: Collection[str]) -> Command | None:
 
 def _loosely(said: str, after: str, known: Collection[str], dry: bool) -> Command:
     """Find the only macro whose name contains all words of ``said``: "the link checker macro"."""
-    words = set(word_list(said.replace("_", " ")))
+    words = set(word_list(fold(said).replace("_", " ")))
     fitting = [name for name in known if words and words <= set(name.split("_"))]
     if len(fitting) != 1:
         return Command("unknown", said.strip(' "'))
@@ -211,7 +214,7 @@ def _about(kind: Kind, said: str, known: Collection[str]) -> Command:
 
 
 def _exactly(said: str, known: Collection[str]) -> str | None:
-    joined = "".join(word_list(said.replace("_", " ")))
+    joined = "".join(word_list(fold(said).replace("_", " ")))
     return next((name for name in known if name.replace("_", "") == joined), None)
 
 
@@ -237,7 +240,7 @@ def wants_rest(text: str) -> bool:
 
 def mentioned(request: str, known: Collection[str]) -> list[str]:
     """Return the saved macros whose names occur in ``request``."""
-    joined = "".join(word_list(request.replace("_", " ")))
+    joined = "".join(word_list(fold(request).replace("_", " ")))
     return [name for name in known if name.replace("_", "") in joined]
 
 
@@ -342,6 +345,9 @@ def _named_value(rest: _Said, item: Input, macro: Macro) -> str | None:
         return str(number(found["v"])) if found else None
     if item.type in {"address", "sheet"}:
         found = rest.take(rf"{lead}(?:{link})?\s*(?P<v>(?:https?://|www\.|docs\.)\S+)")
+        if found is None and item.type == "sheet":
+            # A file on this computer (CR7): "with sheet Documents/links.xlsx".
+            found = rest.take(rf"{lead}(?:{link})?\s*(?P<v>(?:[A-Za-z]:)?[\w ./\\-]+?\.(?:xlsx|csv)(?:#[\w -]+)?)\b")
         return found["v"].rstrip(".,;)") if found else None
     if found := rest.take(rf"{lead}(?:{link})?\s*\"(?P<v>[^\"]+)\""):
         return found["v"].strip()
@@ -568,37 +574,60 @@ class Repetition:
     ends: bool = False
 
 
+# Each cue below also has its French words (CR10): descriptions of macros are said in French as well.
+_FR_NUMBER = r"(?:\d{1,4}|[a-zéèêàâîôûç]+(?:[- ](?:et[- ])?[a-zéèêàâîôûç]+){0,3})"
 _ENDS = re.compile(
     r"\b(?:at the end|in the end|finally|lastly|afterwards|at last|(?:once|when|after) (?:all|everything|that|it|they|"
-    r"the (?:loop|last|rows))\b)",
+    r"the (?:loop|last|rows))\b)|"
+    r"\b(?:à la fin|pour finir|enfin|finalement|une fois (?:fini|terminé|que tout est fait))\b",
     re.IGNORECASE,
 )
 _TIMES = re.compile(
     rf"\b(?:(?P<n>{NUMBER})|n|x|several|many|some|a number of|a few) (?:more )?(?:times|rounds|iterations)\b|"
-    r"\b(?:again and again|over and over)\b",
+    r"\b(?:again and again|over and over)\b|"
+    rf"\b(?:(?P<fr>{_FR_NUMBER})|plusieurs) fois\b|\bencore et encore\b",
     re.IGNORECASE,
 )
 _IN_ROWS = re.compile(
     rf"\b(?:each|every|all|per|through|over|first|next|{NUMBER}|n)(?: of)?(?: the| my)?(?: \w+)? (?:rows?|lines?)\b|"
-    r"\b(?:in|into|from|of|under|to) (?:the |its )?(?:column\b|[\w-]+ column\b)|\b(?:at|from|in|with) row\b",
+    r"\b(?:in|into|from|of|under|to) (?:the |its )?(?:column\b|[\w-]+ column\b)|\b(?:at|from|in|with) row\b|"
+    r"\b(?:chaque|toutes les|tous les|par|les \w+ premières|les \w+ prochaines) (?:\w+ )?(?:lignes?|rangées?)\b|"
+    r"\b(?:dans|de|depuis|sous) (?:la )?colonne\b|\b(?:à|de|dans|depuis) la ligne\b",
     re.IGNORECASE,
 )
-_SHEETS = re.compile(r"\b(?:google )?(?:spread)?sheets?\b|docs\.google\.com/spreadsheets|\btable\b", re.IGNORECASE)
+_SHEETS = re.compile(
+    r"\b(?:google )?(?:spread)?sheets?\b|docs\.google\.com/spreadsheets|\btable\b|\b(?:feuilles?|tableur|tableau)\b",
+    re.IGNORECASE,
+)
 _LOOPING = re.compile(
     r"\b(?:each|every|all|loop|one by one|one after another|go(?:es|ing)? (?:through|over|down)|walk|work through|"
-    r"iterate|rows?|for the)\b",
+    r"iterate|rows?|for the)\b|"
+    r"\b(?:chaque|tous|toutes|boucle|une par une|l'une après l'autre|parcour\w+|lignes?)\b",
     re.IGNORECASE,
 )
 _STOPS = re.compile(
     r"\b(?:stop|end|abort|quit)\b[^.,;]{0,30}\b(?:if|when|on|at|after|as soon as)\b[^.;]{0,40}"
-    r"\b(?:fails?|failures?|errors?|wrong|not work|problems?)\b",
+    r"\b(?:fails?|failures?|errors?|wrong|not work|problems?)\b|"
+    r"\b(?:arrête\w*|stoppe\w*|interromp\w*)\b[^.,;]{0,30}\b(?:si|quand|dès que|en cas d)\b[^.;]{0,40}"
+    r"\b(?:échou\w*|erreurs?|ne marche pas|ne fonctionne pas|problèmes?|plant\w*)",
     re.IGNORECASE,
 )
 _SKIPS = re.compile(
     r"\b(?:skip\w*|leav\w+ out|ignor\w+|except|unless|omit\w*|already|not yet|only (?:if|when|for|those|the rows)|"
-    r"but not)\b|\b(?:row|one|line)s? (?:where|whose|with|that|in which)\b",
+    r"but not)\b|\b(?:row|one|line)s? (?:where|whose|with|that|in which)\b|"
+    r"\b(?:saut\w*|sauf|à part|omet\w*|déjà|pas encore|seulement (?:si|quand)|uniquement (?:si|quand))\b|"
+    r"\b(?:lignes?|produits?|ceux|celles) (?:où|dont|qui)\b",
     re.IGNORECASE,
 )
+_FR_SKIP = re.compile(
+    r"\b(?:ignore|saute|passe|sauf)\b (?:les |la |le )?(?:\w+ )?(?:où|dont|pour lesquel\w+) (?:la colonne )?"
+    r"(?P<column>\w[\w /-]{0,40}?) (?P<test>est vide|n'est pas vide|est remplie?|est renseignée?|contient|vaut|est)"
+    r"(?: (?P<value>[^.,;]+))?",
+    re.IGNORECASE,
+)
+_FR_TESTS = {"est vide": "is empty", "n'est pas vide": "is not empty", "est rempli": "is not empty",
+             "est remplie": "is not empty", "est renseigné": "is not empty", "est renseignée": "is not empty",
+             "contient": "contains", "vaut": "is", "est": "is"}  # fmt: skip
 
 
 # Where a new clause begins, so that "skip rows where the status is done, stop if one fails" has two parts. A comma
@@ -619,11 +648,27 @@ def repetition(text: str) -> Repetition:
         start = re.search(
             rf"\b(?:(?:start|begin)\w*(?: at| from| with| in)?|from) (?:the )?(?:row|line) (?P<n>{n})\b", text, re.I
         )
-        found = number(count["n"] or count["m"]) if count else None
-        return Repetition("rows", found, number(start["n"]) if start else None, **flags)
+        found = number(count["n"] or count["m"]) if count else _french_number(_FR_COUNT.search(text))
+        first = number(start["n"]) if start else _french_number(_FR_START.search(text))
+        return Repetition("rows", found, first, **flags)
     if times := _TIMES.search(text):
-        return Repetition("times", number(times["n"] or ""), None, **flags)
+        return Repetition("times", number(times["n"] or "") or _french_number(times, "fr"), None, **flags)
     return Repetition()
+
+
+_FR_COUNT = re.compile(rf"\b(?P<n>{_FR_NUMBER}) (?:premières|prochaines) (?:lignes|rangées)\b", re.IGNORECASE)
+_FR_START = re.compile(
+    rf"\b(?:à partir de|depuis|commen\w+ (?:à|par)) la (?:ligne|rangée) (?P<n>{_FR_NUMBER})\b", re.IGNORECASE
+)
+
+
+def _french_number(found: re.Match[str] | None, group: str = "n") -> int | None:
+    """Read the number of ``found`` in French words or digits; ``None`` if there is none."""
+    said = found[group] if found and found[group] else ""
+    words = said.split()
+    read = language.numbers_of("fr")
+    # The pattern may take a word before the number too ("les quinze"); the longest end that reads as one counts.
+    return next((value for i in range(len(words)) if (value := read(" ".join(words[i:])))), None)
 
 
 def without_settled(text: str) -> str:
@@ -633,9 +678,13 @@ def without_settled(text: str) -> str:
         rf"[,;]? ?(?:and )?\b(?:start|begin)\w*(?: at| from| with| in)? (?:the )?(?:row|line) {n}\b",
         rf"[,;.]? ?(?:and |but )?{_STOPS.pattern}",
         rf"\b(?:do this )?for the (?:first|next|top) {n} {_THINGS}(?: (?:of|in) (?:the|my|this) (?:google )?sheet)?\b",
+        rf"[,;]? ?(?:et )?\b(?:à partir de|depuis|commen\w+ (?:à|par)) la (?:ligne|rangée) {_FR_NUMBER}\b",
+        rf"\b(?:pour|sur) les {_FR_NUMBER} (?:premières|prochaines) (?:lignes|rangées)"
+        r"(?: de (?:la|cette|ma) feuille)?\b",
     ]
     if skip_condition(text):
         settled.append(r"[,;.]? ?(?:and |but )?\b(?:skip|leave out|ignore)\b[^.,;]*")
+        settled.append(r"[,;.]? ?(?:et |mais )?\b(?:saute|passe|sauf)\b[^.,;]*")
     for pattern in settled:
         text = re.sub(pattern, "", text, flags=re.IGNORECASE)
     return text.strip(" ,;:.")
@@ -648,6 +697,13 @@ def skip_condition(text: str) -> Condition | None:
         edit = understand_edit(clause)
         if edit and edit.condition and re.search(r"\b(?:column|status|\w+ is|\w+ contains)\b", clause, re.IGNORECASE):
             return edit.condition
+    if french := _FR_SKIP.search(text):
+        # "ignore les produits où En stock est rempli" says the same as "skip rows where the column En stock is not
+        # empty", which the English grammar reads.
+        value = (french["value"] or "").strip() if french["test"].casefold() in {"contient", "vaut", "est"} else ""
+        test = _FR_TESTS[french["test"].casefold()]
+        edit = understand_edit(f"skip rows where the column {french['column']} {test} {value}".strip())
+        return edit.condition if edit else None
     return None
 
 

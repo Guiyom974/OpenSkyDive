@@ -6,6 +6,7 @@ import json
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -13,10 +14,14 @@ import sounddevice as sd
 
 from openskydive import sandbox, screens, windows
 from openskydive.audio import AudioError, Microphone, default_devices
+from openskydive.browser_bridge import MIN_FIREFOX, TESTED_FIREFOX, find_firefox, firefox_version
+from openskydive.chat import probe
 from openskydive.config import Config
 from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
+from openskydive.lineup import memory_mib, plan_lineup, strata_reserve
+from openskydive.loopback import local_client
 from openskydive.paths import LOCK_PATH, MODELS_DIR
 from openskydive.skills import find_skills
 
@@ -132,6 +137,61 @@ def check_helpers(config: Config) -> Iterator[Finding]:
         yield Finding("ok", "Skills", f"{len(find_skills(config.skills))} for programming tasks")
 
 
+def check_brain(config: Config) -> Iterator[Finding]:
+    """Check the bigger local model, if one is switched on. Only its list of models is asked for."""
+    if not config.brain:
+        yield Finding("ok", "Brain", "none; Holo writes texts, drafts and programs")
+        return
+    name = probe(local_client(config.brain_url))
+    if name:
+        jobs = ", ".join(config.brain_jobs) or "no jobs"
+        yield Finding("ok", "Brain", f"{name} at {config.brain_url} for {jobs}")
+    else:
+        yield Finding("note", "Brain", f"nothing answers at {config.brain_url}; start Strata, Holo writes until then")
+
+
+def check_lineup(config: Config) -> Iterator[Finding]:
+    """Say which models fit now: GPU and RAM free, what would start, and the reserve for a hand-started Strata."""
+    gpu, (ram, commit) = free_vram_mib(), memory_mib()
+    yield Finding(
+        "ok", "Memory", f"{gpu / 1024:.1f} GB GPU, {ram / 1024:.1f} GB RAM, {commit / 1024:.1f} GB commit free"
+    )
+    if not config.brain:
+        return
+    if config.brain_start == "auto" and probe(local_client(config.brain_url)):
+        # Same rule as Session._lineup: a brain that answers is used as it is. Planning a start would count the GPU
+        # memory it already holds as missing and wrongly report that the brain stays off.
+        wanted = ALL_MODELS if config.use_decision_model else (HOLO,)
+        names = ", ".join(spec.name for spec in wanted)
+        yield Finding("ok", "Line-up", f"the brain already answers, so it is used, not started; would start {names}")
+    elif config.brain_start == "auto":
+        plan = plan_lineup(gpu, ram, want_brain=True, want_decider=config.use_decision_model)
+        sorter = {"decider": "d1-2B", "brain": "the brain", "": "nobody"}[plan.sorter]
+        text = f"would start {', '.join(plan.start)}; requests sorted by {sorter}"
+        yield Finding("note" if plan.off else "ok", "Line-up", "; ".join([text, *plan.notes]))
+    else:
+        reserve = strata_reserve(config.use_decision_model)
+        yield Finding("ok", "Line-up", f"start Strata with --vram-reserve-mib {reserve} or more so that Holo fits")
+
+
+def check_bridge(config: Config, firefox: Path | None = None, version: int | None = None) -> Iterator[Finding]:
+    """Check the browser bridge (CR9): is Firefox there and new enough? ``firefox`` and ``version`` are for tests."""
+    if config.browser_bridge == "off":
+        yield Finding("ok", "Browser bridge", "off; web steps use the browser through UI Automation")
+        return
+    firefox = firefox or find_firefox()
+    if firefox is None:
+        yield Finding("problem", "Browser bridge", "Firefox is not installed; install it or set browser_bridge = off")
+        return
+    version = firefox_version(firefox) if version is None else version
+    if version < MIN_FIREFOX:
+        yield Finding("problem", "Browser bridge", f"Firefox {version or '?'} is older than {MIN_FIREFOX}; update it")
+    elif version > TESTED_FIREFOX:
+        yield Finding("note", "Browser bridge", f"Firefox {version} is newer than the tested {TESTED_FIREFOX}")
+    else:
+        yield Finding("ok", "Browser bridge", f"Firefox {version}; asks before it starts its own profile")
+
+
 def run_checks(config: Config) -> int:
     """Run all checks, print the findings, and return 1 if something needs fixing."""
     checks: tuple[Callable[[], Iterator[Finding]], ...] = (
@@ -142,6 +202,9 @@ def run_checks(config: Config) -> int:
         lambda: check_guard(config),
         check_rights,
         lambda: check_helpers(config),
+        lambda: check_brain(config),
+        lambda: check_lineup(config),
+        lambda: check_bridge(config),
     )
     problems = 0
     for check in checks:

@@ -363,7 +363,7 @@ def test_nothing_leaves_the_computer_by_default() -> None:
     [
         {"coder": "claude"},
         {"helpers": ["somebody"]},
-        {"contacts": {"taeko": "not an address"}},
+        {"contacts": {"alex": "not an address"}},
         {"claude_model": "x --dangerously-skip-permissions"},
         {"poe_points": -1},
     ],

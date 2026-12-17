@@ -464,7 +464,8 @@ def test_the_words_of_an_approved_macro_count_but_not_those_of_the_rows(monkeypa
 
     made: list[str] = []
     session = Session.__new__(Session)
-    session.config = SimpleNamespace(blocked_windows=())  # type: ignore[assignment]
+    session.config = SimpleNamespace(blocked_windows=(), macro_folders=(), browser_bridge="off")  # type: ignore[assignment]
+    session._writer = session._route = None
     session.guard, session.pause, session.macro_running = None, module.Pause(), False  # type: ignore[assignment]
     monkeypatch.setattr(module, "Policy", lambda said, *_rest: made.append(said))
     monkeypatch.setattr(session, "hands", lambda *_args: None, raising=False)

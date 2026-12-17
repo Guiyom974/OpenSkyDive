@@ -1013,6 +1013,16 @@ class Desktop:
             return failed(why_not_open(site.name, window)), None
         return Outcome("ok", f"read {site.name}"), page
 
+    def front_identity(self) -> tuple[str, str]:
+        """Return the title and, for a browser, the address of the window in front; empty if it may not be read."""
+        window = self._active(self.observe("", beyond=False))
+        if self._approve(self._policy.read(window)):
+            return "", ""
+        try:
+            return window.title, self._uia.address(window.hwnd)
+        except UiaError:
+            return window.title, ""
+
     def read_front(self) -> tuple[Outcome, Page | None]:
         """Read the page or document in front."""
         window = self._active(self.observe("", beyond=False))

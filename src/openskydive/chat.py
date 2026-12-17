@@ -1,16 +1,191 @@
-"""One chat request to a local model, read piece by piece so that a stop takes effect in the middle of a reply."""
+"""Chat requests to the local models, read piece by piece so that a stop takes effect in the middle of a reply.
+
+:func:`chat` sends one request. :class:`Server` and :class:`Route` decide which local model serves a job: Holo, or a
+bigger local model such as Qwen4 on Strata (the "brain") with Holo as the fallback when the brain fails.
+"""
 
 from __future__ import annotations
 
 import json
+import logging
+import threading
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
+log = logging.getLogger(__name__)
+
+# The brain is tried again this long after it failed.
+RETRY_AFTER_S = 60.0
+# Failures in a row after which the brain counts as down.
+FAILURES_TO_DOWN = 2
+PROBE_TIMEOUT_S = 3.0
+
 
 class ChatError(RuntimeError):
     """The model server gave no usable reply."""
+
+
+@dataclass(frozen=True)
+class Budget:
+    """How much text a model takes: notes from pages per request, a whole prompt, and an answer (tokens)."""
+
+    notes: int
+    prompt: int
+    answer: int
+
+
+# Holo has 8,192 tokens per slot; a little over three characters are one token.
+SMALL = Budget(notes=6000, prompt=16_000, answer=2600)
+# A 32K context, as Strata serves Qwen4-35B-A3B.
+BIG = Budget(notes=30_000, prompt=80_000, answer=8000)
+
+
+class Server:
+    """One local model server and whether it currently answers. Shared by all jobs that use it."""
+
+    def __init__(
+        self,
+        client: httpx.Client,
+        name: str,
+        budget: Budget = SMALL,
+        extra: dict[str, Any] | None = None,
+        *,
+        up: bool = True,
+        probe: Callable[[], str] | None = None,
+        on_down: Callable[[str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Describe a server.
+
+        Args:
+            client: Loopback client of the server.
+            name: The model's name, for the log and for the user.
+            budget: How much text it takes.
+            extra: Fields added to every request, such as ``reasoning_effort``.
+            up: Whether it answered when the app started.
+            probe: Returns the model's name if the server answers, else an empty string. Without it a server is
+                always taken to be up.
+            on_down: Told once, with a sentence for the user, when the server stops answering.
+            clock: Seconds, for tests.
+        """
+        self.client, self.name, self.budget, self.extra = client, name, budget, dict(extra or {})
+        self._probe, self._on_down, self._clock = probe, on_down, clock
+        self._failures = 0
+        self._down_since: float | None = None if up else clock()
+        self._told = False
+        self._lock = threading.Lock()
+
+    def usable(self) -> bool:
+        """Return whether to try this server now; one that is down is probed again after :data:`RETRY_AFTER_S`."""
+        with self._lock:
+            if self._down_since is None:
+                return True
+            if self._clock() - self._down_since < RETRY_AFTER_S:
+                return False
+        name = self._probe() if self._probe else self.name
+        with self._lock:
+            if name:
+                self.name, self._down_since, self._failures = name, None, 0
+                log.info("the brain answers again: %s", name)
+                return True
+            self._down_since = self._clock()
+            return False
+
+    def worked(self) -> None:
+        """Note a usable reply."""
+        with self._lock:
+            self._failures = 0
+
+    def failed(self) -> None:
+        """Note a failure; after :data:`FAILURES_TO_DOWN` in a row the server counts as down for a while."""
+        with self._lock:
+            self._failures += 1
+            if self._failures < FAILURES_TO_DOWN:
+                return
+            self._down_since, self._failures = self._clock(), 0
+            tell = not self._told
+            self._told = True
+        log.warning("%s counts as down", self.name)
+        if tell and self._on_down:
+            self._on_down(f"{self.name} does not answer, so the small model writes for now.")
+
+
+class Route:
+    """Which server serves one job (splitting, drafting, writing, coding), and what to do when it fails."""
+
+    def __init__(
+        self,
+        server: Server,
+        slot: int = -1,
+        job: str = "",
+        fallback: Route | None = None,
+        on_served: Callable[[str, str], None] | None = None,
+    ) -> None:
+        """Create a route.
+
+        Args:
+            server: The server to use first.
+            slot: Its slot, so that another job's cached prompt stays.
+            job: What this route is for, for the log.
+            fallback: Where the job goes when the server is down, fails, or gives an unusable reply.
+            on_served: Told the job and the model's name after every reply.
+        """
+        self.server, self.slot, self.job, self.fallback = server, slot, job, fallback
+        self._on_served = on_served or (lambda _job, _name: None)
+
+    @property
+    def budget(self) -> Budget:
+        """The budget of the model that will serve the next request."""
+        if self.fallback is not None and not self.server.usable():
+            return self.fallback.budget
+        return self.server.budget
+
+    def chat(
+        self,
+        body: dict[str, Any],
+        check: Callable[[], None] = lambda: None,
+        accept: Callable[[str], bool] | None = None,
+    ) -> str:
+        """Send ``body`` to the server, or to the fallback if the server is down, fails or ``accept`` refuses the reply.
+
+        Raises:
+            ChatError: if no server gives a reply.
+        """
+        if self.fallback is None or self.server.usable():
+            try:
+                text = chat(self.server.client, {**body, "id_slot": self.slot, **self.server.extra}, check)
+            except ChatError:
+                if self.fallback is None:
+                    raise
+                self.server.failed()
+            else:
+                if accept is None or accept(text) or self.fallback is None:
+                    self.server.worked()
+                    self._on_served(self.job, self.server.name)
+                    return text
+                self.server.failed()
+        assert self.fallback is not None  # noqa: S101 - every path without a fallback returned or raised above
+        return self.fallback.chat(body, check, accept)
+
+
+def as_route(client: httpx.Client | Route, slot: int = -1, job: str = "") -> Route:
+    """Return ``client`` as a route; a plain client becomes a route to a single small model."""
+    return client if isinstance(client, Route) else Route(Server(client, "local model"), slot, job)
+
+
+def probe(client: httpx.Client) -> str:
+    """Return the name of the model behind ``client``, or an empty string if it does not answer."""
+    try:
+        response = client.get("/v1/models", timeout=PROBE_TIMEOUT_S)
+        response.raise_for_status()
+        listed = response.json()["data"]
+        return str(listed[0]["id"]) if listed else ""
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+        return ""
 
 
 def chat(client: httpx.Client, body: dict[str, Any], check: Callable[[], None] = lambda: None) -> str:

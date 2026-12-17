@@ -20,7 +20,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from openskydive import macro_words, screens, theme, windows
+from openskydive import language, macro_words, schedule, screens, theme, windows
 from openskydive.agent import Result, Step
 from openskydive.audio import AudioError, Microphone
 from openskydive.config import Config
@@ -109,6 +109,7 @@ class App:
         self.box.closed.connect(self._back_to_work)
         self.session = Session(config, guard)
         self.session.on_news = lambda text: self._relay.soon.emit(lambda: self._news(text))
+        self.session.on_due = self._due
         self._tasks = ThreadPoolExecutor(1, "task")
         self._speech = ThreadPoolExecutor(1, "speech")
         self._microphone: Microphone | None = None
@@ -123,6 +124,8 @@ class App:
         # The request that runs or has just ended, and when it ended, for corrections such as "no, the other one".
         self._earlier: Earlier | None = None
         self._earlier_ended = 0.0
+        # The language of the last request when it was not English, for the short fixed answers (CR10).
+        self._language = ""
         # What the lookout found while a task was using the bar.
         self._unheard: list[str] = []
         self._last_window = 0
@@ -422,7 +425,15 @@ class App:
             self._say("Yes or no?")
 
     def _request(self, text: str) -> None:
-        """Queue a request. During a task it replaces that task, or corrects it if it sounds like a correction."""
+        """Queue a request. During a task it replaces that task, or corrects it if it sounds like a correction.
+
+        A command in French is first put into the English that the fast paths understand (CR10); the bar still shows
+        it as it was said.
+        """
+        shown = text
+        translated = language.to_english(text)
+        self._language = translated.code if translated else ""
+        text = translated.text if translated else text
         if self.session.macro_running and (wanted := macro_words.steering(text)):
             # The one thing that must not replace the task: it only holds the macro or lets it go on.
             self._set_paused(wanted == "pause")
@@ -446,8 +457,8 @@ class App:
         self._open_question = None
         self._earlier = Earlier(goal, said, "running")
         self._running += 1
-        self._show(Display("thinking", text, "Deciding what to do"))
-        self._tasks.submit(self._work, goal, said, text, self.guard.stops)
+        self._show(Display("thinking", shown, "Deciding what to do"))
+        self._tasks.submit(self._work, goal, said, shown, self.guard.stops)
 
     def _toggle_pause(self) -> None:
         if self.session.macro_running:
@@ -506,7 +517,8 @@ class App:
             if news:
                 self._news(news)
             return
-        text = f"{result.message} {news}".strip()
+        message = language.reply(result.message, self._language) if self._language else result.message
+        text = f"{message} {news}".strip()
         if result.stays:
             self._show(
                 Display(
@@ -524,6 +536,27 @@ class App:
             reading_time = 4 + len(text) / 14 + len(result.detail) / 20
             self._show(Display(mode, text, result.detail, step=len(result.steps)), hide_after=reading_time)
         self._say(text)
+
+    def _due(self, due: schedule.Due) -> bool:
+        """Called from the scheduler: ask whether to run a schedule now (CR6). Never while a task or question is open.
+
+        Only a physical yes (the question is strict) starts it, and then it is carried out as the user's own request.
+        """
+        if self._running or self._pending is not None:
+            return False
+        if due.schedule.mode == "notify":
+            self.session.on_news(f'"{due.schedule.name}" is due: {due.reason}.')
+            return True
+
+        def ask() -> None:
+            question = Question(
+                f'Run "{due.schedule.name}" now?', f"it is scheduled {due.schedule.when.text()}, and {due.reason}", True
+            )
+            if self.confirm(question):
+                self._relay.soon.emit(lambda: self._request(due.schedule.request))
+
+        threading.Thread(target=ask, name="scheduled", daemon=True).start()
+        return True
 
     def _news(self, text: str) -> None:
         """Pass on what the lookout found; during a task it waits until the bar is free."""

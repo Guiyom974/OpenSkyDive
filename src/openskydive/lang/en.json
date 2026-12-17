@@ -1,0 +1,10 @@
+{
+  "code": "en",
+  "name": "English",
+  "reviewed": true,
+  "stop": ["stop", "halt", "abort", "quit"],
+  "yes": ["yes", "yeah", "yep", "sure", "ok", "okay", "confirm", "approve"],
+  "no": ["no", "nope", "dont"],
+  "cancel": ["cancel"],
+  "takes_back": []
+}

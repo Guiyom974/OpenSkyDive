@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from urllib.parse import urlsplit
 
+from openskydive import language
 from openskydive.keys import Chord
 from openskydive.state import Element, Window, clean, words
 
@@ -61,21 +62,22 @@ CALCULATORS = frozenset({"calculatorapp.exe", "calc.exe"})
 
 DEFAULT_BLOCKED_TITLES = ("bank", "banking", "paypal", "coinbase", "binance", "kraken", "revolut")
 
+# English and languages without a pack yet; French comes from its pack (CR10). Pack words are only ever added.
 _SENDING = (
     "send submit post publish share tweet pay buy purchase order checkout subscribe donate transfer book reserve "
     "login signin signup register authorize authorise allow grant accept agree confirm invite upload call dial "
-    "senden absenden kaufen bezahlen bestellen teilen anmelden hochladen envoyer acheter payer publier partager "
-    "commander connexion enviar comprar pagar publicar compartir inviare acquista paga condividi pubblica verzenden "
+    "senden absenden kaufen bezahlen bestellen teilen anmelden hochladen "
+    "enviar comprar pagar publicar compartir inviare acquista paga condividi pubblica verzenden "
     "kopen betalen"
 )
 _DESTROYING = (
     "delete remove discard erase clear reset format uninstall install overwrite replace restart reboot shutdown empty "
     "disable kill terminate run execute revoke unsubscribe wipe purge destroy deactivate "
-    "löschen entfernen verwerfen deinstallieren installieren supprimer effacer désinstaller installer eliminar borrar "
+    "löschen entfernen verwerfen deinstallieren installieren eliminar borrar "
     "desinstalar instalar eliminare elimina disinstalla verwijderen excluir apagar usuń удалить"
 )
-_SENDING_WORDS = frozenset(_SENDING.split())
-_DESTROYING_WORDS = frozenset(_DESTROYING.split())
+_SENDING_WORDS = frozenset(_SENDING.split()) | language.risk_words("send")
+_DESTROYING_WORDS = frozenset(_DESTROYING.split()) | language.risk_words("destroy")
 # Several words, or scripts written without spaces, where matching whole words does not work.
 _SENDING_PARTS = (
     "sign in",
@@ -90,11 +92,11 @@ _SENDING_PARTS = (
     "支付",
     "支払",
     "전송",
-)
+) + language.risk_parts("send")
 _DESTROYING_PARTS = (
-    "don't save", "do not save", "dont save", "nicht speichern", "ne pas enregistrer", "no guardar", "shut down",
+    "don't save", "do not save", "dont save", "nicht speichern", "no guardar", "shut down",
     "sign out", "log off", "log out", "end task", "turn off pc", "削除", "删除", "삭제",
-)  # fmt: skip
+) + language.risk_parts("destroy")  # fmt: skip
 
 _SAFE_NAME_LIST = (
     "open, close, cancel, back, forward, next, previous, new, file, edit, view, insert, home, help, search, find, "
@@ -215,6 +217,8 @@ class Policy:
         self._grants: set[tuple[object, ...]] = set()
         # Exact addresses that the user agreed to for this task, such as those in the rows of a sheet.
         self._addresses: frozenset[str] = frozenset()
+        # Exact texts that the user agreed to type for this task, such as the mapped cells of a sheet (CR4).
+        self._texts: set[str] = set()
 
     def grant(self, verdict: Verdict) -> None:
         """Remember that the user approved this kind of action for the rest of the task."""
@@ -238,6 +242,18 @@ class Policy:
     def allow_addresses(self, addresses: frozenset[str]) -> None:
         """Remember that the user agreed to exactly these addresses."""
         self._addresses |= addresses
+
+    def fill_many(self, mapping: str, rows: int, source: str) -> Verdict:
+        """Judge typing values from ``rows`` rows of ``source`` into form fields, as ``mapping`` shows (CR4)."""
+        return Verdict(
+            Tier.ASK_STRICT,
+            "these texts come from a sheet, not from you",
+            f'Type values from {rows} rows of "{clean(source, 60)}" into the form? {clean(mapping, 300)}',
+        )
+
+    def allow_texts(self, texts: frozenset[str]) -> None:
+        """Remember that the user agreed to typing exactly these texts, such as the mapped cells of a sheet."""
+        self._texts |= {" ".join(t.split()) for t in texts}
 
     def user_named(self, name: str) -> bool:
         """Return whether every meaningful word of ``name`` was said by the user."""
@@ -344,7 +360,8 @@ class Policy:
             return Verdict(Tier.REFUSE, "I do not type into password fields")
         exe = window.exe.casefold()
         shown = f'Type "{clean(text, 400)}"'
-        if exe in OUTWARD and (_looks_like_card(text) or not self.user_dictated(text)):
+        approved = " ".join(text.split()) in self._texts
+        if exe in OUTWARD and (_looks_like_card(text) or not (approved or self.user_dictated(text))):
             return self._ask(
                 Tier.ASK_STRICT, "these are not your exact words, and this app can send them", shown, window
             )

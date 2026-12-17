@@ -2,6 +2,11 @@
 
 A draft is right if the steps, the skipping, the inputs and the limits are right. What a case does not mention is not
 compared. ``new`` was written before the first run and is not used for tuning.
+
+``fr`` (French, CR10) was also written before its first run. First run with the Strata brain: 4 of 10, because the code
+recognised loops, counts, skipping and stopping by English words only. After French cues were added to
+``macro_words``: brain 9 of 10, Holo 5 of 10 (17 December 2026). Those later numbers come from the same cases that
+led to the change, so they flatter.
 """
 
 from __future__ import annotations
@@ -15,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from openskydive.engine import HOLO, VISION_SLOT, Engine
+from brains import brain_or_holo
 from openskydive.macro_maker import Maker, MakerError
 from openskydive.macros import Macro, describe, outline
 from openskydive.sheets import Cell, Table
@@ -27,7 +32,7 @@ def table_of(names: list[str] | None) -> Table | None:
     """Make a small sheet with these columns; the one that sounds like it holds addresses."""
     if not names:
         return None
-    links = next(n for n in names if re.search(r"site|page|link", n, re.IGNORECASE))
+    links = next(n for n in names if re.search(r"site|page|link|lien|article|adresse", n, re.IGNORECASE))
     cells = {1: {"ABCDEF"[i]: Cell(name) for i, name in enumerate(names)}}
     cells[2] = {"ABCDEF"[i]: Cell("https://example.com" if name == links else "") for i, name in enumerate(names)}
     return Table("Test", cells)
@@ -82,12 +87,10 @@ def problems(macro: Macro, case: dict[str, Any]) -> list[str]:
 
 
 def main() -> int:
-    """Run one set and print every miss."""
-    name = sys.argv[1] if len(sys.argv) > 1 else "dev"
-    with Engine().start((HOLO,)) as engine:
-        client = engine.client("holo")
-        assert client is not None
-        maker = Maker(client, VISION_SLOT)
+    """Run one set and print every miss. ``--brain URL`` drafts with the bigger local model instead of Holo."""
+    name = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else "dev"
+    with brain_or_holo() as (client, slot):
+        maker = Maker(client, slot)
         right, times = 0, []
         for case in CASES[name]:
             started = time.perf_counter()

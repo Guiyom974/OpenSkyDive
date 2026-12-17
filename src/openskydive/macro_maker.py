@@ -19,10 +19,23 @@ from urllib.parse import urlsplit
 import httpx
 
 from openskydive.agent import Step as Done
-from openskydive.chat import ChatError, chat
+from openskydive.chat import BIG, ChatError, Route, as_route
 from openskydive.macro_edit import columns, tidy, with_limits
 from openskydive.macro_words import Repetition, plain_step, repetition, skip_condition, without_settled
-from openskydive.macros import FIRST_ROW, PAGE_VALUES, If, Loop, Macro, MacroError, Step, macro_name, make, placeholders
+from openskydive.macros import (
+    FIRST_ROW,
+    PAGE_VALUES,
+    Download,
+    Fill,
+    If,
+    Loop,
+    Macro,
+    MacroError,
+    Step,
+    macro_name,
+    make,
+    placeholders,
+)
 from openskydive.pages import public_address
 from openskydive.sheets import Table, find_sheet, heading
 from openskydive.state import clean, words
@@ -44,7 +57,7 @@ Steps, in the order in which they happen:
 - wait: wait until a text appears. text: that text; empty to wait until the page is still.
 - write: put text into a field. field: the name of the field. text: what to write.
 - set_cell: write into a column of the current row of the sheet. column: its name. value: what to write.
-- if: do something only under a condition. value, test, than: the condition. then: steps. otherwise: steps.
+%NEWER%- if: do something only under a condition. value, test, than: the condition. then: steps. otherwise: steps.
 - request: everything else, as one short command in plain words, such as "open Notepad", "press ctrl+s" or "scroll \
 down".
 
@@ -91,6 +104,25 @@ Repeats: a number of times.
 "request", "text": "open Word"}, {"do": "request", "text": "start Spotify"}], "steps": [{"do": "request", "text": \
 "press down"}, {"do": "wait", "text": "Ready"}], "after": []}"""
 
+# The steps of CR3 to CR5. Only the bigger local model is told about them: Holo's 8K context drafted worse with them
+# (dev set 8 of 10 instead of 10 of 10, 17 December 2026), while the brain stayed at 10 of 10 and 8 of 8.
+_NEWER_RULES = """- extract: find a value on the page, such as a price or a date, and write it into a column. what: \
+what to find. column: the column. kind: text, number, money, date, email, phone or url. near: a label next to it, \
+or empty.
+- fill: fill in a form. fields: for each field its name and what goes in, usually a column such as {row.Name}.
+- draft_mail: write a mail as a draft, never sent. to: the address, usually {row.Email}. about: what it is about. \
+facts: what it must mention, such as {row.Amount}.
+- download: click a link or button that downloads a file and save it. click: its name. name: the new file name \
+without ending. folder: such as Documents/Invoices. type: the kind of file.
+"""
+_NEWER = frozenset({"extract", "fill", "draft_mail", "download"})
+
+
+def _rules(rich: bool) -> str:
+    """Return the drafting rules, with the newer steps only for a model that has room for them."""
+    return _RULES.replace("%NEWER%", _NEWER_RULES if rich else "")
+
+
 _REPEATS = {
     "": "Repeats: nothing.",
     "rows": "Repeats: for every row of the sheet.",
@@ -98,10 +130,18 @@ _REPEATS = {
 }
 
 
-# Names that only mean "the first result", and texts that only mean "until the page is there".
-_FIRST = words("the first top search result results link hit on page webpage website site")
-_LOADED = words("the page website site results result content is are has have been fully loaded loads load ready")
+# Names that only mean "the first result", and texts that only mean "until the page is there"; English and French.
+_FIRST = words(
+    "the first top search result results link hit on page webpage website site "
+    "le la les premier première résultat résultats lien de recherche sur page site web"
+)
+_LOADED = words(
+    "the page website site results result content is are has have been fully loaded loads load ready "
+    "la le les page site résultats résultat contenu est sont a ont été complètement chargée chargé charge prête prêt "
+    "là affichée affiché existe"
+)
 _SMALL = words("the a an and then it to in on of for with this that my")
+_COUNTER_WORDS = words("round rounds turn turns counter count index repetition iteration tour tours compteur itération")
 
 
 class MakerError(RuntimeError):
@@ -136,17 +176,48 @@ _STEPS: Data = {
     "write": {"field": _text(120, 1), "text": _text(600, 1)},
     "set_cell": {"column": _text(80, 1), "value": _text(300)},
     "request": {"text": _text(400, 1)},
+    "extract": {
+        "what": _text(80, 1),
+        "column": _text(80, 1),
+        "kind": {"enum": ["text", "number", "money", "date", "email", "phone", "url"]},
+        "near": _text(60),
+    },
+    "fill": {
+        "fields": {
+            "type": "array",
+            "items": _object({"field": _text(80, 1), "value": _text(200, 1)}),
+            "minItems": 1,
+            "maxItems": 8,
+        }
+    },
+    "draft_mail": {
+        "to": _text(120, 1),
+        "about": _text(200, 1),
+        "facts": {"type": "array", "items": _text(120, 1), "maxItems": 4},
+    },
+    "download": {
+        "click": _text(120, 1),
+        "name": _text(120, 1),
+        "folder": _text(120, 1),
+        "type": {"enum": ["pdf", "csv", "xlsx", "docx", "zip", "png", "jpg", "txt"]},
+    },
 }
+# Steps that write into the current row, so only offered when rows repeat.
+_IN_ROWS = frozenset({"set_cell", "extract"})
 
 
-def _simple(in_rows: bool = True) -> list[Data]:
-    return [_object({"do": {"const": kind}, **args}) for kind, args in _STEPS.items() if in_rows or kind != "set_cell"]
-
-
-def _any_step(in_rows: bool) -> list[Data]:
-    few: Data = {"type": "array", "items": {"anyOf": _simple(in_rows)}, "maxItems": 4}
+def _simple(in_rows: bool = True, rich: bool = False) -> list[Data]:
     return [
-        *_simple(in_rows),
+        _object({"do": {"const": kind}, **args})
+        for kind, args in _STEPS.items()
+        if (in_rows or kind not in _IN_ROWS) and (rich or kind not in _NEWER)
+    ]
+
+
+def _any_step(in_rows: bool, rich: bool = False) -> list[Data]:
+    few: Data = {"type": "array", "items": {"anyOf": _simple(in_rows, rich)}, "maxItems": 4}
+    return [
+        *_simple(in_rows, rich),
         _object({"do": {"const": "if"}, **_CONDITION, "then": {**few, "minItems": 1}, "otherwise": few}),
     ]
 
@@ -157,17 +228,20 @@ def _least(said: str, frame: Repetition) -> int:
         return 1  # some of it may come before the repetition
     acts = re.findall(
         r"\b(?:open|visit|go to|click|write|put|(?<!press )enter|type|press|scroll|set|save|copy)\b"
-        r"(?! (?:\w+ ){0,4}(?:spread)?sheet\b)",
+        r"(?! (?:\w+ ){0,4}(?:spread)?sheet\b)|"
+        r"\b(?:ouvre|visite|va sur|clique|écris|mets|saisis|tape|appuie|fais défiler|note|enregistre|copie)\b"
+        r"(?! (?:\w+ ){0,4}feuille\b)",
         said,
         re.IGNORECASE,
     )
     return min(max(len(acts) - len(re.findall(r"\b(?:otherwise|else)\b", said, re.IGNORECASE)), 1), 8)
 
 
-def _form(frame: Repetition, least: int = 1) -> Data:
+def _form(frame: Repetition, least: int = 1, rich: bool = False) -> Data:
     """Return the schema of the answer. It only leaves room for what the description can mean."""
-    once = {"type": "array", "items": {"anyOf": _simple(in_rows=False)}, "maxItems": 5}
-    steps = {"type": "array", "items": {"anyOf": _any_step(frame.over == "rows")}, "minItems": least, "maxItems": 12}
+    once = {"type": "array", "items": {"anyOf": _simple(False, rich)}, "maxItems": 5}
+    steps = {"type": "array", "items": {"anyOf": _any_step(frame.over == "rows", rich)}, "minItems": least,
+             "maxItems": 12}  # fmt: skip
     entry = _object({"name": _text(30, 1), "description": _text(120), "value": _text(200)})
     return _object(
         {
@@ -185,16 +259,21 @@ def _form(frame: Repetition, least: int = 1) -> Data:
 class Maker:
     """Client for the local model in its role as drafter."""
 
-    def __init__(self, client: httpx.Client, slot: int = -1) -> None:
+    def __init__(self, client: httpx.Client | Route, slot: int = -1) -> None:
         """Create a maker.
 
         Args:
-            client: Loopback client of the model server.
-            slot: Server slot, so that the planner's cached prompt stays.
+            client: Loopback client of the model server, or a route that picks the server per request.
+            slot: Server slot for a plain client, so that the planner's cached prompt stays.
         """
-        self._client, self._slot = client, slot
+        self._route = as_route(client, slot, "draft")
         # Called while a reply comes in; raising ends it.
         self.check: Callable[[], None] = lambda: None
+
+    @property
+    def _rich(self) -> bool:
+        """Whether the model that drafts now has room for the newer steps (the brain does, Holo does not)."""
+        return self._route.budget.prompt >= BIG.prompt
 
     def draft(self, description: str, name: str = "", table: Table | None = None) -> Macro:
         """Draft a macro from a description.
@@ -210,13 +289,13 @@ class Maker:
         frame = repetition(description)
         wanted = without_settled(_without_addresses(description))
         task = f'{_about_columns(table)}{_REPEATS[frame.over]}\n"{wanted}"'
-        schema = _form(frame, _least(wanted, frame))
-        macro = build(self._ask(_RULES, task, schema, 1600), description, frame, name, table)
+        schema = _form(frame, _least(wanted, frame), self._rich)
+        macro = build(self._ask(_rules(self._rich), task, schema, 1600), description, frame, name, table)
         if forgotten := _called_columns(description) - columns(macro):
             log.info("asking again for %d columns", len(forgotten))
             task += f"\nThe steps must also use: {', '.join(f'column {name}' for name in sorted(forgotten))}."
             with contextlib.suppress(MakerError):
-                again = build(self._ask(_RULES, task, schema, 1600), description, frame, name, table)
+                again = build(self._ask(_rules(self._rich), task, schema, 1600), description, frame, name, table)
                 if len(_called_columns(description) - columns(again)) < len(forgotten):
                     return again
         return macro
@@ -240,7 +319,13 @@ class Maker:
         text = json.dumps(form, ensure_ascii=False)
         about = f"{_about_columns(table)}{_REPEATS[frame.over]}"
         task = f'{about}\nSo far:\n{text}\n\nChange only this, keep the rest: "{wish}"'
-        changed = build(self._ask(_RULES, task, _form(frame), 1600), f"{text} {wish}", frame, macro.name, table)
+        changed = build(
+            self._ask(_rules(self._rich), task, _form(frame, rich=self._rich), 1600),
+            f"{text} {wish}",
+            frame,
+            macro.name,
+            table,
+        )
         # The model sees no usual values of rows and sheets, so those that the user has set are put back.
         data = changed.model_dump()
         for item in data["inputs"]:
@@ -263,7 +348,9 @@ class Maker:
             f"{_about_columns(table)}{_REPEATS[frame.over]}\nInputs: {known}\nSo far:\n{so_far}\n\n"
             f'Reply with one new step only, for this: "{text}"'
         )
-        reply = self._ask(_RULES, task, _object({"step": {"anyOf": _any_step(frame.over == "rows")}}), 400)
+        reply = self._ask(
+            _rules(self._rich), task, _object({"step": {"anyOf": _any_step(frame.over == "rows", self._rich)}}), 400
+        )
         loop = macro.loop()
         fixed = _Fixer(table, {i.name for i in macro.inputs}, bool(loop and loop.sheet)).step(reply["step"])
         try:
@@ -280,18 +367,25 @@ class Maker:
             "temperature": 0,
             "max_tokens": max_tokens,
             "cache_prompt": True,
-            "id_slot": self._slot,
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {"type": "json_schema", "json_schema": {"name": "form", "schema": schema}},
         }
         try:
-            reply = json.loads(chat(self._client, body, self.check))
+            reply = json.loads(self._route.chat(body, self.check, accept=_is_object))
         except (ChatError, json.JSONDecodeError) as exc:
             log.warning("no draft: %s", exc)
             raise MakerError("I could not work that out. Try again in other words, or record the steps") from exc
         if not isinstance(reply, dict):
             raise MakerError("I could not work that out. Try again in other words, or record the steps")
         return reply
+
+
+def _is_object(text: str) -> bool:
+    """Return whether ``text`` is a JSON object, so that a broken reply can go to the fallback model."""
+    try:
+        return isinstance(json.loads(text), dict)
+    except json.JSONDecodeError:
+        return False
 
 
 def _around(step: Data, loop: Loop | None) -> Data:
@@ -358,10 +452,34 @@ class _Fixer:
                 "otherwise": [self.step(s, in_rows=rows) for s in step["otherwise"]],
             }
         step = self._grounded(step)
+        kind = step["do"]
+        if kind in {"fill", "draft_mail", "download", "extract"}:
+            return self._newer(step, rows)
         fixed = {k: v if k == "do" else self._text(v, rows, kind == "open_page") for k, v in step.items()}
         if kind == "set_cell":
             fixed["column"] = self._column(_PLACE.sub(lambda m: m[1].removeprefix("row."), step["column"]))
         return fixed
+
+    def _newer(self, step: Data, rows: bool) -> Data:
+        """Turn the form's shape of the steps extract, fill, draft_mail and download into the macro's."""
+        kind = step["do"]
+        if kind == "fill":
+            pairs = {item["field"].strip(): self._text(item["value"], rows) for item in step["fields"]}
+            return {"do": "fill", "fields": pairs}
+        if kind == "draft_mail":
+            facts = [self._text(fact, rows) for fact in step["facts"]]
+            return {"do": "draft_mail", "to": self._text(step["to"], rows), "about": step["about"], "facts": facts}
+        if kind == "download":
+            # The folder comes from the user's words; a row may only name the file.
+            return {
+                "do": "download",
+                "click": self._text(step["click"], rows),
+                "name": self._text(step["name"], rows),
+                "folder": step["folder"],
+                "types": [step["type"]],
+            }
+        column = self._column(_PLACE.sub(lambda m: m[1].removeprefix("row."), step["column"]))
+        return {"do": "extract", "what": step["what"], "column": column, "kind": step["kind"], "near": step["near"]}
 
     def _grounded(self, step: Data) -> Data:
         """Take out what the model has added to the user's words."""
@@ -373,6 +491,9 @@ class _Fixer:
         if kind == "write" and not self._is_said(step["text"]):
             # An invented text would be typed word for word, so the user gives it instead.
             return {**step, "text": f"{{{step['field']}}}"}
+        if kind == "extract" and words(step["what"]) & _COUNTER_WORDS:
+            # "The number of the round" is the loop's counter, not something on the page.
+            return {"do": "set_cell", "column": step["column"], "value": "{index}"}
         return step
 
     def _is_said(self, text: str) -> bool:
@@ -389,6 +510,9 @@ class _Fixer:
             return not self._is_said(step["text"])
         if step["do"] == "wait":
             return not self._heard & words("wait moment pause second seconds still loaded")
+        if step["do"] == "set_cell" and step["value"].strip() in {"{index}", "{row}"} and self._heard:
+            # Small models like to write the counter somewhere "to track it"; only where the user said so.
+            return not words(re.sub(r"^\{?row[.]|\}$", "", step["column"])) <= self._heard
         return step["do"] == "request" and "{" not in step["text"] and not words(step["text"]) & (self._heard - _SMALL)
 
     def condition(self, parts: Data) -> Data:
@@ -472,7 +596,7 @@ def _build(form: Data, said: str, frame: Repetition, name: str, table: Table | N
 
     def fixed(where: str, in_rows: bool) -> list[Data]:
         kept = [fixer.step(s, in_rows=in_rows) for s in form.get(where, []) if not fixer.invented(s)]
-        return _without_waits(kept)
+        return _without_waits(_last_write_wins(kept) if in_rows else kept)
 
     once = {where: fixed(where, False) for where in ("before", "after")}
     steps = fixed("steps", frame.over == "rows")
@@ -502,6 +626,12 @@ def _build(form: Data, said: str, frame: Repetition, name: str, table: Table | N
 def _opens_the_sheet(step: Data) -> bool:
     text = step.get("address") or (step.get("text", "") if step["do"] == "request" else "")
     return bool(find_sheet(text) or re.search(r"(?:\b|_)(?:spread)?sheets?(?:\b|_)", text, re.IGNORECASE))
+
+
+def _last_write_wins(steps: list[Data]) -> list[Data]:
+    """Keep only the last plain write into each column: within one turn an earlier one would be overwritten anyway."""
+    last = {step["column"]: i for i, step in enumerate(steps) if step["do"] in {"set_cell", "extract"}}
+    return [s for i, s in enumerate(steps) if s["do"] not in {"set_cell", "extract"} or last[s["column"]] == i]
 
 
 def _without_waits(steps: list[Data]) -> list[Data]:
@@ -575,6 +705,16 @@ def to_form(macro: Macro) -> tuple[Repetition, Data]:
                 **step.when.model_dump(),
                 "then": [plain(s) for s in step.then],
                 "otherwise": [plain(s) for s in step.otherwise],
+            }
+        if isinstance(step, Fill):
+            return {"do": "fill", "fields": [{"field": k, "value": v} for k, v in step.fields.items()]}
+        if isinstance(step, Download):
+            return {
+                "do": "download",
+                "click": step.click,
+                "name": step.name,
+                "folder": step.folder,
+                "type": step.types[0],
             }
         return {"do": step.do, **{k: v for k, v in step.model_dump().items() if k in _STEPS[step.do]}}
 

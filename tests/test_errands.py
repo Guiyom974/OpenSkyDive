@@ -10,6 +10,7 @@ from typing import Any
 import httpx
 import pytest
 
+from openskydive import chat as chat_module
 from openskydive import errands
 from openskydive.chat import ChatError
 from openskydive.errands import (
@@ -145,7 +146,7 @@ def test_the_request_to_the_model_has_no_thinking_and_a_schema(monkeypatch: pyte
         sent.append(body)
         return '{"steps": [{"do": "note", "about": "a poem"}]}'
 
-    monkeypatch.setattr(errands, "chat", fake_chat)
+    monkeypatch.setattr(chat_module, "chat", fake_chat)
     Writer(httpx.Client(), slot=2).split("write a poem")
     body = sent[0]
     assert body["chat_template_kwargs"] == {"enable_thinking": False}
@@ -155,7 +156,7 @@ def test_the_request_to_the_model_has_no_thinking_and_a_schema(monkeypatch: pyte
 
 @pytest.mark.parametrize("answer", ["not json", "[1, 2]"])
 def test_a_reply_that_is_no_json_object_is_refused(monkeypatch: pytest.MonkeyPatch, answer: str) -> None:
-    monkeypatch.setattr(errands, "chat", lambda *_args: answer)
+    monkeypatch.setattr(chat_module, "chat", lambda *_args: answer)
     with pytest.raises(ErrandError):
         Writer(httpx.Client()).split("write a poem")
 
@@ -164,16 +165,16 @@ def test_a_failing_model_and_an_empty_text_are_errors(monkeypatch: pytest.Monkey
     def broken(*_args: Any) -> str:
         raise ChatError("server down")
 
-    monkeypatch.setattr(errands, "chat", broken)
+    monkeypatch.setattr(chat_module, "chat", broken)
     with pytest.raises(ErrandError):
         Writer(httpx.Client()).answer("how old is it", [])
-    monkeypatch.setattr(errands, "chat", lambda *_args: "   ")
+    monkeypatch.setattr(chat_module, "chat", lambda *_args: "   ")
     with pytest.raises(ErrandError):
         Writer(httpx.Client()).text("write a poem", "a poem", [])
 
 
 def test_the_text_and_the_answer_are_trimmed(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(errands, "chat", lambda *_args: "  The tower is 137 years old.\n")
+    monkeypatch.setattr(chat_module, "chat", lambda *_args: "  The tower is 137 years old.\n")
     assert Writer(httpx.Client()).answer("how old", [Note("wikipedia", "Built in 1889.")]) == (
         "The tower is 137 years old."
     )
