@@ -10,11 +10,16 @@ import logging
 import queue
 import re
 import threading
-from typing import Literal
+import time
+from collections import deque
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any, Literal, Protocol
 
 import numpy as np
 import onnx_asr
 import onnxruntime as ort
+import psutil
 
 from openskydive import language
 from openskydive.audio import RATE, AudioError, Loudspeaker, Samples
@@ -28,6 +33,14 @@ THREADS = 8
 MIN_SECONDS = 0.25
 MAX_SPOKEN = 500
 
+# CR13: streaming VAD, live partial transcripts, early end, and echo-gated barge-in.
+VAD_FRAME = 512
+VAD_CONTEXT = 64
+LIVE_WINDOW_S = 2.0
+LIVE_STEP_S = 0.4
+SILENCE_END_S = 0.5
+RESUME_GRACE_S = 0.3
+
 Reply = Literal["yes", "no", "stop", "other"]
 
 # The words of the language packs (CR10), and those of languages that have no pack yet.
@@ -38,6 +51,7 @@ _NO = (
     | frozenset("nein não nie abbrechen cancela annulla".split())
 )
 _STOP = language.words_for("stop") | frozenset("stopp para parar ferma fermati".split())
+_CANCEL = language.words_for("cancel") | frozenset("abbrechen cancela annulla".split())
 # Words that may stand next to one of the above without changing it.
 _POLITE = frozenset("please do it go ahead now that thanks thank you merci bitte fais le la vas y i said".split())
 
@@ -70,6 +84,12 @@ def understand_reply(text: str) -> Reply:
     return "other"
 
 
+def is_bare_cancel(text: str) -> bool:
+    """Return whether ``text`` is a bare cancel phrase (with optional polite words), excluding queue commands."""
+    said = words(text.casefold())
+    return bool(said & _CANCEL) and len(said - _CANCEL - _POLITE) == 0
+
+
 def voice_for(text: str, english_voice: str) -> tuple[str, str]:
     """Return the Kokoro voice and language for ``text``."""
     said = re.findall(r"[\w']+", text.casefold())
@@ -97,6 +117,7 @@ class Ears:
     def __init__(self) -> None:
         """Load the speech detector and the recogniser from the models folder."""
         cpu = ["CPUExecutionProvider"]
+        self._lock = threading.Lock()
         self._detector = onnx_asr.load_vad("silero", MODELS_DIR / "vad", providers=cpu)
         self._recogniser = onnx_asr.load_model(
             "nemo-parakeet-tdt-0.6b-v3", MODELS_DIR / "stt", quantization="int8", sess_options=_options(), providers=cpu
@@ -111,13 +132,40 @@ class Ears:
         if 0 < peak < 0.3:
             # Quiet laptop microphones are below what the detector expects; noise stays noise after this.
             recording = recording * min(0.3 / peak, 10.0)
-        speech = list(self._detector.segment(recording, sample_rate=RATE))
-        if not speech:
+        with self._lock:
+            speech = list(self._detector.segment(recording, sample_rate=RATE))
+            if not speech:
+                return ""
+            # One piece from first to last word: cutting out the pauses would cost words.
+            first = max(0, int((speech[0][0] - 0.3) * RATE))
+            last = int((speech[-1][1] + 0.3) * RATE)
+            return str(self._recogniser.recognize(recording[first:last], sample_rate=RATE)).strip()
+
+    def recognise_window(self, recording: Samples) -> str:
+        """Transcribe a short live window directly without logging partial hypotheses (CR13)."""
+        if len(recording) < RATE * MIN_SECONDS:
             return ""
-        # One piece from first to last word: cutting out the pauses would cost words.
-        first = max(0, int((speech[0][0] - 0.3) * RATE))
-        last = int((speech[-1][1] + 0.3) * RATE)
-        return str(self._recogniser.recognize(recording[first:last], sample_rate=RATE)).strip()
+        peak = float(np.abs(recording).max())
+        if 1e-4 <= peak < 0.3:
+            recording = recording * min(0.3 / peak, 10.0)
+        with self._lock:
+            return str(self._recogniser.recognize(recording, sample_rate=RATE)).strip()
+
+
+KNOWN_VOICES: tuple[str, ...] = (
+    "af_heart",
+    "af_bella",
+    "af_nicole",
+    "af_sarah",
+    "af_sky",
+    "am_adam",
+    "am_michael",
+    "bf_emma",
+    "bf_isabella",
+    "bm_george",
+    "bm_lewis",
+    "ff_siwis",
+)
 
 
 class Mouth:
@@ -134,30 +182,64 @@ class Mouth:
         if voice not in self._model.get_voices():
             raise AudioError(f'there is no voice called "{voice}"')
         self._voice, self._speed = voice, speed
+        self._voice_lock = threading.Lock()
         self._speaker = Loudspeaker()
         self._queue: queue.SimpleQueue[tuple[int, str] | None] = queue.SimpleQueue()
         self._turn = 0
         self._idle = threading.Event()
         self._idle.set()
+        self.on_speaking: Callable[[bool], None] | None = None
         threading.Thread(target=self._work, name="mouth", daemon=True).start()
+
+    @property
+    def speaking(self) -> bool:
+        """Return whether speech is queued or playing."""
+        return not self._idle.is_set()
+
+    def available_voices(self) -> tuple[str, ...]:
+        """Return all voice IDs supported by the loaded Kokoro model."""
+        return tuple(sorted(self._model.get_voices()))
+
+    def set_voice(self, voice: str, speed: float) -> None:
+        """Update the English voice ID and speed live without restarting (CR19)."""
+        if voice not in self._model.get_voices():
+            raise AudioError(f'there is no voice called "{voice}"')
+        with self._voice_lock:
+            self._voice = voice
+            self._speed = speed
+
+    def echo_window(self, seconds: float = 0.4) -> Samples:
+        """Return the trailing ``seconds`` of 16 kHz playback audio for echo gating."""
+        return self._speaker.echo_window(seconds)
 
     def make(self, text: str) -> tuple[Samples, int]:
         """Return the sound of ``text`` and its sample rate."""
-        voice, language = voice_for(text, self._voice)
-        samples, rate = self._model.create(text, voice, self._speed, language)
+        with self._voice_lock:
+            english_voice, speed = self._voice, self._speed
+        voice, language = voice_for(text, english_voice)
+        samples, rate = self._model.create(text, voice, speed, language)
         return samples.astype(np.float32), rate
 
     def say(self, text: str) -> None:
         """Speak ``text`` soon, instead of anything still being said."""
         self.hush()
+        parts = sentences(text)
+        if not parts:
+            return
         self._idle.clear()
-        for sentence in sentences(text):
+        if self.on_speaking:
+            self.on_speaking(True)
+        for sentence in parts:
             self._queue.put((self._turn, sentence))
         self._queue.put((self._turn, ""))
 
     def hush(self) -> None:
         """Fall silent now and forget what was left to say."""
         self._turn += 1
+        was_busy = not self._idle.is_set()
+        self._idle.set()
+        if was_busy and self.on_speaking:
+            self.on_speaking(False)
 
     def wait(self, timeout: float = 30) -> bool:
         """Wait until everything is said."""
@@ -175,6 +257,8 @@ class Mouth:
                 continue
             if not sentence:
                 self._idle.set()
+                if self.on_speaking:
+                    self.on_speaking(False)
                 continue
             try:
                 samples, rate = self.make(sentence)
@@ -192,3 +276,642 @@ def sentences(text: str) -> list[str]:
     if len(text) > MAX_SPOKEN:
         text = text[:MAX_SPOKEN].rsplit(" ", 1)[0] + "."
     return [s for s in re.split(r"(?<=[.!?…])\s+", text) if re.search(r"\w", s)]
+
+
+# --- CR13: live words, early endpoint, echo-gated barge-in, and hands-free listening ----------------------------------
+
+
+class SpeechDetector(Protocol):
+    """Frame-by-frame voice activity detector at 16 kHz."""
+
+    def speech_probability(self, frame: Samples) -> float:
+        """Return speech probability in ``[0, 1]`` for one 512-sample (32 ms) frame."""
+
+
+class SileroStream:
+    """Streaming 32 ms Silero VAD using the local ONNX model on CPU."""
+
+    def __init__(self, model_path: Path = MODELS_DIR / "vad/silero_vad.onnx") -> None:
+        """Load ``silero_vad.onnx`` with recurrent state for 16 kHz mono frames."""
+        self._session = ort.InferenceSession(str(model_path), _options(), providers=["CPUExecutionProvider"])
+        self._lock = threading.Lock()
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, VAD_CONTEXT), dtype=np.float32)
+        self._sr = np.array([RATE], dtype=np.int64)
+
+    def reset(self) -> None:
+        """Clear recurrent VAD state between independent audio sessions."""
+        with self._lock:
+            self._state.fill(0.0)
+            self._context.fill(0.0)
+
+    def speech_probability(self, frame: Samples) -> float:
+        """Return speech probability in ``[0, 1]`` for one 32 ms (512-sample) 16 kHz frame."""
+        chunk = frame.astype(np.float32, copy=False).ravel()
+        if len(chunk) < VAD_FRAME:
+            chunk = np.pad(chunk, (0, VAD_FRAME - len(chunk)))
+        elif len(chunk) > VAD_FRAME:
+            chunk = chunk[:VAD_FRAME]
+        peak = float(np.abs(chunk).max())
+        if 1e-4 <= peak < 0.3:
+            chunk = chunk * min(0.3 / peak, 10.0)
+        framed = chunk.reshape(1, VAD_FRAME)
+        with self._lock:
+            combined = np.concatenate((self._context, framed), axis=1)
+            out, new_state = self._session.run(
+                ["output", "stateN"],
+                {"input": combined, "state": self._state, "sr": self._sr},
+            )
+            self._state = new_state
+            self._context = framed[:, -VAD_CONTEXT:].copy()
+        return float(out[0, 0])
+
+
+def live_words_enabled(setting: str, battery: Callable[[], Any] | None = None) -> bool:
+    """Return whether live partial transcription should run under ``setting`` (``auto``, ``on``, or ``off``)."""
+    if setting == "on":
+        return True
+    if setting == "off":
+        return False
+    probe = battery or psutil.sensors_battery
+    try:
+        info = probe()
+    except (OSError, RuntimeError):
+        return True
+    return info is None or info.power_plugged is not False
+
+
+def _word_key(word: str) -> str:
+    return re.sub(r"^\W+|\W+$", "", word.casefold())
+
+
+def merge_live_words(previous: list[str], window: list[str]) -> list[str]:
+    """Join ``previous`` hypothesis words with a new overlapping 2 s ``window`` without repeating or losing words."""
+    if not window:
+        return list(previous)
+    if not previous:
+        return list(window)
+    prev_keys = [_word_key(w) for w in previous]
+    win_keys = [_word_key(w) for w in window]
+    max_overlap = min(len(prev_keys), len(win_keys))
+    for k in range(max_overlap, 0, -1):
+        if prev_keys[-k:] == win_keys[:k]:
+            return [*previous[:-k], *window]
+    # Fallback for slight boundary re-recognition inside the overlap: align on a 2-word or 1-word anchor.
+    tail_start = max(0, len(previous) - max(len(window) + 3, 6))
+    for span in (2, 1):
+        if len(win_keys) < span:
+            continue
+        for wi in range(min(4, len(win_keys) - span + 1)):
+            anchor = win_keys[wi : wi + span]
+            if not any(anchor) or (span == 1 and len(anchor[0]) < 2):
+                continue
+            for pi in range(len(prev_keys) - span, tail_start - 1, -1):
+                if prev_keys[pi : pi + span] == anchor:
+                    return [*previous[:pi], *window[wi:]]
+    return [*previous, *window]
+
+
+class LiveTranscriber:
+    """Runs recognition on overlapping 2 s windows every 400 ms while speech is recorded."""
+
+    def __init__(
+        self,
+        recognise: Callable[[Samples], str],
+        window_s: float = LIVE_WINDOW_S,
+        step_s: float = LIVE_STEP_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._recognise = recognise
+        self._window_s, self._step_s, self._clock = window_s, step_s, clock
+        self._last_run = 0.0
+        self._words: list[str] = []
+
+    def reset(self) -> None:
+        """Clear partial hypothesis state for a new utterance."""
+        self._last_run = 0.0
+        self._words = []
+
+    def seed(self, text: str) -> None:
+        """Seed initial hypothesis words from an already-transcribed prefix."""
+        self._words = text.split() if text else []
+        self._last_run = self._clock()
+
+    def step(self, recording: Samples, *, force: bool = False) -> str | None:
+        """Return an updated hypothesis if ``step_s`` elapsed (or ``force`` is true) and enough audio exists."""
+        if len(recording) < int(RATE * MIN_SECONDS):
+            return None
+        now = self._clock()
+        if not force and self._last_run and now - self._last_run < self._step_s:
+            return None
+        self._last_run = now
+        win_samples = int(self._window_s * RATE)
+        if len(recording) <= win_samples:
+            text = self._recognise(recording).strip()
+            self._words = text.split() if text else []
+        else:
+            text = self._recognise(recording[-win_samples:]).strip()
+            win_words = text.split() if text else []
+            self._words = merge_live_words(self._words, win_words)
+        return " ".join(self._words)
+
+
+class EarlyEndpoint:
+    """Starts the final pass at 500 ms of silence (or key release) and discards it if speech resumes within 300 ms."""
+
+    def __init__(
+        self,
+        silence_s: float = SILENCE_END_S,
+        grace_s: float = RESUME_GRACE_S,
+        max_s: float = 30.0,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._silence_s, self._grace_s, self._max_s, self._clock = silence_s, grace_s, max_s, clock
+        self._frames: list[Samples] = []
+        self._length = 0
+        self._preroll: deque[Samples] = deque(maxlen=8)
+        self._speaking = False
+        self._started_at = 0.0
+        self._last_speech_at = 0.0
+        self._early_at = 0.0
+        self._gen = 0
+
+    @property
+    def speaking(self) -> bool:
+        """Return whether an utterance is currently being captured."""
+        return self._speaking
+
+    @property
+    def started_at(self) -> float:
+        """Clock timestamp when the current utterance began."""
+        return self._started_at
+
+    def reset(self) -> None:
+        """Clear buffered audio and endpoint timers."""
+        self._frames.clear()
+        self._length = 0
+        self._preroll.clear()
+        self._speaking = False
+        self._started_at = 0.0
+        self._last_speech_at = 0.0
+        self._early_at = 0.0
+
+    def seed(
+        self,
+        frames: Sequence[Samples],
+        *,
+        started_at: float | None = None,
+        last_speech_at: float | None = None,
+    ) -> None:
+        """Seed already-buffered speech frames when continuing an utterance into endpoint capture."""
+        self.reset()
+        if not frames:
+            return
+        now = self._clock()
+        self._speaking = True
+        self._started_at = now if started_at is None else started_at
+        self._last_speech_at = now if last_speech_at is None else last_speech_at
+        for frame in frames:
+            if self._length >= int(self._max_s * RATE):
+                break
+            copied = frame.copy()
+            self._frames.append(copied)
+            self._length += len(copied)
+
+    def audio(self) -> Samples:
+        """Return buffered 16 kHz audio for the current utterance."""
+        return np.concatenate(self._frames) if self._frames else np.zeros(0, np.float32)
+
+    def feed(self, frame: Samples, *, is_speech: bool) -> tuple[int, Samples] | None:
+        """Feed one 32 ms frame; returns ``(generation, audio)`` when early transcription should start."""
+        now = self._clock()
+        if not self._speaking:
+            if not is_speech:
+                self._preroll.append(frame.copy())
+                return None
+            self._speaking = True
+            self._started_at = now
+            self._last_speech_at = now
+            self._early_at = 0.0
+            self._frames = list(self._preroll)
+            self._length = sum(len(f) for f in self._frames)
+            self._preroll.clear()
+        if self._length < int(self._max_s * RATE):
+            self._frames.append(frame.copy())
+            self._length += len(frame)
+        if is_speech:
+            if self._early_at and now - self._early_at <= self._grace_s:
+                # Speech resumed inside the 300 ms grace window: invalidate the in-flight early pass.
+                self._gen += 1
+                self._early_at = 0.0
+            self._last_speech_at = now
+            return None
+        if self._early_at == 0.0 and now - self._last_speech_at >= self._silence_s:
+            self._early_at = now
+            self._gen += 1
+            return self._gen, self.audio()
+        return None
+
+    def release(self) -> tuple[int, Samples]:
+        """Mark push-to-talk key release and return ``(generation, audio)`` for an immediate final pass."""
+        self._early_at = self._clock()
+        self._gen += 1
+        return self._gen, self.audio()
+
+    def repress(self) -> None:
+        """Discard an in-flight release pass because the user pressed the talk key again."""
+        self._gen += 1
+        self._early_at = 0.0
+
+    def ready_to_commit(self) -> bool:
+        """Return whether the 300 ms grace window after an early pass has elapsed cleanly."""
+        return self._early_at > 0.0 and self._clock() - self._early_at >= self._grace_s
+
+    def accept_early(self, generation: int, text: str) -> str | None:
+        """Return ``text`` if ``generation`` is still current and the grace window elapsed, else ``None``."""
+        if generation != self._gen or not self.ready_to_commit():
+            return None
+        return text
+
+
+def _rms_envelope(samples: Samples, frame_len: int = 160) -> Samples:
+    """Return 10 ms RMS energy envelope of ``samples``."""
+    usable = (len(samples) // frame_len) * frame_len
+    if usable <= 0:
+        return np.zeros(0, np.float32)
+    blocks = samples[:usable].reshape(-1, frame_len)
+    return np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12).astype(np.float32)
+
+
+class BargeInDetector:
+    """Detects user speech while Kokoro speaks, ignoring OpenSkyDive's own playback echo."""
+
+    def __init__(
+        self,
+        vad: SpeechDetector,
+        *,
+        threshold: float = 0.55,
+        min_frames: int = 1,
+        corr_cutoff: float = 0.78,
+        residual_cutoff: float = 0.40,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._vad = vad
+        self._threshold = threshold
+        self._min_frames = min_frames
+        self._corr_cutoff = corr_cutoff
+        self._residual_cutoff = residual_cutoff
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._mic_frames: deque[Samples] = deque(maxlen=3)
+        self._streak = 0
+        self._non_echo_streak = 0
+        self._echo_gain: float | None = None
+
+    def reset(self) -> None:
+        """Reset speech streak, recent mic frames, and calibrated echo gain."""
+        with self._lock:
+            self._mic_frames.clear()
+            self._streak = 0
+            self._non_echo_streak = 0
+            self._echo_gain = None
+
+    def feed(self, mic_frame: Samples, echo_ref: Samples) -> bool:
+        """Return ``True`` when non-echo user speech is detected on ``mic_frame``."""
+        prob = self._vad.speech_probability(mic_frame)
+        with self._lock:
+            self._mic_frames.append(mic_frame.astype(np.float32, copy=False).ravel())
+            if prob < self._threshold:
+                if prob < 0.42:
+                    self._mic_frames.clear()
+                    self._streak = 0
+                    self._non_echo_streak = 0
+                    return False
+                self._streak += 1
+                if self._streak < max(2, self._min_frames):
+                    return False
+            else:
+                self._streak += 1
+                if self._streak < self._min_frames:
+                    return False
+            mic_buf = np.concatenate(list(self._mic_frames))
+            if len(echo_ref) < len(mic_buf):
+                return True
+            echo_rms = float(np.sqrt(np.mean(echo_ref * echo_ref)))
+            if echo_rms < 1e-3:
+                return True
+            m_env = _rms_envelope(mic_buf)
+            p_env = _rms_envelope(echo_ref)
+            if len(m_env) == 0 or len(p_env) < len(m_env):
+                return True
+            m_norm = float(np.linalg.norm(m_env)) + 1e-12
+            max_alpha = min(1.2, self._echo_gain * 1.8) if self._echo_gain is not None else 1.2
+            for lag in range(len(p_env) - len(m_env) + 1):
+                p_slice = p_env[lag : lag + len(m_env)]
+                p_norm2 = float(np.dot(p_slice, p_slice))
+                if p_norm2 < 1e-10:
+                    continue
+                alpha = max(0.0, float(np.dot(m_env, p_slice)) / p_norm2)
+                cos = float(np.dot(m_env, p_slice)) / (m_norm * (float(np.sqrt(p_norm2)) + 1e-12))
+                sym_res = float(np.linalg.norm(m_env - alpha * p_slice)) / m_norm
+                if cos >= self._corr_cutoff and sym_res < self._residual_cutoff and alpha <= max_alpha:
+                    self._non_echo_streak = 0
+                    if sym_res < 0.28 and alpha <= 1.0:
+                        self._echo_gain = alpha if self._echo_gain is None else 0.7 * self._echo_gain + 0.3 * alpha
+                    return False
+            self._non_echo_streak += 1
+            return self._non_echo_streak >= 2
+
+
+_GREETING = r"(?:(?:hey|hi|ok|okay|hello|bonjour|salut|dis)\s+)?"
+_OPENSKYDIVE_VARIANTS = (r"openskydive", r"open\s+skydive", r"open\s+sky\s+dive", r"open\s+sky-dive")
+
+_HANDS_FREE_ON = re.compile(
+    r"(?:(?:turn\s+on|start|enable|switch\s+to|enter|use)\s+)?hands[- ]free(?:\s+(?:mode|listening))?"
+    r"|hands[- ]free\s+on"
+)
+_HANDS_FREE_OFF = re.compile(
+    r"(?:stop|turn\s+off|disable|leave|exit|end)\s+hands[- ]free(?:\s+(?:mode|listening))?"
+    r"|hands[- ]free\s+off|(?:back\s+to\s+|switch\s+to\s+)?push[- ]to[- ]talk(?:\s+mode)?"
+)
+
+
+def understand_hands_free(text: str) -> Literal["on", "off"] | None:
+    """Recognise spoken commands that switch hands-free listening on or off."""
+    cleaned = " ".join(re.sub(r"[.!?,;]+", " ", text.casefold()).split())
+    if not cleaned:
+        return None
+    if _HANDS_FREE_OFF.fullmatch(cleaned):
+        return "off"
+    if _HANDS_FREE_ON.fullmatch(cleaned):
+        return "on"
+    return None
+
+
+def match_wake_word(transcript: str, wake_word: str = "openskydive") -> tuple[bool, str]:
+    """Return ``(matched, remainder)`` if ``transcript`` begins with ``wake_word``."""
+    cleaned = transcript.strip()
+    if not cleaned:
+        return False, ""
+    target = " ".join(wake_word.split()).casefold()
+    if not target:
+        return False, ""
+    core = "(?:" + "|".join(_OPENSKYDIVE_VARIANTS) + ")" if target == "openskydive" else re.escape(target)
+    pattern = re.compile(rf"^\s*{_GREETING}{core}\b[,.:;!?\s-]*(?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
+    found = pattern.match(cleaned)
+    if not found:
+        return False, ""
+    return True, found["rest"].strip()
+
+
+class HandsFreeListener:
+    """VAD-gated wake-word listener with an optional post-answer listening window and early endpointing."""
+
+    def __init__(
+        self,
+        vad: SpeechDetector,
+        recognise: Callable[[Samples], str],
+        on_request: Callable[[str, float], None],
+        *,
+        wake_word: str = "openskydive",
+        on_partial: Callable[[str], None] | None = None,
+        on_listening: Callable[[bool], None] | None = None,
+        live_words: bool = True,
+        vad_threshold: float = 0.5,
+        capture_timeout_s: float = 8.0,
+        clock: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        self._vad = vad
+        self._recognise = recognise
+        self._on_request = on_request
+        self._wake_word = wake_word
+        self._on_partial = on_partial
+        self._on_listening = on_listening
+        self._live_words = live_words
+        self._vad_threshold = vad_threshold
+        self._capture_timeout_s = capture_timeout_s
+        self._clock = clock
+        self._lock = threading.RLock()
+        self._reset_gen = 0
+        self._frame_time = 0.0
+        self._mode: Literal["wake", "capture", "window"] = "wake"
+        self._window_until = 0.0
+        self._endpoint = EarlyEndpoint(clock=lambda: self._frame_time)
+        self._live = LiveTranscriber(recognise, clock=lambda: self._frame_time)
+        self._pending_early: tuple[int, str] | None = None
+        self._capture_started_at = 0.0
+        self._capture_idle_s = 0.0
+        self._wake_started_at = 0.0
+        self._wake_frames: list[Samples] = []
+        self._wake_preroll: deque[Samples] = deque(maxlen=8)
+        self._wake_active = False
+        self._wake_last_speech = 0.0
+
+    @property
+    def in_window(self) -> bool:
+        """Return whether the post-answer listening window is currently open."""
+        with self._lock:
+            return self._mode == "window" and self._clock() <= self._window_until
+
+    @property
+    def capturing(self) -> bool:
+        """Return whether utterance capture is currently active."""
+        with self._lock:
+            return self._mode == "capture"
+
+    def set_options(self, wake_word: str, live_words: bool) -> None:
+        """Update wake word and live-words mode live (CR19)."""
+        with self._lock:
+            self._wake_word = wake_word
+            self._live_words = live_words
+
+    def _reset_locked(self) -> None:
+        self._reset_gen += 1
+        self._mode = "wake"
+        self._window_until = 0.0
+        self._endpoint.reset()
+        self._live.reset()
+        self._pending_early = None
+        self._capture_started_at = 0.0
+        self._capture_idle_s = 0.0
+        self._wake_frames.clear()
+        self._wake_preroll.clear()
+        self._wake_active = False
+        self._wake_started_at = 0.0
+        self._wake_last_speech = 0.0
+
+    def reset(self) -> None:
+        """Return to wake-word waiting and drop buffered audio."""
+        with self._lock:
+            self._reset_locked()
+
+    def open_window(self, seconds: float) -> None:
+        """Open a direct listening window for ``seconds`` after an answer (no wake word required)."""
+        with self._lock:
+            self._reset_locked()
+            if seconds > 0:
+                self._mode = "window"
+                self._window_until = self._clock() + seconds
+
+    def start_capture(self) -> None:
+        """Enter utterance capture immediately (for example right after barge-in)."""
+        with self._lock:
+            self._reset_locked()
+            self._mode = "capture"
+        if self._on_listening:
+            self._on_listening(True)
+
+    def feed(self, frame: Samples) -> None:
+        """Process one 32 ms (512-sample) 16 kHz microphone frame."""
+        is_speech = self._vad.speech_probability(frame) >= self._vad_threshold
+        notify_listening: bool | None = None
+        partial_text: str | None = None
+        request: tuple[str, float] | None = None
+
+        with self._lock:
+            self._frame_time += len(frame) / RATE
+            now = self._clock()
+            if self._mode == "window":
+                if now > self._window_until:
+                    self._mode = "wake"
+                    notify_listening = False
+                elif is_speech:
+                    self._mode = "capture"
+                    self._capture_started_at = now
+                    self._capture_idle_s = 0.0
+                    notify_listening = True
+            if self._mode == "wake":
+                notify_listening, partial_text, request = self._feed_wake_locked(
+                    frame, is_speech, now, notify_listening
+                )
+            elif self._mode == "capture":
+                notify_listening, partial_text, request = self._feed_capture_locked(
+                    frame, is_speech, now, notify_listening
+                )
+
+        if notify_listening is not None and self._on_listening:
+            self._on_listening(notify_listening)
+        if partial_text and self._on_partial:
+            self._on_partial(partial_text)
+        if request is not None:
+            self._on_request(request[0], request[1])
+
+    def _run_recognise_unlocked(self, samples: Samples, expected_gen: int, expected_mode: str) -> str | None:
+        """Run CPU recognition outside ``self._lock`` and discard if state was reset meanwhile."""
+        self._lock.release()
+        try:
+            text = self._recognise(samples).strip()
+        finally:
+            self._lock.acquire()
+        if self._reset_gen != expected_gen or self._mode != expected_mode:
+            return None
+        return text
+
+    def _feed_wake_locked(
+        self,
+        frame: Samples,
+        is_speech: bool,
+        now: float,
+        notify_listening: bool | None,
+    ) -> tuple[bool | None, str | None, tuple[str, float] | None]:
+        if not self._wake_active:
+            if not is_speech:
+                self._wake_preroll.append(frame.copy())
+                return notify_listening, None, None
+            self._wake_active = True
+            self._wake_started_at = now
+            self._wake_last_speech = self._frame_time
+            self._wake_frames = list(self._wake_preroll)
+            self._wake_preroll.clear()
+        self._wake_frames.append(frame.copy())
+        if is_speech:
+            self._wake_last_speech = self._frame_time
+        silence = self._frame_time - self._wake_last_speech
+        buffered_s = sum(len(f) for f in self._wake_frames) / RATE
+        if silence < SILENCE_END_S and buffered_s < 1.8:
+            return notify_listening, None, None
+
+        audio = np.concatenate(self._wake_frames)
+        wake_frames = list(self._wake_frames)
+        started = self._wake_started_at
+        last_speech_frame = self._wake_last_speech
+        wake_word = self._wake_word
+        text = self._run_recognise_unlocked(audio, self._reset_gen, "wake")
+        if text is None:
+            return notify_listening, None, None
+
+        matched, remainder = match_wake_word(text, wake_word)
+        if matched:
+            self._wake_active = False
+            self._wake_frames.clear()
+            if silence >= SILENCE_END_S:
+                if remainder:
+                    return notify_listening, None, (remainder, started)
+                # User said just the wake word: stay in capture mode for their request.
+                self._reset_locked()
+                self._mode = "capture"
+                return True, None, None
+            # Still speaking after wake word: seed endpoint with all wake frames so post-wake words are kept.
+            self._mode = "capture"
+            self._capture_started_at = started
+            self._capture_idle_s = 0.0
+            self._endpoint.seed(wake_frames, started_at=last_speech_frame, last_speech_at=last_speech_frame)
+            self._live.seed(text)
+            return True, remainder or None, None
+        if silence >= SILENCE_END_S:
+            self._wake_active = False
+            self._wake_frames.clear()
+        else:
+            # Keep trailing 1 s so a long non-wake phrase does not grow unbounded.
+            keep_frames = max(1, RATE // VAD_FRAME)
+            self._wake_frames = self._wake_frames[-keep_frames:]
+        return notify_listening, None, None
+
+    def _feed_capture_locked(
+        self,
+        frame: Samples,
+        is_speech: bool,
+        now: float,
+        notify_listening: bool | None,
+    ) -> tuple[bool | None, str | None, tuple[str, float] | None]:
+        if not self._endpoint.speaking:
+            if is_speech:
+                self._capture_started_at = now
+                self._capture_idle_s = 0.0
+            else:
+                self._capture_idle_s += len(frame) / RATE
+                if self._capture_idle_s >= self._capture_timeout_s:
+                    self._reset_locked()
+                    return False, None, None
+
+        early = self._endpoint.feed(frame, is_speech=is_speech)
+        if self._pending_early is not None:
+            gen, text = self._pending_early
+            committed = self._endpoint.accept_early(gen, text)
+            if committed is not None:
+                started = self._capture_started_at or now
+                self._reset_locked()
+                if committed:
+                    _, remainder = match_wake_word(committed, self._wake_word)
+                    return False, None, (remainder or committed, started)
+                return False, None, None
+            if is_speech:
+                self._pending_early = None
+        if early is not None:
+            gen, buf = early
+            early_text = self._run_recognise_unlocked(buf, self._reset_gen, "capture")
+            if early_text is not None:
+                self._pending_early = (gen, early_text)
+            return notify_listening, None, None
+        if self._live_words and self._endpoint.speaking and self._on_partial:
+            buf = self._endpoint.audio()
+            gen = self._reset_gen
+            self._lock.release()
+            try:
+                partial = self._live.step(buf)
+            finally:
+                self._lock.acquire()
+            if self._reset_gen == gen and self._mode == "capture" and partial:
+                _, remainder = match_wake_word(partial, self._wake_word)
+                return notify_listening, remainder or partial, None
+        return notify_listening, None, None

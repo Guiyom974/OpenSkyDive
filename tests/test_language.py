@@ -128,6 +128,10 @@ def no_app(name: str) -> bool:
         ("Ouvre Paint", "open paint", EDITOR),
         ("peux-tu ouvrir Paint", "open paint", EDITOR),
         ("où est Enregistrer", "where is Enregistrer", EDITOR),
+        ("Ouvre LinkedIn dans un nouvel onglet", "open LinkedIn in a new tab", EDITOR),
+        ("ouvre le site de la BBC dans un autre onglet", "open BBC in a new tab", EDITOR),
+        ("va sur linkedin.com", "go to linkedin.com", EDITOR),
+        ("ouvre le site LinkedIn", "open the LinkedIn website", EDITOR),
     ],
 )
 def test_a_french_command_starts_without_the_model_like_its_english_twin(french: str, twin: str, seen: object) -> None:
@@ -378,10 +382,15 @@ def test_the_bar_shows_the_french_words_and_the_task_gets_the_english(monkeypatc
     app = object.__new__(App)
     shown: list[str] = []
     submitted: list[tuple[object, ...]] = []
-    app.session = SimpleNamespace(macro_running=False, macros=None)  # type: ignore[assignment]
+    # assignment: a stand-in with only the parts of the session that _request reads.
+    app.session = SimpleNamespace(  # type: ignore[assignment]
+        macro_running=False, macros=None, guiding=False, is_mode_command=lambda _text: False
+    )
     app.guard = SimpleNamespace(request_stop=lambda: None, stops=0)  # type: ignore[assignment]
     app._running, app._open_question, app._earlier, app._earlier_ended = 0, None, None, 0.0
     app._show = lambda display, **_kw: shown.append(display.title)  # type: ignore[method-assign]
+    # method-assign: the frame around the screen in use (CR12) would read the real screens.
+    app._mark_screen = lambda: None  # type: ignore[method-assign]
     app._tasks = SimpleNamespace(submit=lambda *args: submitted.append(args))  # type: ignore[assignment]
     app._request("Fais défiler vers le bas")
     assert shown == ["Fais défiler vers le bas"]

@@ -15,8 +15,15 @@ voice = "af_heart"
 # Speech speed multiplier (0.5 to 2.0).
 speech_speed = 1.05
 
-# Input & pacing preset: "deliberate", "balanced", or "fast"
+# Input & pacing preset: "deliberate", "balanced", or "fast". It also sets how long the pointer ring rests on a
+# target before each click, so you see where it is about to act: 400 ms, 250 ms or 120 ms.
+# Mode (Act, Preview, Guide) and scope are not settings: say them or pick them from the right-click menu; they last
+# until you quit.
 action_speed = "balanced"
+
+# Background mode (CR17, off by default): "off" or "when-possible".
+# When "when-possible", UI Automation pattern actions run in the target window without taking focus or the mouse.
+background = "off"
 
 # Microphone device name substring; leave empty for the Windows default microphone.
 microphone = ""
@@ -24,12 +31,33 @@ microphone = ""
 # HUD theme: "system", "light", or "dark"
 theme = "system"
 
+# Floating bar size: "small", "normal", or "large" (CR19).
+bar_size = "normal"
+
 # Run the local LiquidAI d1-2B decision model alongside Holo3.1-4B (true/false).
 # Needs ~8 GB free GPU memory when true, or ~5 GB when false.
 use_decision_model = true
 
 # Window title words that OpenSkyDive will always refuse to operate.
 blocked_windows = ["bank", "banking", "paypal", "coinbase", "binance", "kraken", "revolut"]
+
+# Default pause length (in minutes) pre-filled in "Pause confirmations..." (CR19).
+pause_minutes = 15
+
+# Let coding agents (Claude Code, Codex, Cursor, OpenCode) use OpenSkyDive through `openskydive mcp` (CR11).
+# They connect over a pipe that only your Windows user can open; their risky steps wait for you.
+mcp_agents = true
+
+# Let those agents ask for a picture of one window (CR11/CR19; off by default). You agree once per agent session.
+mcp_pictures = false
+
+# Let the planner open a private box where you enter a password, PIN, key or token yourself (CR21; off by default).
+# No model sees the value. It is used once in the field you approved, then erased; it is never saved or logged.
+secret_box = false
+
+# Let paired phones send typed requests over HTTPS on your private home network (CR25; off by default).
+# Pair from Settings > Remote. No cloud relay, screen pictures or phone approval of strict questions.
+remote = false
 
 # How mails are signed; empty leaves it to your signature in Gmail.
 your_name = ""
@@ -65,11 +93,49 @@ brain_start = "manual"
 brain_config = ""        # for example "C:/Models/Strata-custom/swift-qwen4-heretic-iq4xs/run-config.json"
 strata_control = ""      # empty: the newest folder in %LOCALAPPDATA%/Strata/components/control
 
-# Web steps of macros through "the OpenSkyDive browser": Firefox in a profile of its own (data/browser-profile),
-# controlled over its automation port on 127.0.0.1. It knows the HTTP status of a page, skips ads exactly and knows
-# when a page has loaded. It is asked once per start; sign in there once to the sites your macros use.
+# Web steps of macros through "the OpenSkyDive browser": Firefox, Microsoft Edge or Google Chrome in a profile of its
+# own (data/browser-profile, data/browser-profile-edge, or data/browser-profile-chrome), controlled over its automation
+# port on 127.0.0.1. It knows the HTTP status of a page, skips ads exactly and knows when a page has loaded. It is asked
+# once per start; sign in there once to the sites your macros use.
 # "off": web steps use your browser through UI Automation, as before.
 browser_bridge = "off"   # "off" or "own-profile"
+# Which browser to start when browser_bridge = "own-profile" (CR16).
+# "auto" picks Firefox if its CR9 profile already exists, then Edge, then Chrome, and falls back to Firefox if neither Edge nor Chrome is installed.
+bridge_browser = "auto"  # "auto", "firefox", "edge", or "chrome"
+
+# Show words on the bar while you speak (CR13): "auto" (on when plugged in, off on battery), "on", or "off".
+live_words = "auto"
+
+# Stop OpenSkyDive's voice at once when you speak over it (true/false).
+barge_in = true
+
+# Hands-free wake-word listening (off by default). When false, no audio is processed without the talk key.
+hands_free = false
+wake_word = "openskydive"
+# Seconds to keep listening for a follow-up after an answer while hands-free is on (0 to require the wake word every time).
+listen_window_s = 8.0
+
+# Task history retention and optional post-step pictures (CR14).
+# Records older than history_days are removed at start-up; step pictures are off by default.
+history_days = 30
+history_pictures = false
+history_picture_days = 7
+
+# Learning from tasks that worked (CR18). A request that ended done, passed the finish check and used only controls
+# found by name is kept in data/experience.json (plain JSON, no pictures, no window titles). The same request with the
+# same program in front is then repeated without the planner, and similar requests get it as an example. Needs the
+# decision model (use_decision_model = true) for the finish check. Default: on.
+experience = true
+# Ways unused for this many days are forgotten (1 to 3650). Default: 90.
+experience_days = 90
+
+# Windows notifications (CR24): "off", "on-request" (default), or "watch".
+# "on-request" reads notifications when you ask and watches only while a watch rule is active.
+# "watch" keeps transient toasts in memory for 30 minutes while running. Nothing is saved to disk or logged.
+notifications = "on-request"
+
+# Time limit in seconds for each coding-agent voice run (CR26; 10 to 3600, default 600 = 10 minutes).
+agent_timeout_s = 600
 
 # Mail addresses by the name that you say, so that no list has to be clicked.
 [contacts]
@@ -78,3 +144,10 @@ browser_bridge = "off"   # "off" or "own-profile"
 # Per-app hints shown to the planner only when that app is active (overrides built-in tips).
 [tips]
 # "excel.exe" = "Go to a cell: write its name, such as B7, into the Name Box and press enter."
+
+# Folders that coding agents (Claude Code, Codex) may run in by voice (CR26).
+# Read-only by default (--permission-mode plan / --sandbox read-only). Only listed folders can be used.
+[agent_projects]
+# billing = "D:/code/billing"
+# portal = { path = "D:/code/portal", agent_write = true }  # headless write mode: files change only where the
+# agent's own configuration already allows it; no interactive permission prompt is shown

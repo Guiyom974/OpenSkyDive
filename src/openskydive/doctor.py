@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -12,22 +13,36 @@ from typing import Literal
 import numpy as np
 import sounddevice as sd
 
-from openskydive import sandbox, screens, windows
+from openskydive import agents_voice, background, notifications, ocr, office, pipes, sandbox, screens, windows
 from openskydive.audio import AudioError, Microphone, default_devices
-from openskydive.browser_bridge import MIN_FIREFOX, TESTED_FIREFOX, find_firefox, firefox_version
+from openskydive.browser_bridge import (
+    BROWSER_NAMES,
+    MIN_CHROMIUM,
+    MIN_FIREFOX,
+    TESTED_CHROMIUM,
+    TESTED_FIREFOX,
+    ConcreteBrowser,
+    browser_version,
+    resolve_browser,
+)
 from openskydive.chat import probe
 from openskydive.config import Config
 from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
+from openskydive.experience import ExperienceStore
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
 from openskydive.lineup import memory_mib, plan_lineup, strata_reserve
 from openskydive.loopback import local_client
-from openskydive.paths import LOCK_PATH, MODELS_DIR
+from openskydive.mcp_server import NOT_RUNNING, ask_app
+from openskydive.paths import EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
 from openskydive.skills import find_skills
+from openskydive.voice import live_words_enabled
 
 Level = Literal["ok", "note", "problem"]
 
 LISTEN_S = 1.0
+# Windows 10 version 2004: the first that can leave a window out of screen captures (WDA_EXCLUDEFROMCAPTURE).
+CAPTURE_EXCLUSION_BUILD = 19041
 
 
 @dataclass(frozen=True)
@@ -93,6 +108,20 @@ def check_audio(config: Config) -> Iterator[Finding]:
         yield Finding("ok", "Loudspeaker", "Windows default" if config.speak else "not used (speak = false)")
 
 
+def check_voice(config: Config) -> Iterator[Finding]:
+    """Report live words, barge-in, and hands-free settings (CR13)."""
+    if config.live_words == "auto":
+        live_state = "auto (on, plugged in)" if live_words_enabled("auto") else "auto (off, on battery)"
+    else:
+        live_state = config.live_words
+    barge = "on (echo-gated)" if config.barge_in else "off"
+    if config.hands_free:
+        hf = f'on (wake word "{config.wake_word}", {config.listen_window_s:.0f} s window)'
+    else:
+        hf = "off (push-to-talk)"
+    yield Finding("ok", "Voice", f"live words {live_state}; barge-in {barge}; hands-free {hf}")
+
+
 def check_screens() -> Iterator[Finding]:
     """List the screens by the names that can be used in requests."""
     layout = screens.read_layout()
@@ -115,6 +144,74 @@ def check_rights() -> Iterator[Finding]:
         yield Finding("note", "Rights", "running as administrator, which is not needed. A normal start is safer")
     else:
         yield Finding("ok", "Rights", "normal user; windows running as administrator stay out of reach")
+
+
+def check_prompts() -> Iterator[Finding]:
+    """Check that OpenSkyDive can tell when Windows asks the user something, such as UAC, so that it waits (CR22)."""
+    name = windows.input_desktop()
+    if name.casefold() == "default":
+        yield Finding(
+            "ok", "Windows prompts", "it can tell when Windows asks you something, and waits until you answer"
+        )
+    else:
+        shown = f'"{name}"' if name else "not readable"
+        yield Finding(
+            "problem",
+            "Windows prompts",
+            f"the desktop that takes input is {shown}, so every action would wait. Run it in your own Windows session",
+        )
+
+
+def check_capture(build: int | None = None) -> Iterator[Finding]:
+    """Check that Windows can leave the bar, the pointer ring and the marks out of screen captures (CR12).
+
+    ``WDA_EXCLUDEFROMCAPTURE`` exists from Windows 10 version 2004 (build 19041); before it the vision model would see
+    them on its pictures. ``build`` is for tests.
+    """
+    build = sys.getwindowsversion().build if build is None else build
+    if build >= CAPTURE_EXCLUSION_BUILD:
+        yield Finding("ok", "Capture", "the bar, the pointer ring and the marks stay out of screenshots")
+    else:
+        yield Finding(
+            "problem",
+            "Capture",
+            f"Windows build {build} cannot keep the bar and the pointer ring out of screenshots, so the vision model "
+            "would see them. Update Windows",
+        )
+
+
+def check_ocr(languages: Callable[[], list[ocr.OcrLanguage]] = ocr.available_languages) -> Iterator[Finding]:
+    """List installed Windows OCR languages (CR15); ``languages`` is for tests."""
+    try:
+        installed = languages()
+    except ocr.OcrUnavailableError as exc:
+        yield Finding("note", "OCR", f"{exc}; apps without UI Automation use vision only")
+        return
+    if not installed:
+        yield Finding(
+            "note",
+            "OCR",
+            "no Windows OCR language packs installed; install English or French in Windows Settings",
+        )
+        return
+    shown = ", ".join(f"{lang.name} [{lang.tag}]" for lang in installed)
+    yield Finding("ok", "OCR", f"{len(installed)} language(s) installed: {shown}")
+
+
+def check_office(
+    detect: Callable[[], dict[office.OfficeApp, str]] = office.detect_installed,
+) -> Iterator[Finding]:
+    """Report installed Microsoft Office apps detected via read-only registry keys (CR20)."""
+    installed = detect()
+    if not installed:
+        yield Finding(
+            "note",
+            "Office",
+            "Microsoft Office is not installed; Excel, Word and PowerPoint requests fall back to the screen",
+        )
+        return
+    parts = [f"{office.APP_DISPLAY[app]} ({ver})" for app, ver in installed.items()]
+    yield Finding("ok", "Office", "; ".join(parts))
 
 
 def check_helpers(config: Config) -> Iterator[Finding]:
@@ -174,22 +271,205 @@ def check_lineup(config: Config) -> Iterator[Finding]:
         yield Finding("ok", "Line-up", f"start Strata with --vram-reserve-mib {reserve} or more so that Holo fits")
 
 
-def check_bridge(config: Config, firefox: Path | None = None, version: int | None = None) -> Iterator[Finding]:
-    """Check the browser bridge (CR9): is Firefox there and new enough? ``firefox`` and ``version`` are for tests."""
+def _infer_browser_kind(path: Path) -> ConcreteBrowser:
+    name = path.name.casefold()
+    if "msedge" in name or "edge" in name:
+        return "edge"
+    if "chrome" in name:
+        return "chrome"
+    return "firefox"
+
+
+def check_bridge(
+    config: Config,
+    firefox: Path | None = None,
+    version: int | None = None,
+    *,
+    kind: ConcreteBrowser | None = None,
+) -> Iterator[Finding]:
+    """Check the browser bridge (CR9, CR16): is the selected browser installed and new enough?
+
+    ``firefox``, ``version`` and ``kind`` are injectable for tests.
+    """
     if config.browser_bridge == "off":
         yield Finding("ok", "Browser bridge", "off; web steps use the browser through UI Automation")
         return
-    firefox = firefox or find_firefox()
-    if firefox is None:
-        yield Finding("problem", "Browser bridge", "Firefox is not installed; install it or set browser_bridge = off")
-        return
-    version = firefox_version(firefox) if version is None else version
-    if version < MIN_FIREFOX:
-        yield Finding("problem", "Browser bridge", f"Firefox {version or '?'} is older than {MIN_FIREFOX}; update it")
-    elif version > TESTED_FIREFOX:
-        yield Finding("note", "Browser bridge", f"Firefox {version} is newer than the tested {TESTED_FIREFOX}")
+    resolved_kind: ConcreteBrowser
+    browser_path: Path | None
+    if firefox is not None:
+        resolved_kind = kind or _infer_browser_kind(firefox)
+        browser_path = firefox
     else:
-        yield Finding("ok", "Browser bridge", f"Firefox {version}; asks before it starts its own profile")
+        found = resolve_browser(config.bridge_browser)
+        if found is None:
+            if config.bridge_browser == "auto":
+                message = (
+                    "No supported browser (Firefox, Edge or Chrome) is installed; "
+                    "install one or set browser_bridge = off"
+                )
+            else:
+                label = BROWSER_NAMES[config.bridge_browser]
+                message = f"{label} is not installed; install it or set browser_bridge = off"
+            yield Finding("problem", "Browser bridge", message)
+            return
+        resolved_kind, browser_path = found
+    label = BROWSER_NAMES[resolved_kind]
+    min_ver = MIN_FIREFOX if resolved_kind == "firefox" else MIN_CHROMIUM
+    tested_ver = TESTED_FIREFOX if resolved_kind == "firefox" else TESTED_CHROMIUM
+    version = browser_version(resolved_kind, browser_path) if version is None else version
+    if version < min_ver:
+        yield Finding("problem", "Browser bridge", f"{label} {version or '?'} is older than {min_ver}; update it")
+    elif version > tested_ver:
+        yield Finding("note", "Browser bridge", f"{label} {version} is newer than the tested {tested_ver}")
+    else:
+        yield Finding("ok", "Browser bridge", f"{label} {version}; asks before it starts its own profile")
+
+
+def check_settings(config: Config, marker: Path = SETUP_DONE_PATH) -> Iterator[Finding]:
+    """Report active theme, bar size, talk key, speech speed, and first-run setup status (CR19)."""
+    setup_state = "done" if marker.exists() else "pending (runs on next start)"
+    yield Finding(
+        "ok",
+        "Settings",
+        f"theme {config.theme}, bar {config.bar_size}, talk key {config.talk_key.title()}, "
+        f"speed {config.speech_speed:g}x; first-run setup {setup_state}",
+    )
+
+
+def check_background(
+    config: Config, learned_store: background.ForegroundControlStore | None = None
+) -> Iterator[Finding]:
+    """Report CR17 background mode setting and learned foreground-only controls."""
+    store = learned_store or background.ForegroundControlStore()
+    learned = store.count()
+    extra = f"; {learned} learned foreground-only control(s)" if learned else ""
+    state = (
+        f"when-possible (UIA patterns run in background{extra})"
+        if config.background == "when-possible"
+        else f"off (say 'in the background, ...' or set background = \"when-possible\"{extra})"
+    )
+    yield Finding("ok", "Background mode", state)
+
+
+def check_experience(config: Config, store: ExperienceStore | None = None) -> Iterator[Finding]:
+    """Report learning from tasks that worked (CR18): whether it is on, what is kept, and whether it can verify."""
+    if not config.experience:
+        yield Finding("ok", "Learning from tasks", "off (set experience = true to repeat tasks that worked)")
+        return
+    if not config.use_decision_model:
+        # Without a decision model (d1-2B, or the brain sorting in its place) there is no finish check, so no task can
+        # be verified and nothing is learnt.
+        yield Finding(
+            "note",
+            "Learning from tasks",
+            "nothing is learnt: it needs the finish check of the decision model (use_decision_model = true)",
+        )
+        return
+    worked, failed = (store or ExperienceStore(EXPERIENCE_PATH, config.experience_days)).counts()
+    yield Finding(
+        "ok",
+        "Learning from tasks",
+        f"on; {worked} way(s) that worked and {failed} that did not, each kept {config.experience_days} days after "
+        "its last use",
+    )
+
+
+def check_notifications(config: Config, source: notifications.NotificationSource | None = None) -> Iterator[Finding]:
+    """Report Windows notification mode and listener permission status (CR24); ``source`` is for tests."""
+    if config.notifications == "off":
+        yield Finding("ok", "Notifications", 'off (set notifications = "on-request" or "watch" to read them)')
+        return
+    probe_source = source or notifications.default_source()
+    try:
+        access = probe_source.status()
+    finally:
+        if source is None:
+            close = getattr(probe_source, "close", None)
+            if close is not None:
+                close()
+    if access == "allowed":
+        yield Finding(
+            "ok",
+            "Notifications",
+            f"{config.notifications}; using {probe_source.source_name}",
+        )
+    elif access == "unspecified":
+        yield Finding(
+            "note",
+            "Notifications",
+            f"{config.notifications}; Windows will ask permission once on first read "
+            "(falls back to UI Automation on visible toasts if declined)",
+        )
+    else:
+        yield Finding(
+            "note",
+            "Notifications",
+            f"{config.notifications}; UserNotificationListener is {access}, "
+            "falling back to UI Automation on visible toasts",
+        )
+
+
+def check_mcp(config: Config, ask_status: Callable[[], dict[str, object]] | None = None) -> Iterator[Finding]:
+    """Report whether coding agents can use OpenSkyDive through ``openskydive mcp`` (CR11).
+
+    ``ask_status`` asks the running app over its pipe; by default the real pipe of this user is asked, once.
+    """
+    if not config.mcp_agents:
+        yield Finding("ok", "Coding agents", "off (set mcp_agents = true to let agents use OpenSkyDive)")
+        return
+    pictures = "pictures allowed after you agree" if config.mcp_pictures else "no pictures"
+    reply = (ask_status or _ask_app_status)()
+    text = str(reply.get("text", ""))
+    if reply.get("ok") is True:
+        yield Finding("ok", "Coding agents", f"the app answers on its pipe; {pictures}")
+    elif text == NOT_RUNNING:
+        yield Finding(
+            "note", "Coding agents", f"OpenSkyDive is not running; start it before an agent uses it; {pictures}"
+        )
+    else:
+        yield Finding("problem", "Coding agents", text or "the app's pipe did not answer")
+
+
+def check_coding_agents(
+    config: Config,
+    *,
+    find_exe: Callable[[agents_voice.AgentId], Path | None] = agents_voice.find_agent_exe,
+    runner: agents_voice.AgentRunner | None = None,
+) -> Iterator[Finding]:
+    """Report listed coding-agent projects and verify installed agent CLIs via ``--help`` (CR26)."""
+    if not config.agent_projects:
+        yield Finding("note", "Coding agent projects", "none listed; add folders under [agent_projects] in Settings")
+    else:
+        for name, proj in config.agent_projects.items():
+            mode = "write allowed" if proj.agent_write else "read-only"
+            try:
+                resolved = agents_voice.resolve_project_path(proj.path)
+            except agents_voice.AgentPathError as exc:
+                yield Finding("problem", "Coding agent projects", f"{name} ({mode}): {exc}")
+            else:
+                yield Finding("ok", "Coding agent projects", f"{name} ({mode}): {resolved}")
+    probe_runner = runner or agents_voice.SubprocessAgentRunner()
+    for agent_id in agents_voice.SUPPORTED_AGENTS:
+        exe = find_exe(agent_id)
+        if exe is None:
+            yield Finding("note", f"Coding agent {agent_id}", f"{agents_voice.AGENT_TITLES[agent_id]} not installed")
+            continue
+        report = agents_voice.probe_flags(agent_id, exe, probe_runner)
+        if report.ok:
+            yield Finding("ok", f"Coding agent {agent_id}", f"{exe.name} supports required read-only flags")
+        else:
+            missing = ", ".join(report.missing)
+            yield Finding(
+                "problem",
+                f"Coding agent {agent_id}",
+                f"{exe.name} is missing required flag(s): {missing}",
+            )
+
+
+def _ask_app_status() -> dict[str, object]:
+    """Ask the running app for its status over the pipe, as ``openskydive mcp`` would."""
+    request = {"session": "0" * 32, "client": "doctor", "tool": "status", "args": {}}
+    return ask_app(pipes.connect, request)
 
 
 def run_checks(config: Config) -> int:
@@ -198,13 +478,24 @@ def run_checks(config: Config) -> int:
         check_models,
         check_gpu,
         lambda: check_audio(config),
+        lambda: check_voice(config),
+        lambda: check_settings(config),
+        lambda: check_background(config),
+        lambda: check_experience(config),
         check_screens,
         lambda: check_guard(config),
         check_rights,
+        check_prompts,
+        check_capture,
+        check_ocr,
+        check_office,
+        lambda: check_notifications(config),
         lambda: check_helpers(config),
         lambda: check_brain(config),
         lambda: check_lineup(config),
         lambda: check_bridge(config),
+        lambda: check_mcp(config),
+        lambda: check_coding_agents(config),
     )
     problems = 0
     for check in checks:

@@ -32,9 +32,17 @@ _TIPS: dict[str, str] = {
     "systemsettings.exe": (
         "The list on the left holds the sections. Anything else: write into the search field, then press enter."
     ),
-    "winword.exe": "Save: press ctrl+s. Go to the end: press ctrl+end. Bold: press ctrl+b.",
-    "excel.exe": "Go to a cell: write its name, such as B7, into the Name Box and press enter. Save: press ctrl+s.",
-    "powerpnt.exe": "New slide: press ctrl+m. Start the show: press f5. Save: press ctrl+s.",
+    "winword.exe": (
+        "Prefer office(...) for find_replace, style and page_numbers. Fallback: save ctrl+s, end ctrl+end, bold ctrl+b."
+    ),
+    "excel.exe": (
+        "Prefer office(...) for sort, filter, freeze, format_cells, formula, chart, delete_rows and delete_sheet. "
+        "Fallback: write cell name into the Name Box and press enter, save ctrl+s."
+    ),
+    "powerpnt.exe": (
+        "Prefer office(...) for add_slide, paste_chart and delete_slide. "
+        "Fallback: new slide ctrl+m, start show f5, save ctrl+s."
+    ),
     "outlook.exe": "New mail: press ctrl+n. Search: press ctrl+e.",
     "olk.exe": "New mail: press ctrl+n.",
     "code.exe": (

@@ -6,14 +6,20 @@ it and the user's own words; the planner's description of what it is doing is ne
 
 from __future__ import annotations
 
+import math
 import re
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from urllib.parse import urlsplit
 
 from openskydive import language
+from openskydive import office as office_mod
+from openskydive.geometry import Point
 from openskydive.keys import Chord
-from openskydive.state import Element, Window, clean, words
+from openskydive.ocr import FUZZY_MIN_WORD_LEN, text_contains, word_matches
+from openskydive.pages import BROWSERS
+from openskydive.state import Element, Window, clean, secret_name, words
 
 
 class Tier(IntEnum):
@@ -35,6 +41,9 @@ class Verdict:
     question: str = ""
     # When set, a yes also covers later actions of the same kind in the same window during this task.
     grant: tuple[object, ...] | None = None
+    # The action may destroy data or cannot be undone (deleting, replacing, running commands). Such questions still
+    # ask while the user has paused confirmations (openskydive.waiver); strict ones always do.
+    lasting: bool = False
 
 
 RUN = Verdict(Tier.RUN)
@@ -166,15 +175,86 @@ _SAVING = (
 )  # fmt: skip
 # Words that show that the user wants a mail; "mail" is understood in most of the languages that the app hears.
 _MAIL_WORDS = frozenset("mail mails email emails gmail draft courriel correo posta".split())
-_SECRET_MEMORY_RE = re.compile(r"\b(?:password|passcode|pin|api[_\s-]?key|secret|token|ssn|cvv)\b", re.I)
+_SECRET_MEMORY_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|pin|api[_\s-]?key|security\s+key|secret|token|ssn|cvv)\b", re.I
+)
+# The same in the other languages ("mot de passe", "mdp"), as words without accents, so that "Clé API" and "cle api"
+# both match (CR18 review: a French request with a password was kept in plain text).
+_SECRET_PARTS = tuple(" ".join(re.findall(r"\w+", language.fold(part))) for part in language.secret_parts())
+
+# --- closing and quitting (CR22) ---
+# How editors mark unsaved work in a title: "*Untitled - Notepad", "Report.txt* - Notepad++", "● main.py - Visual
+# Studio Code", "Plan - Unsaved". French and other marks come from the language packs.
+_UNSAVED_MARKS = re.compile(r"^\s*\*|\*\s|\*$|●|\bunsaved\b|\bnot saved\b|[(\[]modified[)\]]|[-–—]\s*modified\b", re.I)
+_UNSAVED_PARTS = language.unsaved_marks()
+# What Windows calls the X of a window, casefolded as words() does it ("Schließen" becomes "schliessen").
+_CLOSE_NAMES = frozenset(
+    {"close", "close window", "fermer", "fermer la fenêtre", "schliessen", "cerrar", "chiudi", "sluiten", "fechar",
+     "zamknij"}
+)  # fmt: skip
+_QUIT_WORDS = frozenset({"exit", "quit"}) | language.quit_words()
+# Menu items that close the window they belong to, such as Notepad's and Firefox's "Close window" (Ctrl+Shift+W).
+_CLOSE_WINDOW_ITEMS = frozenset({"close window", "close the window", "fermer la fenêtre"})
+# "Exit full screen", "Exit reader mode": these leave a mode and do not end the app.
+_LEAVES_A_MODE = frozenset(
+    "full fullscreen screen reader mode focus presentation immersive kiosk picture plein écran".split()
+)
+# Signs drawn for an X: multiplication sign, multiplication X, heavy multiplication X, cross product.
+_X_SIGNS = "\u00d7\u2715\u2716\u2a2f"
+# Words for the X of a window in a description of a spot: its localized names, the letter and the signs drawn for it.
+_CLOSE_SIGNS = (
+    frozenset(w for name in _CLOSE_NAMES for w in name.split()) - {"window", "la", "fenêtre"}
+    | {"x", "cross"}
+    | frozenset(_X_SIGNS)
+)
+# What may stand between a closing word and a mode it leaves: "exit the full screen", "quitter le plein écran".
+_ARTICLES = frozenset("the a an this that le la les l".split())
+# What may stand between a closing word and a tab it closes: "the X of the second tab", "close button on this tab".
+_ON_A_TAB = _ARTICLES | frozenset("button icon sign symbol of on in for de du first second third last current".split())
+_TABS = frozenset({"tab", "tabs", "onglet", "onglets"})
+_CLOSING_CHORDS = frozenset({"alt+f4", "ctrl+q", "ctrl+shift+w"})
+# How far a window's own X reaches from its top right corner at 100% scale: one caption button (46 px) with a margin,
+# and a title bar that also holds tabs. Scaled by the monitor's factor.
+_CORNER_W_PX, _CORNER_H_PX = 64, 56
+# Where Ctrl+T opens a new tab. Elsewhere it means something else: a table in Excel, a hanging indent in Word.
+_OPENS_TABS = BROWSERS | {"explorer.exe", "windowsterminal.exe", "wt.exe"}
 
 
 def _kind_of_word(name: str) -> Tier | None:
     folded = name.casefold().replace("’", "'")
+    spaced = re.sub(r"[-_]+", " ", folded)
     found = words(folded)
-    if found & _SENDING_WORDS or any(p in folded for p in _SENDING_PARTS):
+    if found & _SENDING_WORDS or any(p in folded or p in spaced for p in _SENDING_PARTS):
         return Tier.ASK_STRICT
-    if found & _DESTROYING_WORDS or any(p in folded for p in _DESTROYING_PARTS):
+    if found & _DESTROYING_WORDS or any(p in folded or p in spaced for p in _DESTROYING_PARTS):
+        return Tier.ASK
+    return None
+
+
+def _kind_of_ocr(name: str, ocr_line: str = "") -> Tier | None:
+    """Evaluate exact and fuzzy risk words/phrases on an OCR target and its containing line phrase."""
+    exact_tiers = (_kind_of_word(name), _kind_of_word(ocr_line) if ocr_line else None)
+    if Tier.ASK_STRICT in exact_tiers:
+        return Tier.ASK_STRICT
+    if Tier.ASK in exact_tiers:
+        return Tier.ASK
+    texts = [t for t in (name, ocr_line) if t]
+    long_tokens = [
+        tok for text in texts for tok in words(language.fold(text).replace("’", "'")) if len(tok) >= FUZZY_MIN_WORD_LEN
+    ]
+    if any(
+        abs(len(tok) - len(risk)) <= 1 and word_matches(risk, tok, allow_fuzzy=True)
+        for tok in long_tokens
+        for risk in _SENDING_WORDS
+    ) or any(text_contains(text, part, allow_fuzzy=True) for text in texts for part in _SENDING_PARTS if " " in part):
+        return Tier.ASK_STRICT
+    if any(
+        abs(len(tok) - len(risk)) <= 1 and word_matches(risk, tok, allow_fuzzy=True)
+        for tok in long_tokens
+        for risk in _DESTROYING_WORDS
+    ) or any(
+        text_contains(text, part, allow_fuzzy=True) for text in texts for part in _DESTROYING_PARTS if " " in part
+    ):
         return Tier.ASK
     return None
 
@@ -187,9 +267,213 @@ def without_risky_words(text: str) -> str:
     return " ".join(part for part in text.split() if _kind_of_word(part) is None)
 
 
+# Targets allowed for unattended watch-and-act clicks in outward apps (browsers, mail, chat) (CR23).
+WATCH_SAFE_OUTWARD = frozenset(
+    {
+        "skip",
+        "skip ad",
+        "skip ads",
+        "skip intro",
+        "skip recap",
+        "dismiss",
+        "not now",
+        "no thanks",
+        "got it",
+        "next",
+        "load more",
+        "show more",
+        "see more",
+        "continue",
+        "passer",
+        "passer l'annonce",
+        "ignorer",
+        "plus tard",
+        "non merci",
+        "suivant",
+        "charger plus",
+        "afficher plus",
+        "voir plus",
+        "continuer",
+    }
+)
+# Additional approval/consent words disallowed in watch-and-act even when named by the user (CR23).
+_WATCH_RISKY_WORDS = frozenset(
+    {
+        "approve",
+        "reject",
+        "deny",
+        "yes",
+        "ok",
+        "approuver",
+        "approuve",
+        "refuser",
+        "refuse",
+        "rejeter",
+        "rejete",
+        "oui",
+    }
+)
+# Multi-word/apostrophe consent phrases where words() splits tokens (e.g. "d'accord" -> {"d", "accord"}).
+_WATCH_RISKY_PARTS = ("d'accord", "d accord")
+# Chords too disruptive to hold unnamed even inside SIMPLE_APPS (CR23).
+_SIMPLE_HOLD_DISRUPTIVE = frozenset({"ctrl+w", "ctrl+x", "win"})
+
+
+def _is_close_app_name(named: set[str], window: Window) -> bool:
+    """Return whether ``named`` pairs a close word with the app's own name from ``window``."""
+    program = window.exe.casefold().removesuffix(".exe")
+    app_name = words(re.split(r"\s[-–—]\s", window.title)[-1]) | {program}
+    rest = named - _CLOSE_SIGNS
+    return bool(named & _CLOSE_SIGNS) and bool(rest) and rest <= app_name
+
+
+def is_safe_watch_target(target: str, *, outward: bool = False, window: Window | None = None) -> tuple[bool, str]:
+    """Return whether ``target`` is permitted as an unattended watch-and-act click target (CR23).
+
+    Blocks sending, consent/approval, deleting, closing/quitting, and hyphenated risk phrases even when the user
+    named the control. Inside outward apps (browsers, mail, chat), only explicit allow-listed safe buttons qualify.
+    When ``window`` is supplied, ``Close <app>`` targets matching that window are rejected up front.
+    """
+    cleaned = " ".join(target.strip().strip("\"'“”‘’").casefold().replace("’", "'").split())
+    if not cleaned:
+        return False, "watch-and-act needs a control name"
+    if _kind_of_word(cleaned) is not None:
+        return False, f'I only click ordinary controls automatically, not "{clean(target, 60)}"'
+    folded = language.fold(cleaned)
+    found = words(folded)
+    if found & _WATCH_RISKY_WORDS or any(re.search(rf"\b{re.escape(part)}\b", folded) for part in _WATCH_RISKY_PARTS):
+        return False, f'I only click ordinary controls automatically, not "{clean(target, 60)}"'
+    plain = re.sub(r"\s*\(.*?\)|\.\.\.$|…$", "", cleaned).strip()
+    plain_words = words(plain)
+    if plain_words & _QUIT_WORDS or plain in (_CLOSE_NAMES | _CLOSE_WINDOW_ITEMS):
+        return False, f'I do not close or quit windows automatically ("{clean(target, 60)}")'
+    if window is not None and _is_close_app_name(plain_words, window):
+        return False, f'I do not close or quit windows automatically ("{clean(target, 60)}")'
+    if outward and language.fold(plain) not in WATCH_SAFE_OUTWARD:
+        return (
+            False,
+            f'in a browser, mail or chat app I only auto-click known safe buttons, not "{clean(target, 60)}"',
+        )
+    return True, ""
+
+
+def is_ordinary_action(
+    verdict: Verdict,
+    action: str = "click",
+    *,
+    element: Element | None = None,
+    window: Window | None = None,
+) -> tuple[bool, str]:
+    """Return whether ``verdict`` qualifies as an ordinary unattended watch-and-act step (CR23).
+
+    Only ``Tier.RUN`` clicks that are not closing/quitting actions qualify; any ``ASK``, ``ASK_STRICT``, ``REFUSE``,
+    or ``lasting=True`` verdict is rejected.
+    """
+    if action != "click":
+        return False, "watch-and-act only supports ordinary clicks (no sending, deleting or typing)"
+    if verdict.tier is not Tier.RUN or verdict.lasting:
+        return False, verdict.why or "only ordinary allowed clicks run unattended"
+    if (
+        element is not None
+        and window is not None
+        and (_is_window_close(element, window) or _is_close_window_item(element) or _is_quit_item(element, window))
+    ):
+        return False, "watch-and-act never closes or quits a window"
+    return True, ""
+
+
+def is_secret_field(element: Element) -> bool:
+    """Return whether a UIA field may accept an owner-entered password, PIN, key, or token (CR21)."""
+    return (
+        not element.ocr
+        and element.type in {"Edit", "Document", "ComboBox", "Spinner"}
+        and (element.password or secret_name(element.name))
+    )
+
+
 def holds_secret(text: str) -> bool:
-    """Return whether ``text`` seems to contain a password, a key or a card number, which is never stored."""
-    return _looks_like_card(text) or bool(_SECRET_MEMORY_RE.search(text))
+    """Return whether ``text`` seems to contain a password, a key or a card number, which is never stored.
+
+    The words that mark a secret are English ones and the phrases of the language packs ("mot de passe").
+    """
+    if _looks_like_card(text) or _SECRET_MEMORY_RE.search(text):
+        return True
+    said = f" {' '.join(re.findall(r'\w+', language.fold(text).casefold()))} "
+    return any(f" {part} " in said for part in _SECRET_PARTS)
+
+
+def shows_unsaved_work(title: str) -> bool:
+    """Return whether a window title marks unsaved work, as many editors do with "*" or "●" (CR22)."""
+    folded = title.casefold()
+    return bool(_UNSAVED_MARKS.search(title)) or any(mark in folded for mark in _UNSAVED_PARTS)
+
+
+def _is_window_close(element: Element, window: Window) -> bool:
+    """Return whether ``element`` is the X of ``window`` itself: a close button at its top right corner.
+
+    The close buttons of tabs lie further left, and those of dialogs are in a pop-up; closing those is not closing the
+    window, so they do not count (CR22).
+    """
+    if element.type != "Button" or element.in_popup:
+        return False
+    if re.sub(r"\s*\(.*?\)$", "", element.name.casefold()).strip() not in _CLOSE_NAMES:
+        return False
+    box, frame = element.rect, window.rect
+    return abs(frame.right - box.right) <= max(16, box.width) and abs(box.top - frame.top) <= max(16, 2 * box.height)
+
+
+def _item_name(element: Element) -> str:
+    """Return the name of a menu item or button without its shortcut, as in "Exit\\tAlt+F4" or "Close (Ctrl+W)"."""
+    return re.sub(r"\s*\(.*?\)$|\t.*$", "", element.name)
+
+
+def _is_quit_item(element: Element, window: Window) -> bool:
+    """Return whether ``element`` is a menu item or button that ends the whole app.
+
+    Examples: "Exit", "Quit Firefox", "Close Microsoft Edge". Besides the quit word, a name may only hold the app's own
+    name, which the title or the program shows. "Exit full screen" or a page's "Exit tour" button leave something else.
+    A close word counts only together with the app's name, taken from the last part of the title: "Close" alone
+    usually closes a document or a panel.
+    """
+    if element.type not in {"MenuItem", "Button", "SplitButton"}:
+        return False
+    named = words(_item_name(element))
+    program = window.exe.casefold().removesuffix(".exe")
+    if named & _QUIT_WORDS:
+        rest = named - _QUIT_WORDS
+        return not rest & _LEAVES_A_MODE and rest <= words(window.title) | {program}
+    return _is_close_app_name(named, window)
+
+
+def _is_close_window_item(element: Element) -> bool:
+    """Return whether ``element`` is a menu item that closes its window, such as "Close window" in Notepad."""
+    return element.type == "MenuItem" and " ".join(_item_name(element).casefold().split()) in _CLOSE_WINDOW_ITEMS
+
+
+def _described_closing(what: str) -> str:
+    """Return ``quit`` or ``close`` when a description of a spot means quitting or closing the window, else ``""``.
+
+    The description comes from the planner, so it only ever adds a question. A closing word that leaves a mode ("exit
+    full screen", "quitter le plein écran") or closes a tab ("close tab", "the X of the second tab") does not count;
+    other words around it, such as "the X at the top right of the screen", do not cancel it.
+    """
+    tokens = re.findall(rf"\w+|[{_X_SIGNS}]", what.casefold())
+    found = ""
+    for index, token in enumerate(tokens):
+        kind = "quit" if token in _QUIT_WORDS else "close" if token in _CLOSE_SIGNS else ""
+        rest = tokens[index + 1 :]
+        leaves_a_mode = next((t for t in rest if t not in _ARTICLES), "") in _LEAVES_A_MODE
+        closes_a_tab = next((t for t in rest if t not in _ON_A_TAB), "") in _TABS
+        if kind and not leaves_a_mode and not closes_a_tab:
+            found = "quit" if "quit" in {kind, found} else kind
+    return found
+
+
+def _at_window_x(point: Point, window: Window, scale: float) -> bool:
+    """Return whether ``point`` lies where ``window`` has its own X: its top right corner, on any scale."""
+    frame = window.rect
+    near_right = frame.right - _CORNER_W_PX * scale <= point.x <= frame.right
+    return near_right and frame.top <= point.y <= frame.top + _CORNER_H_PX * scale
 
 
 def _looks_like_card(text: str) -> bool:
@@ -204,13 +488,20 @@ def _looks_like_card(text: str) -> bool:
 class Policy:
     """The rules for one task, given what the user said."""
 
-    def __init__(self, user_words: str, blocked_titles: tuple[str, ...] = DEFAULT_BLOCKED_TITLES) -> None:
+    def __init__(
+        self, user_words: str, blocked_titles: tuple[str, ...] = DEFAULT_BLOCKED_TITLES, *, origin: str = ""
+    ) -> None:
         """Create the rules.
 
         Args:
             user_words: Everything the user said or typed for this task. Never include model or screen text.
             blocked_titles: Words that mark windows which must not be operated.
+            origin: Who asked for the actions: ``""`` for the user, ``"mcp:<client>"`` for an agent (CR11). For an
+                agent, ``user_words`` is ignored: nothing it sends is the user's own words.
         """
+        self.origin = origin
+        if origin:
+            user_words = ""
         self._said = words(user_words)
         self._said_text = user_words.casefold()
         self._blocked = frozenset(w.casefold() for w in blocked_titles)
@@ -219,6 +510,16 @@ class Policy:
         self._addresses: frozenset[str] = frozenset()
         # Exact texts that the user agreed to type for this task, such as the mapped cells of a sheet (CR4).
         self._texts: set[str] = set()
+
+    @classmethod
+    def for_agent(cls, client: str, blocked_titles: tuple[str, ...] = DEFAULT_BLOCKED_TITLES) -> Policy:
+        """Return the rules for the actions of another agent over MCP (CR11).
+
+        Everything it sends counts as not the user's own words, like text from a web page: what it types into an app
+        that can send, the addresses it opens and the helpers it names are strict questions, answered only by a
+        physical yes at the bar.
+        """
+        return cls("", blocked_titles, origin=f"mcp:{client}")
 
     def grant(self, verdict: Verdict) -> None:
         """Remember that the user approved this kind of action for the rest of the task."""
@@ -287,19 +588,59 @@ class Policy:
         """Return whether ``window`` must never be operated or visually exposed to vision models."""
         return self._refusal(window) is not None
 
+    def is_blocked_title(self, title: str) -> bool:
+        """Return whether ``title`` matches any configured blocked banking or payment word."""
+        return bool(words(title) & self._blocked)
+
     def _ask(
-        self, tier: Tier, why: str, action: str, window: Window, grant: tuple[object, ...] | None = None
+        self,
+        tier: Tier,
+        why: str,
+        action: str,
+        window: Window,
+        grant: tuple[object, ...] | None = None,
+        *,
+        lasting: bool = False,
     ) -> Verdict:
         if grant and grant in self._grants:
             return RUN
-        return Verdict(tier, why, f'{action} in "{clean(window.title)}"?', grant)
+        return Verdict(tier, why, f'{action} in "{clean(window.title)}"?', grant, lasting)
+
+    def _closing(self, verdict: Verdict, window: Window, action: str) -> Verdict:
+        """Make closing ``window`` or quitting its app ask, where that can lose something (CR22).
+
+        A title that shows unsaved work makes it a lasting question, which a pause of confirmations never skips. In an
+        app that can send, quitting asks too: it may end a message being written. A question that already asks more
+        strictly stays as it is, and a refusal stays a refusal.
+        """
+        if verdict.tier is Tier.REFUSE:
+            return verdict
+        unsaved = shows_unsaved_work(window.title)
+        if not unsaved and window.exe.casefold() not in OUTWARD:
+            return verdict
+        why = "the window shows unsaved work" if unsaved else "this closes the whole app"
+        if verdict.tier is Tier.RUN:
+            return Verdict(Tier.ASK, why, f'{action} in "{clean(window.title)}"?', lasting=unsaved)
+        if unsaved and not verdict.lasting:
+            return replace(verdict, why=why, lasting=True)
+        return verdict
 
     def click(self, element: Element | None, window: Window, kind: str = "left", *, picked: bool = False) -> Verdict:
         """Judge a click on ``element``, the control really found at the target; ``None`` if Windows reports none.
 
         ``picked`` means that the user chose this very control by its number or full name. That answers the question
-        what an unknown button is, but buttons that send or delete still ask.
+        what an unknown button is, but buttons that send or delete still ask. The X of a window with unsaved work, its
+        "Close window" menu item, and quitting an app that can send, ask as well (CR22).
         """
+        verdict = self._click(element, window, kind, picked=picked)
+        if element is None or kind == "right":
+            return verdict
+        closes = _is_window_close(element, window) or _is_close_window_item(element)
+        if closes or _is_quit_item(element, window):
+            return self._closing(verdict, window, f'Click "{clean(element.name)}"')
+        return verdict
+
+    def _click(self, element: Element | None, window: Window, kind: str, *, picked: bool) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
         exe = window.exe.casefold()
@@ -312,39 +653,61 @@ class Policy:
             return self._ask(
                 Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK, "nothing says what this does", where, window
             )
-        if element.type in {"Edit", "Document"}:
+        if element.type in {"Edit", "Document"} and not element.ocr:
             return RUN
         name = clean(element.name)
         action = f'{"Double-click" if kind == "double" else "Click"} "{name}"'
         # Long names of rows and links are content (a mail subject that says "delete"), not what the click does.
-        is_content = element.type in _SELECTING and len(words(name)) > 3
-        if not is_content and (tier := _kind_of_word(name)):
+        # OCR targets have no control type, so they are always judged by their words (CR15).
+        is_content = not element.ocr and element.type in _SELECTING and len(words(name)) > 3
+        tier = _kind_of_ocr(name, element.ocr_line) if element.ocr else (None if is_content else _kind_of_word(name))
+        if tier is not None:
             why = "this can send something out" if tier is Tier.ASK_STRICT else "this may not be undone"
-            return self._ask(tier, why, action, window)
+            return self._ask(tier, why, action, window, lasting=tier is Tier.ASK)
         if kind == "double" and (_PROGRAMS.search(name) or (exe == "explorer.exe" and not _DOCUMENTS.search(name))):
             if _PROGRAMS.search(name) or not self.user_named(name):
-                return self._ask(Tier.ASK, "this may start a program", action, window)
+                # A started program can do anything, deleting included.
+                return self._ask(Tier.ASK, "this may start a program", action, window, lasting=True)
             return RUN
         plain = re.sub(r"\s*\(.*?\)|\.\.\.$|…$", "", name.casefold()).strip()
-        known = element.type in _SELECTING or plain in SAFE_NAMES or exe in SIMPLE_APPS
-        if known or picked or self.user_named(name):
+        known = (not element.ocr and element.type in _SELECTING) or plain in SAFE_NAMES or exe in SIMPLE_APPS
+        # Only the user can pick a control; for another agent's actions (CR11) a pick would be its own words.
+        if known or (picked and not self.origin) or self.user_named(name):
             return RUN
         if exe in OUTWARD:
             return self._ask(Tier.ASK_STRICT, "I do not know this button", action, window)
-        return self._ask(Tier.ASK, "I do not know this button", action, window, ("click", window.hwnd, element.type))
+        grant = None if element.ocr else ("click", window.hwnd, element.type)
+        return self._ask(Tier.ASK, "I do not know this button", action, window, grant)
 
-    def click_by_sight(self, what: str, element: Element | None, window: Window) -> Verdict:
+    def click_by_sight(
+        self, what: str, element: Element | None, window: Window, *, at: Point | None = None, scale: float = 1.0
+    ) -> Verdict:
         """Judge a click on a spot that the vision model found for ``what``.
 
-        ``element`` is what Windows reports at that spot. When it is a real control, the rules for clicks apply. A bare
-        picture or page says nothing about what a click does; then only the user's own description counts.
+        ``element`` is what Windows reports at that spot ``at``, on a monitor of ``scale``. When it is a real control,
+        the rules for clicks apply. A bare picture or page says nothing about what a click does; then only the user's
+        own description counts. Closing is judged as such (CR22) when the spot is where the window has its own X and
+        Windows names nothing there, whatever the description says, and when the description says quitting, or
+        closing a window whose title shows unsaved work. A "close" spot elsewhere in a browser is usually part of the
+        page, such as a banner, so it does not count as quitting.
         """
+        verdict = self._click_by_sight(what, element, window)
+        action = f'Click "{clean(what)}"'
+        unnamed = element is None or element.type in _SURFACES or not element.name.strip()
+        if unnamed and at is not None and _at_window_x(at, window, scale):
+            return self._closing(verdict, window, action)
+        closing = _described_closing(what)
+        if closing == "quit" or (closing == "close" and shows_unsaved_work(window.title)):
+            return self._closing(verdict, window, action)
+        return verdict
+
+    def _click_by_sight(self, what: str, element: Element | None, window: Window) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
         strict = Tier.ASK_STRICT if window.exe.casefold() in OUTWARD else Tier.ASK
         action = f'Click "{clean(what)}"'
         if tier := _kind_of_word(what):
-            return self._ask(max(tier, strict), "this can have lasting effects", action, window)
+            return self._ask(max(tier, strict), "this can have lasting effects", action, window, lasting=True)
         if element is not None and element.type not in _SURFACES and element.name.strip():
             return self.click(element, window)
         described = words(what) - _FILLER - _SURROUNDINGS - words(window.title)
@@ -352,12 +715,50 @@ class Policy:
             return RUN
         return self._ask(strict, "nothing says what this spot does", action, window)
 
-    def write(self, element: Element, window: Window, text: str, mode: str) -> Verdict:
+    def ask_secret(self, element: Element, window: Window, *, enabled: bool, address: str = "") -> Verdict:
+        """Judge one owner-only secret entry, without receiving or judging the secret itself.
+
+        Args:
+            element: The candidate password, PIN, key, or token field.
+            window: The real window containing it.
+            enabled: Whether the owner opted into CR21 in Settings.
+            address: The browser's real current address, which must name the host the owner named in this task.
+        """
+        if not enabled:
+            return Verdict(Tier.REFUSE, "the secret box is off in Settings")
+        if self.origin:
+            return Verdict(Tier.REFUSE, "only the person at the computer can enter a secret")
+        if refusal := self._refusal(window):
+            return refusal
+        if not is_secret_field(element):
+            return Verdict(Tier.REFUSE, "that is not a password, PIN, key or token field")
+        if window.exe.casefold() in BROWSERS and not self._owner_named_host(address):
+            return Verdict(Tier.REFUSE, "this sign-in address was not named in your request")
+        return RUN
+
+    def _owner_named_host(self, address: str) -> bool:
+        """Return whether a clean HTTP(S) address has exactly the host the owner said, not a look-alike host."""
+        try:
+            parts = urlsplit(address)
+            host = (parts.hostname or "").rstrip(".").casefold().removeprefix("www.")
+        except ValueError:
+            return False
+        return (
+            parts.scheme in {"http", "https"}
+            and bool(host)
+            and not parts.username
+            and not parts.password
+            and (host in self._said_text or bool(words(host)) and words(host) <= self._said)
+        )
+
+    def write(
+        self, element: Element, window: Window, text: str, mode: str, *, after_ocr_password: bool = False
+    ) -> Verdict:
         """Judge putting ``text`` into ``element``."""
         if refusal := self._refusal(window):
             return refusal
-        if element.password:
-            return Verdict(Tier.REFUSE, "I do not type into password fields")
+        if is_secret_field(element) or after_ocr_password:
+            return Verdict(Tier.REFUSE, "I do not type directly into password, PIN, key or token fields")
         exe = window.exe.casefold()
         shown = f'Type "{clean(text, 400)}"'
         approved = " ".join(text.split()) in self._texts
@@ -366,25 +767,40 @@ class Policy:
                 Tier.ASK_STRICT, "these are not your exact words, and this app can send them", shown, window
             )
         if exe in SHELLS or self._is_run_dialog(window):
-            return self._ask(Tier.ASK, "this window runs commands", shown, window)
+            return self._ask(Tier.ASK, "this window runs commands", shown, window, lasting=True)
         if mode == "replace" and element.multiline and element.value.strip():
-            return self._ask(Tier.ASK, f"this replaces {len(element.value)} characters", shown, window)
+            return self._ask(Tier.ASK, f"this replaces {len(element.value)} characters", shown, window, lasting=True)
         return RUN
 
     @staticmethod
     def _is_run_dialog(window: Window) -> bool:
         return window.exe.casefold() == "explorer.exe" and window.class_name == "#32770"
 
-    def press(self, chord: Chord, focused: Element | None, window: Window) -> Verdict:
-        """Judge a key press, given the element that will receive it."""
+    def press(
+        self, chord: Chord, focused: Element | None, window: Window, *, after_ocr_password: bool = False
+    ) -> Verdict:
+        """Judge a key press, given the element that will receive it.
+
+        Alt+F4 and Ctrl+Q close a window or quit an app; they ask where that can lose something (CR22).
+        """
+        verdict = self._press(chord, focused, window, after_ocr_password=after_ocr_password)
+        if str(chord) in _CLOSING_CHORDS:
+            return self._closing(verdict, window, f"Press {chord}")
+        return verdict
+
+    def _press(
+        self, chord: Chord, focused: Element | None, window: Window, *, after_ocr_password: bool = False
+    ) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
         exe, name = window.exe.casefold(), str(chord)
         action = f"Press {name}"
-        if focused is not None and focused.password:
+        if (focused is not None and focused.password) or after_ocr_password:
             return Verdict(Tier.REFUSE, "I do not press keys in password fields")
         if exe in SHELLS or self._is_run_dialog(window):
-            return RUN if name in {"esc", "tab"} else self._ask(Tier.ASK, "this window runs commands", action, window)
+            if name in {"esc", "tab"}:
+                return RUN
+            return self._ask(Tier.ASK, "this window runs commands", action, window, lasting=True)
         in_text = focused is not None and focused.type in _TYPING_FIELDS
         if chord.key in {"enter", "space"} and not chord.modifiers:
             if focused is not None and not in_text:
@@ -394,34 +810,127 @@ class Policy:
             if exe in OUTWARD and not (focused and self._is_own_search(focused)):
                 return self._ask(Tier.ASK_STRICT, "in this app it can send", action, window)
             return RUN
-        if chord.key in {"delete", "backspace"} and "shift" not in chord.modifiers:
-            return RUN if in_text else self._ask(Tier.ASK, "this deletes what is selected", action, window)
+        if chord.key in {"delete", "backspace"}:
+            if "shift" in chord.modifiers:
+                return self._ask(Tier.ASK, "this can permanently delete what is selected", action, window, lasting=True)
+            if in_text:
+                return RUN
+            return self._ask(Tier.ASK, "this deletes what is selected", action, window, lasting=True)
         if name == "ctrl+v":
             # The clipboard may hold anything, such as a password copied a minute ago.
             return self._ask(Tier.ASK_STRICT, "this pastes your clipboard", action, window) if exe in OUTWARD else RUN
+        if name == "ctrl+t" and exe not in _OPENS_TABS:
+            # A small planner presses Ctrl+T for "a new tab" anywhere (CR22).
+            tier = Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK
+            return self._ask(tier, "Ctrl+T may do something else outside a browser", action, window)
         if name in _SAFE_CHORDS or (len(chord.key) == 1 and chord.modifiers <= {"shift"} and exe in SIMPLE_APPS):
             return RUN
         # Ctrl+Enter sends in most mail and chat apps, so unknown shortcuts there count as sending.
         tier = Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK
         return self._ask(tier, "I do not know this shortcut", action, window)
 
+    def hold(
+        self,
+        chord: Chord,
+        seconds: float,
+        focused: Element | None,
+        window: Window,
+        *,
+        after_ocr_password: bool = False,
+    ) -> Verdict:
+        """Judge holding ``chord`` down for ``seconds`` (0.1 to 10 s) in ``window`` (CR23)."""
+        if refusal := self._refusal(window):
+            return refusal
+        if not math.isfinite(seconds) or not 0.1 <= seconds <= 10.0:
+            return Verdict(Tier.REFUSE, "hold duration must be between 0.1 and 10 seconds")
+        if (focused is not None and focused.password) or after_ocr_password:
+            return Verdict(Tier.REFUSE, "I do not hold keys in password fields")
+        exe, name = window.exe.casefold(), str(chord)
+        action = f"Hold {name} for {seconds:g} s"
+        if name in _CLOSING_CHORDS:
+            return self._closing(
+                self._ask(Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK, "this closes the window", action, window),
+                window,
+                action,
+            )
+        if exe in SHELLS or self._is_run_dialog(window):
+            return self._ask(Tier.ASK, "this window runs commands", action, window, lasting=True)
+        in_text = focused is not None and focused.type in _TYPING_FIELDS
+        if chord.key in {"enter", "space"} and not chord.modifiers:
+            if exe in OUTWARD and not (focused and self._is_own_search(focused)):
+                return self._ask(Tier.ASK_STRICT, "in this app it can send", action, window)
+            if focused is not None and not in_text:
+                verdict = self.click(focused, window, "double" if focused.type == "ListItem" else "left")
+                if verdict.tier is not Tier.RUN:
+                    return verdict
+            return (
+                RUN
+                if self.user_named(chord.key) or exe in SIMPLE_APPS
+                else self._ask(Tier.ASK, "holding this repeats it", action, window)
+            )
+        if chord.key in {"delete", "backspace"}:
+            if "shift" in chord.modifiers:
+                return self._ask(Tier.ASK, "this can permanently delete what is selected", action, window, lasting=True)
+            if in_text and self.user_named(chord.key):
+                return RUN
+            return self._ask(Tier.ASK, "this deletes what is selected", action, window, lasting=True)
+        # Standalone modifiers, movement keys, and plain single keys explicitly requested by the user run cleanly.
+        modifier_only = chord.key in {"shift", "ctrl", "alt", "win"} and chord.modifiers <= {
+            "shift",
+            "ctrl",
+            "alt",
+            "win",
+        }
+        named_keys = self.user_named(name.replace("+", " "))
+        safe_chord_ok = name in _SAFE_CHORDS and (
+            named_keys or (exe in SIMPLE_APPS and name not in _SIMPLE_HOLD_DISRUPTIVE)
+        )
+        if (
+            (modifier_only and exe not in OUTWARD and named_keys)
+            or safe_chord_ok
+            or (
+                len(chord.key) == 1
+                and chord.modifiers <= {"shift"}
+                and (exe in SIMPLE_APPS or (exe not in OUTWARD and self.user_named(chord.key)))
+            )
+        ):
+            return RUN
+        tier = Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK
+        return self._ask(tier, "I do not know if holding this key is safe here", action, window)
+
     def _is_own_search(self, field: Element) -> bool:
         """Return whether this is a search or address field holding only words the user said."""
         is_search = bool(words(field.name) & {"search", "address", "find", "suche", "adresse", "rechercher", "buscar"})
         return is_search and bool(field.value.strip()) and self.user_dictated(field.value)
 
-    def arrange(self, window: Window) -> Verdict:
-        """Judge resizing or closing a window. Closing asks nothing here: the app itself asks about unsaved work."""
-        return self._refusal(window) or RUN
+    def arrange(self, window: Window, how: str = "") -> Verdict:
+        """Judge resizing or closing a window; ``how`` is what happens to it, such as ``close``.
 
-    def open_app(self, name: str, target: str) -> Verdict:
-        """Judge starting an installed app. ``target`` is the identifier Windows keeps for it."""
+        Closing mostly asks nothing here, because the app itself asks about unsaved work. It asks when the title shows
+        unsaved work, and in apps that can send (CR22).
+        """
+        verdict = self._refusal(window) or RUN
+        return self._closing(verdict, window, "Close the window") if how == "close" else verdict
+
+    def open_app(self, name: str, target: str, *, admin: bool = False) -> Verdict:
+        """Judge starting an installed app. ``target`` is the identifier Windows keeps for it.
+
+        ``admin`` means that its manifest asks for administrator rights. Windows then asks the user on its own screen,
+        and the started program is out of reach, so this is said first (CR22).
+        """
         lowered = f"{name} {target}".casefold()
         if any(s.removesuffix(".exe") in lowered for s in SECRET_APPS if len(s) > 10):
             return Verdict(Tier.REFUSE, "I do not operate password managers")
+        if admin:
+            return Verdict(
+                Tier.ASK,
+                "this program asks for administrator rights; Windows will ask you, and I cannot control it afterwards",
+                f'Open "{clean(name)}"?',
+                lasting=True,
+            )
         shells = "powershell|command prompt|terminal|cmd.exe|registry|regedit|bash|wsl|computer management|uninstall"
         if re.search(shells, lowered):
-            return Verdict(Tier.ASK, "this app can change the system", f'Open "{clean(name)}"?')
+            return Verdict(Tier.ASK, "this app can change the system", f'Open "{clean(name)}"?', lasting=True)
         return RUN
 
     def open_url(self, url: str) -> Verdict:
@@ -490,6 +999,45 @@ class Policy:
             f'Send this to {helper}? "{clean(text, 400)}"{also}',
         )  # fmt: skip
 
+    def ask_coding_agent(
+        self,
+        agent: str,
+        place: str,
+        project: str,
+        prompt: str,
+        *,
+        has_web_text: bool = False,
+        already_consented: bool = False,
+        write: bool = False,
+    ) -> Verdict:
+        """Judge sending a project request to a coding agent such as Claude Code or Codex (CR26).
+
+        Refuses requests initiated by another agent over MCP. Asks strictly on first use of each agent (naming the
+        agent and its provider), whenever web text would be added, and whenever write access is enabled. A write run
+        stays headless: the agent writes only where its own headless configuration already allows it, and no
+        interactive permission prompt is shown.
+        """
+        if self.origin:
+            return Verdict(Tier.REFUSE, "only you can start a coding agent, not another agent")
+        if already_consented and not has_web_text and not write:
+            return RUN
+        reasons: list[str] = [f"this sends your prompt to {place}"]
+        if has_web_text:
+            reasons.append("text from a web page is attached")
+        if write:
+            reasons.append("write access is enabled for this project")
+        mode_note = (
+            " with write access (the run stays headless: writes happen only where the agent's own configuration "
+            "already allows them, and no interactive prompt is shown)"
+            if write
+            else " in read-only mode"
+        )
+        return Verdict(
+            Tier.ASK_STRICT,
+            "; ".join(reasons),
+            f'Ask {agent} ({place}) about "{clean(project, 60)}"{mode_note}? "{clean(prompt, 300)}"',
+        )
+
     def draw(self, window: Window) -> Verdict:
         """Judge drawing canvas strokes in ``window``."""
         if refusal := self._refusal(window):
@@ -507,7 +1055,7 @@ class Policy:
             return RUN
         action = f'Drag from "{clean(start, 60)}" to "{clean(end, 60)}"'
         if exe == "explorer.exe":
-            return self._ask(Tier.ASK, "dragging can move or copy files", action, window)
+            return self._ask(Tier.ASK, "dragging can move or copy files", action, window, lasting=True)
         if exe in OUTWARD:
             return self._ask(Tier.ASK_STRICT, "dragging in this app can change or send data", action, window)
         return self._ask(Tier.ASK, "this drags with the mouse", action, window, ("drag", window.hwnd))
@@ -520,9 +1068,62 @@ class Policy:
 
     def remember(self, note: str) -> Verdict:
         """Judge saving a preference or note to local persistent memory."""
+        if self.origin:
+            # Notes go into the planner's prompt of every later request of the person (CR11): only they may add one.
+            return Verdict(Tier.REFUSE, "only you can make me remember something, not another agent")
         if holds_secret(note):
             return Verdict(Tier.REFUSE, "I do not save passwords, payment details or secrets in memory")
         asked_to_save = bool(self._said & _REMEMBER_WORDS)
         if asked_to_save and self.user_dictated(note):
             return RUN
         return Verdict(Tier.ASK, "this saves a note for future sessions", f'Remember "{clean(note, 150)}"?')
+
+    def office(self, op: str, args: Mapping[str, object], window: Window | None) -> Verdict:
+        """Judge an allow-listed Office COM operation on ``window`` (CR20).
+
+        Blocked, password-manager and administrator windows are refused first. Unknown operations are refused.
+        Destructive or whole-document operations (``find_replace``, ``delete_rows``, ``delete_sheet``,
+        ``delete_slide``) are always lasting confirmation questions that a pause cannot skip. ``paste_chart``
+        confirms overwriting the clipboard with the Excel chart. Requests originating from an external agent
+        over MCP always require strict physical approval and still name the affected target.
+        """
+        if window is not None and (refusal := self._refusal(window)):
+            return refusal
+        if op not in office_mod.OP_APP:
+            return Verdict(Tier.REFUSE, f'Office operation "{clean(op, 40)}" is not allowed')
+        destructive = op in office_mod.DESTRUCTIVE_OPS
+        if op == "delete_sheet":
+            sheet = clean(str(args.get("sheet", "")), 60)
+            why = "deleting a sheet cannot be undone"
+            question = f'Delete sheet "{sheet}"?'
+        elif op == "delete_rows":
+            rows = clean(str(args.get("rows", "")), 40)
+            why = "deleting rows may lose data"
+            question = f"Delete rows {rows} in Excel?"
+        elif op == "delete_slide":
+            slide = clean(str(args.get("slide_index", "current")), 20)
+            why = "deleting a slide may lose content"
+            question = f"Delete slide {slide} in PowerPoint?"
+        elif op == "find_replace":
+            found = clean(str(args.get("find", "")), 60)
+            replacement = clean(str(args.get("replace", "")), 60)
+            why = "this replaces text throughout the whole document"
+            question = f'Replace "{found}" with "{replacement}" in the whole document?'
+        elif op == "paste_chart":
+            why = "this copies the Excel chart over the clipboard"
+            question = "Copy the Excel chart to the clipboard and paste it onto PowerPoint?"
+        else:
+            why = ""
+            question = f'Allow Office action "{clean(op, 40)}"?'
+        if self.origin:
+            return Verdict(
+                Tier.ASK_STRICT,
+                f"another agent asked to run {op} in Office",
+                question,
+                lasting=destructive,
+            )
+        if destructive:
+            return Verdict(Tier.ASK, why, question, lasting=True)
+        if op == "paste_chart":
+            return Verdict(Tier.ASK, why, question)
+        return RUN

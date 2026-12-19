@@ -11,7 +11,7 @@ from openskydive.state import clean, rank
 from openskydive.tools import TOOLS, Choices, InvalidCallError, action_schema, tool_list, validate
 
 SAVE, CLOSE, TITLE = 'Button "Save" [1]', 'Button "Close" [2]', 'Edit "Title" [3]'
-CHOICES = Choices({SAVE: 1, CLOSE: 2, TITLE: 3}, {TITLE: 3}, {"Notepad [1]": 1}, ["left", "main"])
+CHOICES = Choices({SAVE: 1, CLOSE: 2, TITLE: 3}, {TITLE: 3}, {"Notepad [1]": 1}, ["left", "main"], {TITLE: 3})
 
 
 def test_clean_removes_prompt_structure_and_hidden_characters():
@@ -72,7 +72,7 @@ def test_schema_offers_only_what_exists():
 
     assert set(tools(action_schema(CHOICES))) == set(TOOLS)
     nothing = tools(action_schema(Choices()))
-    assert not {"click", "write", "switch_window", "move_window"} & set(nothing)
+    assert not {"click", "write", "ask_secret", "switch_window", "move_window"} & set(nothing)
     click = next(
         o
         for o in action_schema(CHOICES)["properties"]["action"]["anyOf"]

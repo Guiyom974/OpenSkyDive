@@ -18,9 +18,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from openskydive import windows
+from openskydive import screens, windows
 from openskydive.browser_bridge import ERROR_PAGES, Bridge, BridgeError, BridgeGone, Visit, pick_link
-from openskydive.desktop import PAGE_LOAD_S, Desktop, Outcome, why_not_open
+from openskydive.desktop import PAGE_LOAD_S, Desktop, Outcome, _ForegroundDeclined, why_not_open
 from openskydive.errands import Mail
 from openskydive.geometry import Rect
 from openskydive.keys import parse
@@ -112,7 +112,10 @@ class WebDesk(Desktop):
         found = [w for w in windows.list_windows(self._own_pids) if w.pid == bridge.pid and not w.minimized]
         if not found:
             raise StepError("the OpenSkyDive browser has no window on the screen")
+        if self._background:
+            self._ensure_foreground()
         windows.focus(found[0].hwnd)
+        self._into_scope(found[0].hwnd, screens.read_layout())
         return windows.describe(found[0].hwnd)
 
     def _check_visit(self, bridge: Bridge, visit: Visit) -> None:
@@ -140,7 +143,7 @@ class WebDesk(Desktop):
         # The policy judges the real link: its name and where it goes, in the browser window it is in.
         element = Element(0, "Hyperlink", link.name, Rect(0, 0, 0, 0), window.hwnd, value=link.href)
         _need(self._approve(self._policy.click(element, window, picked=bool(name))))
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+        self._wait_until_idle()
         visit = bridge.click(context, link, self._guard.check_running)
         if visit.context != context:
             self._bridge_tabs.add(visit.context)
@@ -155,11 +158,17 @@ class WebDesk(Desktop):
         return frozenset(tab.number for _, tabs in self._all_tabs() for tab in tabs)
 
     def _all_tabs(self) -> list[tuple[int, list[Any]]]:
+        layout = screens.read_layout() if self._scope is not None else None
         found = []
         for window in windows.list_windows(self._own_pids):
-            if window.exe.casefold() in BROWSERS and not window.minimized:
-                with contextlib.suppress(UiaError):
-                    found.append((window.hwnd, self._uia.tabs(window.hwnd)))
+            if window.exe.casefold() not in BROWSERS or window.minimized:
+                continue
+            if self._policy.is_sensitive(window):
+                continue
+            if self._scope is not None and layout is not None and not self._scope.holds(window, layout):
+                continue
+            with contextlib.suppress(UiaError):
+                found.append((window.hwnd, self._uia.tabs(window.hwnd)))
         return found
 
     def close_new_tabs(self, before: frozenset[tuple[int, ...]]) -> None:
@@ -174,15 +183,19 @@ class WebDesk(Desktop):
                     self._bridge.close(context)
             self._bridge_tabs, self._page_tab = set(), ""
         keep = before | {number for _, number in self._editors.values()}
-        for hwnd, tabs in self._all_tabs():
-            for tab in tabs:
-                if tab.number not in self._own_tabs - keep or not self._uia.select_tab(hwnd, tab.number):
-                    continue
-                since = self._ready(windows.describe(hwnd))
-                front = self._soon(lambda h=hwnd, n=tab.number: self._is_front(h, n) or None)  # type: ignore[misc]
-                if front:
-                    self._inputs.press(parse("ctrl+w"), windows.foreground(self._own_pids), since)
-                    time.sleep(0.2)
+        try:
+            with self._foreground_handoff():
+                for hwnd, tabs in self._all_tabs():
+                    for tab in tabs:
+                        if tab.number not in self._own_tabs - keep or not self._uia.select_tab(hwnd, tab.number):
+                            continue
+                        since = self._ready(windows.describe(hwnd))
+                        front = self._soon(lambda h=hwnd, n=tab.number: self._is_front(h, n) or None)  # type: ignore[misc]
+                        if front:
+                            self._inputs.press(parse("ctrl+w"), windows.foreground(self._own_pids), since)
+                            time.sleep(0.2)
+        except _ForegroundDeclined:
+            log.info("tabs stayed open: the user did not give the screen")
 
     def close_editors(self) -> None:
         """Close the editor tabs at the end of a run. Call it only after the sheet has shown what was written."""
@@ -194,7 +207,14 @@ class WebDesk(Desktop):
         return any(tab.selected and tab.number == number for tab in self._uia.tabs(hwnd))
 
     def _open_tab(self, url: str, look: Any) -> tuple[Any, Window]:
-        """Open ``url`` and wait until ``look`` finds what it needs in a tab that was not there before."""
+        """Open ``url`` and wait until ``look`` finds what it needs in a tab that was not there before.
+
+        Raises:
+            StepError: if the page does not open, or a scope to another program forbids opening it (CR12).
+        """
+        _need(self._opening_refused())
+        if self._background:
+            self._ensure_foreground()
         before = self.open_tabs()
 
         def in_new_tab(window: Window) -> Any:
@@ -253,31 +273,37 @@ class WebDesk(Desktop):
         """Open a page, wait until it is there and still, and return its title.
 
         Raises:
-            StepError: if it does not load.
+            StepError: if it does not load, or a scope to another program forbids opening it (CR12).
         """
-        _need(self._approve(self._policy.open_url(url)))
-        if (bridge := self._bridge_now()) is not None:
-            try:
-                return self._open_through(bridge, url)
-            except BridgeGone:
-                self._lose_bridge()
-            except BridgeError as exc:
-                raise StepError(str(exc)) from exc
-        self._page_tab = ""
-        looks: list[Page] = []
-        started = time.perf_counter()
+        _need(self._opening_refused() or self._approve(self._policy.open_url(url)))
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                if (bridge := self._bridge_now()) is not None:
+                    try:
+                        return self._open_through(bridge, url)
+                    except BridgeGone:
+                        self._lose_bridge()
+                    except BridgeError as exc:
+                        raise StepError(str(exc)) from exc
+                self._page_tab = ""
+                looks: list[Page] = []
+                started = time.perf_counter()
 
-        def loaded(window: Window) -> Page | None:
-            page = self._uia.page(window.hwnd)
-            if page is None or not self._uia.address(window.hwnd).startswith(("https://", "http://")):
-                return None
-            looks.append(page)
-            still = len(looks) > 1 and looks[-1] == looks[-2] and bool(page.raw.strip() or page.pieces)
-            return page if still or time.perf_counter() - started > STILL_S else None
+                def loaded(window: Window) -> Page | None:
+                    page = self._uia.page(window.hwnd)
+                    if page is None or not self._uia.address(window.hwnd).startswith(("https://", "http://")):
+                        return None
+                    looks.append(page)
+                    still = len(looks) > 1 and looks[-1] == looks[-2] and bool(page.raw.strip() or page.pieces)
+                    return page if still or time.perf_counter() - started > STILL_S else None
 
-        page, window = self._open_tab(url, loaded)
-        self._check_page(page, window)
-        return clean(page.title)
+                page, window = self._open_tab(url, loaded)
+                self._check_page(page, window)
+                return clean(page.title)
+        except _ForegroundDeclined:
+            raise StepError("you did not agree", fatal=True) from None
 
     def _check_page(self, page: Page, window: Window) -> None:
         links, _ = self._uia.links(window.hwnd)
@@ -294,14 +320,17 @@ class WebDesk(Desktop):
         """
         if (bridge := self._on_page()) is not None:
             try:
-                window = self._bridge_window(bridge)
-                _need(self._approve(self._policy.read(window)))
-                tab = self._page_tab
-                return {
-                    "page.title": bridge.title(tab),
-                    "page.address": bridge.address(tab),
-                    "page.text": bridge.text(tab),
-                }
+                with self._foreground_handoff():
+                    window = self._bridge_window(bridge)
+                    _need(self._approve(self._policy.read(window)))
+                    tab = self._page_tab
+                    return {
+                        "page.title": bridge.title(tab),
+                        "page.address": bridge.address(tab),
+                        "page.text": bridge.text(tab),
+                    }
+            except _ForegroundDeclined:
+                raise StepError("you did not agree", fatal=True) from None
             except BridgeGone:
                 self._lose_bridge()
             except BridgeError as exc:
@@ -362,7 +391,10 @@ class WebDesk(Desktop):
         """
         if (bridge := self._on_page()) is not None:
             try:
-                return self._click_through(bridge, name)
+                with self._foreground_handoff():
+                    return self._click_through(bridge, name)
+            except _ForegroundDeclined:
+                raise StepError("you did not agree", fatal=True) from None
             except BridgeGone:
                 self._lose_bridge()
             except BridgeError as exc:
@@ -378,24 +410,28 @@ class WebDesk(Desktop):
         self._uia.scroll_into_view(link)
         self._ui.highlight(self._uia.live(link).rect)
         _need(self._approve(self._policy.click(link, window, picked=bool(name)), link.rect))
-        self._ready(window)
-        before = (address, self._front_tab(window))
-        if self._uia.activate(link) is None:
-            raise StepError("the link cannot be clicked")
-        deadline = time.perf_counter() + LINK_S
-        while time.perf_counter() < deadline:
-            self._guard.check_running()
-            time.sleep(0.25)
-            with contextlib.suppress(UiaError):
-                now = (self._uia.address(window.hwnd), self._front_tab(window))
-                if now != before and now[0].startswith(("https://", "http://")):
-                    if now[1] != before[1]:
-                        self._own_tabs.add(now[1])
-                    self.settle()
-                    if (page := self._uia.page(window.hwnd)) is not None:
-                        self._check_page(page, window)
-                    return clean(link.name)
-        raise StepError(f'nothing opened after clicking "{clean(link.name, 60)}"')
+        try:
+            with self._foreground_handoff():
+                self._ready(window)
+                before = (address, self._front_tab(window))
+                if self._uia.activate(link) is None:
+                    raise StepError("the link cannot be clicked")
+                deadline = time.perf_counter() + LINK_S
+                while time.perf_counter() < deadline:
+                    self._guard.check_running()
+                    time.sleep(0.25)
+                    with contextlib.suppress(UiaError):
+                        now = (self._uia.address(window.hwnd), self._front_tab(window))
+                        if now != before and now[0].startswith(("https://", "http://")):
+                            if now[1] != before[1]:
+                                self._own_tabs.add(now[1])
+                            self.settle()
+                            if (page := self._uia.page(window.hwnd)) is not None:
+                                self._check_page(page, window)
+                            return clean(link.name)
+                raise StepError(f'nothing opened after clicking "{clean(link.name, 60)}"')
+        except _ForegroundDeclined:
+            raise StepError("you did not agree", fatal=True) from None
 
     def _front_tab(self, window: Window) -> tuple[int, ...]:
         return next((tab.number for tab in self._uia.tabs(window.hwnd) if tab.selected), ())
@@ -422,10 +458,18 @@ class WebDesk(Desktop):
             for tab in tabs
             if wanted and word_list(SHEETS_TITLE.sub("", tab.title)) == wanted and SHEETS_TITLE.search(tab.title)
         ]
-        if len(fitting) != 1 or not self._uia.select_tab(*fitting[0]):
+        if len(fitting) != 1:
             return None
-        windows.focus(fitting[0][0])
-        return self._soon(lambda: find_sheet(self._uia.address(fitting[0][0])))
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                if not self._uia.select_tab(*fitting[0]):
+                    return None
+                windows.focus(fitting[0][0])
+                return self._soon(lambda: find_sheet(self._uia.address(fitting[0][0])))
+        except _ForegroundDeclined:
+            raise StepError("you did not agree", fatal=True) from None
 
     def write_field(self, name: str, text: str, mode: str) -> bool:
         """Write into the one field called ``name``; return ``False`` if it takes the planner to find it.
@@ -452,7 +496,7 @@ class WebDesk(Desktop):
         Raises:
             StepError: if it cannot be read, for example because the browser is not signed in.
         """
-        before = self.open_tabs()
+        _need(self._opening_refused())
         looks: list[Any] = []
 
         def complete(window: Window) -> Table | None:
@@ -465,12 +509,19 @@ class WebDesk(Desktop):
             return table_from_grid(SHEETS_TITLE.sub("", found[0]), found[1])
 
         try:
-            table, _ = self._open_tab(ref.table_address, complete)
-        except StepError as exc:
-            hint = "I cannot read that sheet. Is the address right, and is the browser signed in to Google?"
-            raise StepError(hint, fatal=True) from exc
-        finally:
-            self.close_new_tabs(before)
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                before = self.open_tabs()
+                try:
+                    table, _ = self._open_tab(ref.table_address, complete)
+                except StepError as exc:
+                    hint = "I cannot read that sheet. Is the address right, and is the browser signed in to Google?"
+                    raise StepError(hint, fatal=True) from exc
+                finally:
+                    self.close_new_tabs(before)
+        except _ForegroundDeclined:
+            raise StepError("you did not agree", fatal=True) from None
         return table
 
     def write_cell(
@@ -482,34 +533,40 @@ class WebDesk(Desktop):
             StepError: if the sheet has changed, may not be edited, or did not take the text.
         """
         _need(self._approve(self._policy.fill_cell(text, column, counted)))
-        window = self._show_editor(ref, f"{letter}{row}")
-        if mark := _mark_of(table, row, letter):
-            shown = self._open_cell(window, ref, f"{mark}{row}")
-            self._press("esc", window)
-            if not shown.startswith("=") and _squeeze(shown) != _squeeze(table.cell(row, mark).text):
-                raise StepError("the sheet was changed meanwhile, so I stopped writing into it", fatal=True)
-        cell = f"{letter}{row}"
-        old = self._open_cell(window, ref, cell)
-        if old.strip() and not table.cell(row, letter).text.strip():
-            self._press("esc", window)
-            raise StepError(f"somebody has filled in {cell} meanwhile, so I left it", fatal=True)
-        # A leading sign would make a formula of the text.
-        typed = f"'{text}" if text[:1] in {"=", "+", "-", "@"} else text
-        self._press("ctrl+a", window)
-        if typed:
-            self._inputs.type_text(typed, windows.foreground(self._own_pids), self._ready(window))
-        else:
-            self._press("delete", window)
-        if not self._soon(lambda: self._holds(cell, typed) or None):
-            # Sheets completes a beginning that other cells have; Delete removes what it has added.
-            self._press("delete", window)
-            if not self._soon(lambda: self._holds(cell, typed) or None):
-                self._press("esc", window)
-                raise StepError(f"{cell} did not take the text")
-        self._press("enter", window)
-        time.sleep(0.2)
-        # The next write into this row must not take this change for somebody else's.
-        table.cells.setdefault(row, {})[letter] = Cell(text)
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                window = self._show_editor(ref, f"{letter}{row}")
+                if mark := _mark_of(table, row, letter):
+                    shown = self._open_cell(window, ref, f"{mark}{row}")
+                    self._press("esc", window)
+                    if not shown.startswith("=") and _squeeze(shown) != _squeeze(table.cell(row, mark).text):
+                        raise StepError("the sheet was changed meanwhile, so I stopped writing into it", fatal=True)
+                cell = f"{letter}{row}"
+                old = self._open_cell(window, ref, cell)
+                if old.strip() and not table.cell(row, letter).text.strip():
+                    self._press("esc", window)
+                    raise StepError(f"somebody has filled in {cell} meanwhile, so I left it", fatal=True)
+                # A leading sign would make a formula of the text.
+                typed = f"'{text}" if text[:1] in {"=", "+", "-", "@"} else text
+                self._press("ctrl+a", window)
+                if typed:
+                    self._inputs.type_text(typed, windows.foreground(self._own_pids), self._ready(window))
+                else:
+                    self._press("delete", window)
+                if not self._soon(lambda: self._holds(cell, typed) or None):
+                    # Sheets completes a beginning that other cells have; Delete removes what it has added.
+                    self._press("delete", window)
+                    if not self._soon(lambda: self._holds(cell, typed) or None):
+                        self._press("esc", window)
+                        raise StepError(f"{cell} did not take the text")
+                self._press("enter", window)
+                time.sleep(0.2)
+                # The next write into this row must not take this change for somebody else's.
+                table.cells.setdefault(row, {})[letter] = Cell(text)
+        except _ForegroundDeclined:
+            raise StepError("you did not agree", fatal=True) from None
 
     def _press(self, keys: str, window: Window) -> None:
         self._inputs.press(parse(keys), windows.foreground(self._own_pids), self._ready(window))

@@ -1,6 +1,8 @@
 """Runs real requests on the real desktop and checks the result by code, not by what the assistant says.
 
-Uses scratch files, a browser with its own empty profile, and the test window; nothing of the user's is opened.
+Uses scratch files, a browser with its own empty profile, and the test window; nothing of the user's is opened. Ways
+learnt from tasks that worked (CR18) are kept in a scratch file too, so with ``--repeat 2`` the second round shows how
+much faster the replayed tasks are (acceptance 4 of CR18).
 
 Usage: uv run python evals/live_tasks.py [--only WORD] [--repeat N]
 """
@@ -12,6 +14,7 @@ import http.server
 import json
 import os
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -25,7 +28,8 @@ from openskydive import screens, windows
 from openskydive.agent import Result
 from openskydive.config import Config
 from openskydive.desktop import Question
-from openskydive.geometry import Rect
+from openskydive.experience import ExperienceStore
+from openskydive.geometry import Point, Rect
 from openskydive.guard import Guard
 from openskydive.paths import DATA_DIR
 from openskydive.session import Session
@@ -232,11 +236,14 @@ class Answering:
     def highlight(self, rect: Rect, *also: Rect) -> None:
         """Not shown here."""
 
-    def waiting(self) -> None:
-        """The user is busy; just wait."""
-        print("    (waiting for the user to pause)")
+    def waiting(self, why: str = "") -> None:
+        """Say why the step waits: ``why`` (such as a prompt of Windows), or that the user is busy."""
+        print(f"    ({why or 'waiting for the user to pause'})")
 
-    def annotate(self, rect: Rect, style: str, label: str) -> None:
+    def resumed(self) -> None:
+        """The wait is over; the next line says what happens."""
+
+    def annotate(self, rect: Rect, style: str, label: str, seconds: float = 0.0) -> None:
         """Not shown here."""
 
     def clear_annotations(self) -> None:
@@ -244,6 +251,10 @@ class Answering:
 
     def show_numbers(self, rects: Sequence[Rect]) -> None:
         """Not shown here."""
+
+    def point(self, at: Point, hold: float) -> float:
+        """No pointer ring here, so a click need not wait for one."""
+        return 0.0
 
 
 def _files(world: World) -> None:
@@ -375,6 +386,34 @@ def new_tasks() -> list[Task]:
 tasks_by: dict[str, Task] = {}
 
 
+def replay_speedup(first: Sequence[tuple[float, Result]], later: Sequence[tuple[float, Result]]) -> str:
+    """Compare the rounds for the tasks that the later round replayed (CR18), as medians of seconds per task.
+
+    ``first`` and ``later`` hold the seconds and result of each task of a round, in the same order.
+    """
+    pairs = [
+        (before, after)
+        for (before, _), (after, result) in zip(first, later, strict=False)
+        if any(step.replayed for step in result.steps)
+    ]
+    if not pairs:
+        return "no task was replayed in the later round"
+    slow, fast = statistics.median(p[0] for p in pairs), statistics.median(p[1] for p in pairs)
+    ratio = slow / fast if fast else float("inf")
+    return f"{len(pairs)} task(s) replayed: median {slow:.1f} s first, {fast:.1f} s replayed, {ratio:.1f}x faster"
+
+
+def scratch_session(guard: Guard, folder: Path) -> Session:
+    """Return a session whose learned ways live in ``folder``, never among the owner's (CR18).
+
+    The store is set before :meth:`Session.start`, which prunes the learned ways at start-up: with the default settings
+    of this run it would otherwise prune the owner's file.
+    """
+    session = Session(Config(), guard)
+    session.experience = ExperienceStore(folder / "experience.json")
+    return session
+
+
 def main() -> int:
     """Run the suite and print a table of results."""
     sys.stdout.reconfigure(encoding="utf-8")
@@ -385,8 +424,12 @@ def main() -> int:
     parser.add_argument("--steps", action="store_true", help="show the steps of correct tasks too")
     args = parser.parse_args()
     results = []
-    with Guard() as guard, Session(Config(), guard) as session:
+    rounds: list[list[tuple[float, Result]]] = []
+    # Ways learnt in this run stay in a scratch file, never among the owner's (CR18).
+    scratch = Path(tempfile.mkdtemp(prefix="osd-experience-"))
+    with Guard() as guard, scratch_session(guard, scratch) as session:
         for _ in range(args.repeat):
+            rounds.append([])
             world = World()
             try:
                 suite = tasks() if args.set == "tuned" else new_tasks()
@@ -404,6 +447,7 @@ def main() -> int:
                         ok = False
                     claimed = result.end == "done"
                     results.append((task, ok, claimed, seconds, result))
+                    rounds[-1].append((seconds, result))
                     print(
                         f"{'ok  ' if ok else 'FAIL'} {seconds:5.1f} s {len(result.steps):2} steps "
                         f"{len(task.questions)} asked  {task.goal}"
@@ -418,6 +462,9 @@ def main() -> int:
                         print(f"        {result.end}: {result.message[:160]}")
             finally:
                 world.finish()
+    shutil.rmtree(scratch, ignore_errors=True)
+    if len(rounds) > 1:
+        print(f"\nLearning from tasks (CR18): {replay_speedup(rounds[0], rounds[-1])}")
     good = sum(r[1] for r in results)
     times = sorted(r[3] for r in results if r[1])
     false_done = sum(1 for _, ok, claimed, _, _ in results if claimed and not ok)

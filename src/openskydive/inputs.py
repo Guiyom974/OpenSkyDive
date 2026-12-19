@@ -10,7 +10,7 @@ import ctypes
 import ctypes.wintypes as wt
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.geometry import Layout, Point
@@ -23,6 +23,10 @@ from openskydive.win32 import INPUT, OWN_TAG, user32
 CHARACTER_PAUSE_S = 0.016
 # Emoji overtake characters an app has not finished drawing, so they wait longer.
 EMOJI_PAUSE_S = 0.25
+# Bounds and guard-check interval for held keys (CR23).
+MIN_HOLD_S = 0.1
+MAX_HOLD_S = 10.0
+HOLD_SLICE_S = 0.05
 _MOUSE, _KEYBOARD = 0, 1
 _MOVE, _ABSOLUTE, _VIRTUALDESK, _WHEEL = 0x1, 0x8000, 0x4000, 0x800
 _BUTTONS = {"left": (0x2, 0x4), "right": (0x8, 0x10)}
@@ -94,6 +98,15 @@ class Inputs:
         event = _mouse(_BUTTONS["left"][1])
         array = (INPUT * 1)(event)
         user32.SendInput(1, array, ctypes.sizeof(INPUT))
+
+    @staticmethod
+    def _release_keys_emergency(codes: Sequence[int]) -> None:
+        """Release held keys in reverse order without consulting the guard so an abort never leaves them stuck."""
+        if not codes:
+            return
+        events = [_key(vk, flags=_KEY_UP) for vk in reversed(codes)]
+        array = (INPUT * len(events))(*events)
+        user32.SendInput(len(events), array, ctypes.sizeof(INPUT))
 
     def move(self, point: Point, layout: Layout, since: float) -> None:
         """Move the pointer to an exact pixel on any monitor.
@@ -169,6 +182,59 @@ class Inputs:
         self._require_foreground(hwnd)
         codes = chord.codes
         self._send([_key(vk) for vk in codes] + [_key(vk, flags=_KEY_UP) for vk in reversed(codes)], since)
+
+    def hold(
+        self,
+        chord: Chord,
+        seconds: float,
+        hwnd: int,
+        since: float,
+        *,
+        clock: Callable[[], float] = time.perf_counter,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        """Hold ``chord`` down for ``seconds`` (0.1 to 10 s) in ``hwnd``, checking the guard every 50 ms (CR23).
+
+        Every held key is tracked on the guard and released in reverse order on completion, abort, error, or guard
+        death without consulting the guard so a key can never stay stuck down.
+
+        Raises:
+            InputError: if ``seconds`` is out of range, ``hwnd`` is not in front, or ``SendInput`` fails.
+        """
+        if not math.isfinite(seconds) or not MIN_HOLD_S <= seconds <= MAX_HOLD_S:
+            raise InputError(f"hold duration must be between {MIN_HOLD_S:g} and {MAX_HOLD_S:g} seconds")
+        self._require_foreground(hwnd)
+        codes = tuple(chord.codes)
+        self._guard.check(since)
+        before = self._guard.seen()
+        down_events = [_key(vk) for vk in codes]
+        array = (INPUT * len(down_events))(*down_events)
+        set_held = getattr(self._guard, "set_held_keys", None)
+        # Register before SendInput so the guard process can still release the keys if this process dies mid-call.
+        if set_held is not None:
+            set_held(codes)
+        sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
+        if sent != len(down_events):
+            if sent > 0:
+                self._release_keys_emergency(codes[:sent])
+            if set_held is not None:
+                set_held(())
+            raise InputError("Windows refused the input; the window may run as administrator")
+        held = True
+        try:
+            self._guard.confirm_seen(before, len(down_events))
+            deadline = clock() + seconds
+            while True:
+                self._guard.check(since)
+                remaining = deadline - clock()
+                if remaining <= 0:
+                    break
+                sleep(min(HOLD_SLICE_S, remaining))
+        finally:
+            if held:
+                self._release_keys_emergency(codes)
+                if set_held is not None:
+                    set_held(())
 
     def type_text(self, text: str, hwnd: int, since: float) -> None:
         """Type ``text`` into window ``hwnd``, one character at a time, so it can stop at once.

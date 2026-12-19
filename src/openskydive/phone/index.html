@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>OpenSkyDive remote</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="data:,">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main class="remote-shell">
+    <header class="app-header">
+      <div>
+        <p class="brand">OpenSkyDive</p>
+        <p class="connection" id="connection"><span class="status-dot" aria-hidden="true"></span><span id="connection-text">Connecting</span></p>
+      </div>
+      <button class="quiet-button" id="unpair-button" type="button">Forget this phone</button>
+    </header>
+
+    <section class="pairing-panel" id="pairing-panel" aria-labelledby="pairing-title" hidden>
+      <p class="section-label">One-time setup</p>
+      <h1 id="pairing-title">Pair this phone</h1>
+      <p id="pairing-instructions">Open Settings &gt; Remote on the computer, choose Pair a phone, then scan its QR code with this browser.</p>
+      <button class="primary-button" id="pair-button" type="button" hidden>Finish pairing</button>
+      <p class="fingerprint" id="fingerprint-text"></p>
+    </section>
+
+    <section class="status-panel" id="status-panel" aria-labelledby="status-title">
+      <p class="section-label" id="mode-label">Remote control</p>
+      <h1 id="status-title">Connecting…</h1>
+      <p class="status-detail" id="status-detail">Checking the link to your computer.</p>
+    </section>
+
+    <section class="composer" aria-labelledby="request-label">
+      <form id="request-form">
+        <label for="request-text" id="request-label">What should OpenSkyDive do?</label>
+        <textarea id="request-text" name="request" rows="3" maxlength="4000" required placeholder="Open the recipe on the big screen"></textarea>
+        <div class="request-actions">
+          <label class="language-label" for="language">Language
+            <select id="language" name="language">
+              <option value="en">English</option>
+              <option value="fr">Français</option>
+            </select>
+          </label>
+          <button class="primary-button" id="send-button" type="submit">Send request</button>
+        </div>
+      </form>
+      <div class="talk-row">
+        <button class="talk-button" id="talk-button" type="button" aria-pressed="false">
+          <span class="talk-title">Hold to talk</span>
+          <span class="talk-hint" id="talk-hint">Phone speech recognition</span>
+        </button>
+      </div>
+    </section>
+
+    <section class="question-panel" id="question-panel" aria-labelledby="question-text" hidden>
+      <p class="section-label">Answer needed</p>
+      <h2 id="question-text"></h2>
+      <p id="question-why"></p>
+      <p class="computer-only" id="computer-only" hidden>Answer this at the computer. The phone cannot approve it.</p>
+      <div class="question-actions" id="question-actions">
+        <button class="quiet-button" id="answer-no" type="button">No</button>
+        <button class="primary-button" id="answer-yes" type="button">Yes</button>
+      </div>
+    </section>
+
+    <div class="activity-grid">
+      <section class="queue-section" aria-labelledby="queue-title">
+        <h2 id="queue-title">Up next</h2>
+        <p class="empty-state" id="queue-empty">No requests waiting.</p>
+        <ul class="queue-list" id="queue-list"></ul>
+      </section>
+      <section class="results-section" aria-labelledby="results-title">
+        <h2 id="results-title">Recent results</h2>
+        <p class="empty-state" id="results-empty">Finished requests will appear here.</p>
+        <ol class="results-list" id="results-list"></ol>
+      </section>
+    </div>
+    <p class="page-message" id="page-message" role="status" aria-live="polite"></p>
+  </main>
+</body>
+</html>

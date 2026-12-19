@@ -197,7 +197,7 @@ Each row is visited once. Use it on lists that you are allowed to check this way
 - Up to 25 steps, 500 turns and 100 macros. Loops cannot be nested, and a condition compares one pair of texts.
 - The sheet needs the names of its columns in row 1, and the browser must be signed in if the sheet is private. A sheet can also be an `.xlsx` or `.csv` file on this computer.
 - The small model makes mistakes in drafts: 5 of 8 new descriptions were right on the first run (`evals/eval_macros.py`). Read the summary, and test it on a few rows.
-- "The first result" is the first link in the main part of the page that is neither an ad nor navigation. On unusual pages that can be another one than you expect; naming the link is safer. With the browser bridge on (`browser_bridge = "own-profile"`), ads are recognised by the page's own markers and `rel="sponsored"`.
+- "The first result" is the first link in the main part of the page that is neither an ad nor navigation. On unusual pages that can be another one than you expect; naming the link is safer. With the browser bridge on (`browser_bridge = "own-profile"`, choosing Firefox, Edge or Chrome via `bridge_browser`), ads are recognised by the page's own markers and `rel="sponsored"`.
 - A page that answers "not found" in a normal layout looks like any other page, unless the browser bridge is on: then a status of 400 or more fails the row with its code. Without the bridge, add a condition on `{page.title}` if that matters.
 - Macros are understood in English and French. French descriptions are drafted well by the brain (9 of 10 French test cases) and less well by Holo alone (5 of 10).
 

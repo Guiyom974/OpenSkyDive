@@ -1,11 +1,31 @@
-"""Shared builders for windows, elements and snapshots."""
+"""Shared builders for windows, elements and snapshots, and the offscreen screen for every test that is not live."""
 
 from __future__ import annotations
+
+import os
+from pathlib import Path
 
 import pytest
 
 from openskydive.geometry import Layout, Monitor, Rect
 from openskydive.state import Element, Snapshot, Window
+
+FONTS = Path("C:/Windows/Fonts")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Draw every window offscreen unless live tests were chosen.
+
+    Qt keeps the platform of the first application made in the run. Without this, whichever test came first decided
+    whether the bar, the overlays and the pointer ring of all later tests appeared on the real desktop, at the real
+    screen's scale; a test of the bar's geometry then failed on a 150% screen (CR12).
+    """
+    chosen = str(config.option.markexpr or "")
+    if "live" not in chosen.replace("not live", ""):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        if FONTS.is_dir():
+            os.environ.setdefault("QT_QPA_FONTDIR", str(FONTS))
+
 
 # The development laptop: an external screen on the left, the panel (primary) on the right, different scaling.
 LEFT = Monitor("DISPLAY5", Rect(-1920, 0, 0, 1080), Rect(-1920, 0, 0, 1032), 1.0, False)

@@ -7,13 +7,14 @@ and checks handle it. Names, numbers and texts inside a command are kept as said
 request that no rule matches is left as it is and goes to the models, which understand French.
 
 Entry points: :func:`to_english` for a request, :func:`words_for` for the stop/yes/no/cancel and correction words,
-:func:`risk_words` and :func:`risk_parts` for the policy, :func:`reply` for the short fixed answers, :func:`fold` to
-compare names without accents, and :func:`read_number`.
+:func:`risk_words`, :func:`risk_parts`, :func:`quit_words`, :func:`unsaved_marks` and :func:`secret_parts` for the
+policy, :func:`reply` for the short fixed answers, :func:`fold` to compare names without accents, and
+:func:`read_number`.
 
 Packs live in ``lang/<code>.json`` inside the package: they ship with the app and are not user data. A pack without
 words for stop, yes, no and cancel is not loaded, because those must work without a model in every language. Risk words
-can only make the policy ask more, never less, so they are used even before a native speaker has reviewed them
-(``reviewed`` says whether one has).
+can only make the policy ask more, never less, and secret phrases can only keep more out of the files, so they are used
+even before a native speaker has reviewed them (``reviewed`` says whether one has).
 """
 
 from __future__ import annotations
@@ -57,7 +58,12 @@ class Rule(BaseModel):
 
 
 class Risk(BaseModel):
-    """Words on buttons that send something out or cannot be undone, as whole words or as parts of a name."""
+    """Words on buttons that send something out or cannot be undone, as whole words or as parts of a name.
+
+    ``quit`` names menu items that end a whole app, such as "Quit"; ``unsaved_parts`` are what a window title says when
+    it holds unsaved work, such as "modified" (CR22). ``secret_parts`` are phrases that mark a secret, such as "mot de
+    passe": a request or text holding one is never stored (CR18).
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -65,6 +71,9 @@ class Risk(BaseModel):
     destroy: tuple[str, ...] = ()
     send_parts: tuple[str, ...] = ()
     destroy_parts: tuple[str, ...] = ()
+    quit: tuple[str, ...] = ()
+    unsaved_parts: tuple[str, ...] = ()
+    secret_parts: tuple[str, ...] = ()
 
 
 class Pack(BaseModel):
@@ -159,6 +168,32 @@ class _Compiled:
         self.commands = [(re.compile(self._expand(rule.say)), rule.mean) for rule in pack.commands]
         # Arguments are replaced inside the words as said, which keep their capitals (names, addresses).
         self.arguments = [(re.compile(self._expand(rule.say), re.IGNORECASE), rule.mean) for rule in pack.arguments]
+        self.reply_templates = tuple(
+            (self._compile_reply_template(pattern), translation)
+            for pattern, translation in pack.replies.items()
+            if "{" in pattern and "}" in pattern
+        )
+
+    # Constrain placeholders used in joined notification replies so one template cannot span across items.
+    # ``y`` is the exception: it is a trailing detail that must reach the end of the message (coding-agent notes).
+    _REPLY_PLACEHOLDERS: dict[str, str] = {
+        "n": r"\d+",
+        "body": r'[^"]+',
+        "app": r"(?:(?!, (?:just now|\d+ (?:min|h) ago)\.| has no text\.).)+?",
+        "sender": r"(?:(?!, (?:just now|\d+ (?:min|h) ago)\.| has no text\.).)+?",
+        "y": r".+",
+    }
+
+    @classmethod
+    def _compile_reply_template(cls, template: str) -> re.Pattern[str]:
+        parts = re.split(r"(\{[a-z_]+\})", template)
+        regex = "".join(
+            rf"(?P<{part[1:-1]}>{cls._REPLY_PLACEHOLDERS.get(part[1:-1], '.+?')})"
+            if part.startswith("{") and part.endswith("}")
+            else re.escape(part)
+            for part in parts
+        )
+        return re.compile(regex)
 
     def _expand(self, pattern: str) -> str:
         """Turn the placeholders of a rule into named groups."""
@@ -167,6 +202,8 @@ class _Compiled:
             name = found[1]
             if name in {"n", "m"}:
                 return rf"(?P<{name}>{self._number})"
+            if name == "d":
+                return r"(?P<d>\d+(?:[.,]\d+)?)"
             if name in self.pack.slots:
                 choices = sorted(self.pack.slots[name], key=len, reverse=True)
                 return rf"(?P<{name}>{'|'.join(re.escape(c) for c in choices)})"
@@ -213,6 +250,8 @@ class _Compiled:
         if name in {"n", "m"}:
             value = read_number(part, self.pack.numbers)
             return None if value is None else str(value)
+        if name == "d":
+            return part.replace(",", ".")
         if name in self.pack.slots:
             return self.pack.slots[name].get(part.casefold())
         if name == "time":
@@ -314,9 +353,52 @@ def risk_parts(kind: RiskKind) -> tuple[str, ...]:
     return tuple(p.casefold() for pack in packs() for p in getattr(pack.risk, f"{kind}_parts"))
 
 
+def quit_words() -> frozenset[str]:
+    """Return the words of all packs for menu items that end a whole app, as whole words."""
+    return frozenset(w.casefold() for pack in packs() for w in pack.risk.quit)
+
+
+def unsaved_marks() -> tuple[str, ...]:
+    """Return what window titles say in all packs when they hold unsaved work, looked for inside a title."""
+    return tuple(p.casefold() for pack in packs() for p in pack.risk.unsaved_parts)
+
+
+def secret_parts() -> tuple[str, ...]:
+    """Return the phrases of all packs that mark a secret, such as "mot de passe", in lower case."""
+    return tuple(p.casefold() for pack in packs() for p in pack.risk.secret_parts)
+
+
+def _translate_segments(message: str, compiled: _Compiled) -> str | None:
+    """Translate ``message`` as one or more space-joined reply templates; ``None`` if anything is unmatched."""
+    rest = message
+    out: list[str] = []
+    while rest:
+        matched = False
+        for pattern, template in compiled.reply_templates:
+            if (match := pattern.match(rest)) is None:
+                continue
+            end = match.end()
+            if end < len(rest) and rest[end] != " ":
+                continue
+            out.append(template.format(**match.groupdict()))
+            rest = rest[end + 1 :] if end < len(rest) else ""
+            matched = True
+            break
+        if not matched:
+            return None
+    return " ".join(out) if out else None
+
+
 def reply(message: str, code: str) -> str:
     """Return one of the short fixed answers in the language ``code``; other texts stay as they are."""
-    return next((pack.replies.get(message, message) for pack in packs() if pack.code == code), message)
+    for compiled in _loaded():
+        if compiled.pack.code != code:
+            continue
+        if message in compiled.pack.replies:
+            return compiled.pack.replies[message]
+        translated = _translate_segments(message, compiled)
+        return translated if translated is not None else message
+    return message
 
 
 def numbers_of(code: str) -> Callable[[str], int | None]:

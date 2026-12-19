@@ -79,7 +79,12 @@ class Recent:
     def was_picked(self, element: Element) -> bool:
         """Return whether the user chose ``element`` for the click that is about to happen. Counts once."""
         picked, self._picked = self._picked, None
-        return picked is not None and picked.runtime_id == element.runtime_id and picked.same_as(element)
+        return (
+            picked is not None
+            and picked.runtime_id == element.runtime_id
+            and picked.same_as(element)
+            and (not element.ocr or picked.rect == element.rect)
+        )
 
     # --- again -------------------------------------------------------------------------------------------------------
 
@@ -97,7 +102,7 @@ def worth_a_number(seen: Snapshot) -> tuple[Element, ...]:
     chosen: list[Element] = []
     frame = seen.active.rect if seen.active else None
     for element in seen.reachable():
-        if element.type not in ACTIONABLE or element.type == "Document" or element.offscreen:
+        if (element.type not in ACTIONABLE and not element.ocr) or element.type == "Document" or element.offscreen:
             continue
         visible = element.rect if element.in_popup or frame is None else element.rect.intersect(frame)
         if visible.width < 4 or visible.height < 4:

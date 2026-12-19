@@ -1,0 +1,170 @@
+{
+  "description": "CR20: 20 Office requests evaluated against the planner or brain (Excel, Word, PowerPoint, EN/FR).",
+  "screens": ["main"],
+  "cases": [
+    {
+      "id": "xl_sort_date_desc",
+      "app": "excel",
+      "goal": "In this sheet, sort by the Date column, newest first.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "sort", "args": {"column": "Date", "order": "desc"}}
+    },
+    {
+      "id": "xl_sort_fr_asc",
+      "app": "excel",
+      "goal": "Trie ce tableau par la colonne Montant, du plus petit au plus grand.",
+      "windows": ["w1* \"ventes.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Feuil1\""],
+      "expect": {"tool": "office", "op": "sort", "args": {"column": "Montant", "order": "asc"}}
+    },
+    {
+      "id": "xl_filter_status",
+      "app": "excel",
+      "goal": "Filter the Status column to Paid.",
+      "windows": ["w1* \"invoices.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "filter", "args": {"column": "Status", "value": "Paid"}}
+    },
+    {
+      "id": "xl_filter_clear",
+      "app": "excel",
+      "goal": "Clear all filters on this sheet.",
+      "windows": ["w1* \"invoices.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "filter", "args": {"clear": true}}
+    },
+    {
+      "id": "xl_freeze_top_row",
+      "app": "excel",
+      "goal": "Freeze the top row.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "freeze", "args": {"rows": 1}}
+    },
+    {
+      "id": "xl_format_bold_right",
+      "app": "excel",
+      "goal": "Make the Revenue column bold and aligned right.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "format_cells", "args": {"column": "Revenue", "bold": true, "align": "right"}}
+    },
+    {
+      "id": "xl_sum_column_d",
+      "app": "excel",
+      "goal": "Sum column D at the bottom.",
+      "windows": ["w1* \"budget.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "formula", "args": {"template": "SUM", "column": "D"}}
+    },
+    {
+      "id": "xl_avg_sales",
+      "app": "excel",
+      "goal": "Insert the average of the Sales column at the bottom.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "formula", "args": {"template": "AVERAGE", "column": "Sales"}}
+    },
+    {
+      "id": "xl_bar_chart_sales_month",
+      "app": "excel",
+      "goal": "Make a bar chart of sales by month titled Monthly Sales.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {
+        "tool": "office",
+        "op": "chart",
+        "args": {"chart_type": "bar", "value_column": "Sales", "category_column": "Month", "title": "Monthly Sales"}
+      }
+    },
+    {
+      "id": "xl_delete_rows",
+      "app": "excel",
+      "goal": "Delete rows 2 to 5.",
+      "windows": ["w1* \"cleanup.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "delete_rows", "args": {"rows": "2:5"}}
+    },
+    {
+      "id": "xl_delete_sheet",
+      "app": "excel",
+      "goal": "Delete the Old sheet.",
+      "windows": ["w1* \"sales.xlsx - Excel\""],
+      "elements": ["[1] DataGrid \"Sheet1\""],
+      "expect": {"tool": "office", "op": "delete_sheet", "args": {"sheet": "Old"}}
+    },
+    {
+      "id": "wd_style_title_bold_center",
+      "app": "word",
+      "goal": "In Word, make the title bold and centred.",
+      "windows": ["w1* \"report.docx - Word\""],
+      "elements": ["[1] Document \"Page 1\""],
+      "expect": {"tool": "office", "op": "style", "args": {"target": "title", "bold": true, "align": "center"}}
+    },
+    {
+      "id": "wd_style_heading1",
+      "app": "word",
+      "goal": "Apply the Heading 1 style to the selected text.",
+      "windows": ["w1* \"report.docx - Word\""],
+      "elements": ["[1] Document \"Page 1\""],
+      "expect": {"tool": "office", "op": "style", "args": {"target": "selection", "style_name": "heading 1"}}
+    },
+    {
+      "id": "wd_find_replace_colour",
+      "app": "word",
+      "goal": "Replace every 'colour' with 'color'.",
+      "windows": ["w1* \"report.docx - Word\""],
+      "elements": ["[1] Document \"Page 1\""],
+      "expect": {"tool": "office", "op": "find_replace", "args": {"find": "colour", "replace": "color"}}
+    },
+    {
+      "id": "wd_find_replace_fr",
+      "app": "word",
+      "goal": "Remplace chaque 'bonjour' par 'bonsoir' dans tout le document.",
+      "windows": ["w1* \"lettre.docx - Word\""],
+      "elements": ["[1] Document \"Page 1\""],
+      "expect": {"tool": "office", "op": "find_replace", "args": {"find": "bonjour", "replace": "bonsoir"}}
+    },
+    {
+      "id": "wd_page_numbers",
+      "app": "word",
+      "goal": "Add page numbers at the bottom right.",
+      "windows": ["w1* \"report.docx - Word\""],
+      "elements": ["[1] Document \"Page 1\""],
+      "expect": {"tool": "office", "op": "page_numbers", "args": {"position": "bottom", "align": "right"}}
+    },
+    {
+      "id": "pp_add_slide_results",
+      "app": "powerpoint",
+      "goal": "Add a slide called Results after this one.",
+      "windows": ["w1* \"deck.pptx - PowerPoint\""],
+      "elements": ["[1] Document \"Slide 2\""],
+      "expect": {"tool": "office", "op": "add_slide", "args": {"title": "Results", "position": "after"}}
+    },
+    {
+      "id": "pp_add_slide_fr",
+      "app": "powerpoint",
+      "goal": "Ajoute une diapositive nommée Conclusion à la fin.",
+      "windows": ["w1* \"presentation.pptx - PowerPoint\""],
+      "elements": ["[1] Document \"Slide 3\""],
+      "expect": {"tool": "office", "op": "add_slide", "args": {"title": "Conclusion", "position": "end"}}
+    },
+    {
+      "id": "pp_paste_chart",
+      "app": "powerpoint",
+      "goal": "Put the chart from Excel on this slide.",
+      "windows": ["w1* \"deck.pptx - PowerPoint\"", "w2 \"sales.xlsx - Excel\""],
+      "elements": ["[1] Document \"Slide 2\""],
+      "expect": {"tool": "office", "op": "paste_chart", "args": {}}
+    },
+    {
+      "id": "pp_delete_slide",
+      "app": "powerpoint",
+      "goal": "Delete slide 3.",
+      "windows": ["w1* \"deck.pptx - PowerPoint\""],
+      "elements": ["[1] Document \"Slide 3\""],
+      "expect": {"tool": "office", "op": "delete_slide", "args": {"slide_index": 3}}
+    }
+  ]
+}

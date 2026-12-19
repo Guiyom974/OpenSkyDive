@@ -1,7 +1,9 @@
-"""What the user sees: the bar with its dial, the box for typed requests, and the outline around the next target.
+"""What the user sees: the bar with its dial, the box for typed requests, the outline around the next target, the
+pointer ring that rests on a target before a click, and the frame around the screen in use (CR12).
 
 The bar never takes the keyboard away from the app being worked in and is left out of screen captures, so the models do
-not see it. It only displays; :mod:`openskydive.app` decides what and when.
+not see it; so are the outline, the ring, the frame and the annotations. They only display; :mod:`openskydive.app`
+decides what and when.
 """
 
 from __future__ import annotations
@@ -12,10 +14,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, get_args
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QColor,
+    QContextMenuEvent,
     QFont,
     QFontMetrics,
     QGuiApplication,
@@ -31,7 +34,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
 from openskydive import theme
-from openskydive.geometry import Monitor, Rect
+from openskydive.geometry import Monitor, Point, Rect
 from openskydive.recent import NUMBERS_S
 from openskydive.theme import Palette, Tone
 from openskydive.win32 import user32
@@ -66,6 +69,7 @@ class Display:
     strict: bool = False
     seconds: float = 0.0
     picture: Any = None
+    partial: bool = False
 
 
 def palette_for(setting: str) -> Palette:
@@ -93,12 +97,14 @@ class Dial(QWidget):
         self.display = Display("loading", "")
         self.level = 0.0
         self.remaining = 1.0
+        self.hands_free = False
         self.still = not theme.motion_allowed()
 
     def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802 - Qt name
         """Draw the dial."""
         colours, mode = self.palette_, self.display.mode
-        tone = QColor(colours.tone(_TONES[mode]))
+        tone_name: Tone = "active" if mode == "ready" and self.hands_free else _TONES[mode]
+        tone = QColor(colours.tone(tone_name))
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         centre, radius = QPointF(self.width() / 2, self.height() / 2), self.width() / 2 - 1.5
@@ -128,7 +134,7 @@ class Dial(QWidget):
         elif mode in {"thinking", "loading"}:
             length = 80
             start += 0 if self.still else -360 * ((time.perf_counter() / theme.SWEEP_S) % 1)
-        elif mode in {"done", "failed", "stopped"}:
+        elif mode in {"done", "failed", "stopped"} or (mode == "ready" and self.hands_free):
             length = 360
         if length:
             painter.setPen(QPen(tone, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
@@ -170,8 +176,15 @@ class Strap(QWidget):
         painter.setPen(QPen(QColor(self.palette_.edge), 1.5))
         painter.setBrush(QColor(self.palette_.strap))
         inset = theme.STRAP_INSET_PX
-        body = QRectF(self.rect()).adjusted(theme.DIAL_PX / 2, inset, -1, -inset)
+        body = QRectF(self.rect()).adjusted(self.dial.width() / 2, inset, -1, -inset)
         painter.drawRoundedRect(body, theme.STRAP_RADIUS_PX, theme.STRAP_RADIUS_PX)
+
+    def set_palette(self, palette: Palette) -> None:
+        """Apply a new theme palette live (CR19)."""
+        self.palette_ = palette
+        self.dial.palette_ = palette
+        self.dial.update()
+        self.update()
 
     def place(self, monitor: Monitor | None, spot: Spot = "bottom") -> None:
         """Move to ``spot`` of ``monitor``: the middle of an edge, or a corner."""
@@ -200,22 +213,48 @@ class Bar(Strap):
 
     # The user's click on Yes (True) or No (False).
     answered = Signal(bool)
+    # A right click on the bar, at this point of the desktop; the app shows its menu there.
+    menu_wanted = Signal(QPoint)
 
-    def __init__(self, palette: Palette) -> None:
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:  # noqa: N802 - Qt name
+        """Ask for the right-click menu."""
+        self.menu_wanted.emit(event.globalPos())
+        event.accept()
+
+    def __init__(self, palette: Palette, bar_size: str = "normal") -> None:
         """Build the bar; nothing shows until :meth:`show_display`."""
         super().__init__(palette, Qt.WindowType.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._bar_size = bar_size if bar_size in theme.BAR_SCALES else "normal"
+        self._scale = theme.BAR_SCALES[self._bar_size]
         self.title, self.detail, self.hint, self.picture = QLabel(), QLabel(), QLabel(), QLabel()
-        for label in (self.detail, self.hint):
-            label.setFont(_font(theme.TEXT_FONT, theme.TEXT_PX))
-        for label, colour in ((self.title, palette.ink), (self.detail, palette.quiet), (self.hint, palette.quiet)):
-            # Titles and questions contain names from other apps, which must not be taken for markup.
-            label.setTextFormat(Qt.TextFormat.PlainText)
-            label.setWordWrap(True)
-            self._style(label, colour)
+        self.queued = QLabel()
         self.no, self.yes = self._button("No", filled=False), self._button("Yes", filled=True)
         self.no.clicked.connect(lambda: self.answered.emit(False))
         self.yes.clicked.connect(lambda: self.answered.emit(True))
+        # The mode and the scope (CR12), such as "Preview · Only Excel"; hidden in Act mode without a scope.
+        self.badge = QLabel()
+        self.badge.setTextFormat(Qt.TextFormat.PlainText)
+        self.badge.hide()
+        # Lit microphone indicator shown whenever hands-free listening is active (CR13).
+        self.mic_pill = QWidget()
+        self.mic_pill.setObjectName("mic_pill")
+        self.mic_pill.setAccessibleName("Hands-free listening")
+        mic_row = QHBoxLayout(self.mic_pill)
+        mic_row.setContentsMargins(theme.SPACE_S, 1, theme.SPACE_S, 1)
+        mic_row.setSpacing(4)
+        self._mic_icon = QLabel("\ue720")
+        self._mic_text = QLabel("Hands-free")
+        self._mic_text.setTextFormat(Qt.TextFormat.PlainText)
+        mic_row.addWidget(self._mic_icon, 0, Qt.AlignmentFlag.AlignVCenter)
+        mic_row.addWidget(self._mic_text, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.mic_pill.hide()
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 2)
+        header.setSpacing(theme.SPACE_S)
+        header.addWidget(self.mic_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        header.addStretch()
         buttons = QHBoxLayout()
         buttons.setContentsMargins(0, theme.SPACE_S, 0, 0)
         buttons.setSpacing(theme.SPACE_M)
@@ -226,32 +265,89 @@ class Bar(Strap):
         column.setContentsMargins(0, theme.SPACE_M, 0, theme.SPACE_M)
         column.setSpacing(2)
         column.addStretch()
-        for widget in (self.title, self.detail, self.picture):
+        column.addLayout(header)
+        for widget in (self.title, self.detail, self.queued, self.picture):
             column.addWidget(widget)
         column.addLayout(buttons)
         column.addWidget(self.hint)
         column.addStretch()
         self.row.addLayout(column, 1)
-        self.setMinimumHeight(theme.DIAL_PX)
-        self.picture.setStyleSheet(f"border: 1.5px solid {palette.edge};")
+        for label in (self.title, self.detail, self.hint, self.queued):
+            # Titles and questions contain names from other apps, which must not be taken for markup.
+            label.setTextFormat(Qt.TextFormat.PlainText)
+            label.setWordWrap(True)
+        self.queued.hide()
+        self._apply_dimensions()
+        self._apply_palette_styles()
         self._deadline = 0.0
         self._timer = QTimer(self, interval=theme.FRAME_MS)
         self._timer.timeout.connect(self._tick)
 
+    def _scaled(self, pixels: int, floor: int = 1) -> int:
+        return max(floor, round(pixels * self._scale))
+
+    def _apply_dimensions(self) -> None:
+        dial_px = self._scaled(theme.DIAL_PX, 40)
+        self.dial.setFixedSize(dial_px, dial_px)
+        self.setMinimumHeight(dial_px)
+        btn_w = self._scaled(theme.BUTTON_WIDTH_PX, 64)
+        btn_h = self._scaled(theme.BUTTON_HEIGHT_PX, 24)
+        for button in (self.no, self.yes):
+            button.setFixedSize(btn_w, btn_h)
+            button.setFont(_font(theme.STATUS_FONT, self._scaled(theme.STATUS_PX), QFont.Weight.DemiBold))
+        for label in (self.detail, self.hint):
+            label.setFont(_font(theme.TEXT_FONT, self._scaled(theme.TEXT_PX)))
+        self.queued.setFont(_font(theme.TEXT_FONT, self._scaled(theme.BADGE_PX), QFont.Weight.DemiBold))
+        self.badge.setFont(_font(theme.TEXT_FONT, self._scaled(theme.BADGE_PX), QFont.Weight.DemiBold))
+        self._mic_icon.setFont(_font(theme.ICON_FONT, self._scaled(theme.BADGE_PX)))
+        self._mic_text.setFont(_font(theme.TEXT_FONT, self._scaled(theme.BADGE_PX), QFont.Weight.DemiBold))
+
+    def _apply_palette_styles(self) -> None:
+        palette = self.palette_
+        self._style(self.title, palette.quiet if self.dial.display.partial else palette.ink)
+        for label in (self.detail, self.hint, self.queued):
+            self._style(label, palette.quiet)
+        for button, filled in ((self.no, False), (self.yes, True)):
+            back, ink = (palette.button, palette.button_ink) if filled else (palette.strap, palette.ink)
+            button.setStyleSheet(
+                f"QPushButton {{ background: {back}; color: {ink}; "
+                f"border: 1.5px solid {palette.edge}; border-radius: 8px; }}"
+                f"QPushButton:hover {{ border-color: {palette.ink}; }}"
+                f"QPushButton:pressed {{ border-width: 3px; }}"
+                f"QPushButton:disabled {{ background: {palette.face}; color: {palette.quiet}; }}"
+            )
+        self.badge.setStyleSheet(
+            f"color: {palette.ink}; background: {palette.face}; border: 1px solid {palette.edge};"
+            f" border-radius: 6px; padding: 1px {theme.SPACE_S}px;"
+        )
+        self.mic_pill.setStyleSheet(
+            f"QWidget#mic_pill {{ background: {palette.face}; border: 1px solid {palette.active};"
+            f" border-radius: 6px; }}"
+        )
+        self._mic_icon.setStyleSheet(f"color: {palette.active}; background: transparent;")
+        self._mic_text.setStyleSheet(f"color: {palette.ink}; background: transparent;")
+        self.picture.setStyleSheet(f"border: 1.5px solid {palette.edge};")
+
+    def set_palette(self, palette: Palette) -> None:
+        """Apply ``palette`` to the bar immediately (CR19)."""
+        super().set_palette(palette)
+        self._apply_palette_styles()
+        if self.isVisible():
+            self.update()
+
+    def set_bar_size(self, bar_size: str) -> None:
+        """Apply ``bar_size`` (``small``, ``normal``, or ``large``) immediately (CR19)."""
+        self._bar_size = bar_size if bar_size in theme.BAR_SCALES else "normal"
+        self._scale = theme.BAR_SCALES[self._bar_size]
+        self._apply_dimensions()
+        if self.isVisible():
+            self.show_display(self.dial.display)
+        else:
+            self.adjustSize()
+
     def _button(self, text: str, *, filled: bool) -> QPushButton:
         button = QPushButton(text)
         button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        button.setFixedSize(theme.BUTTON_WIDTH_PX, theme.BUTTON_HEIGHT_PX)
-        button.setFont(_font(theme.STATUS_FONT, theme.STATUS_PX, QFont.Weight.DemiBold))
-        colours = self.palette_
-        back, ink = (colours.button, colours.button_ink) if filled else (colours.strap, colours.ink)
-        button.setStyleSheet(
-            f"QPushButton {{ background: {back}; color: {ink}; "
-            f"border: 1.5px solid {colours.edge}; border-radius: 8px; }}"
-            f"QPushButton:hover {{ border-color: {colours.ink}; }}"
-            f"QPushButton:pressed {{ border-width: 3px; }}"
-            f"QPushButton:disabled {{ background: {colours.face}; color: {colours.quiet}; }}"
-        )
         return button
 
     def show_display(self, display: Display, monitor: Monitor | None = None) -> None:
@@ -259,15 +355,17 @@ class Bar(Strap):
         asking = display.mode == "confirm"
         self.dial.display, self.dial.remaining = display, 1.0
         self.title.setText(display.title)
+        self._style(self.title, self.palette_.quiet if display.partial else self.palette_.ink)
         # A status is a label; an answer of several lines is reading matter.
         is_text = len(display.title) > theme.LONG_TITLE
         self.title.setFont(
-            _font(theme.TEXT_FONT, theme.TEXT_PX + 1)
+            _font(theme.TEXT_FONT, self._scaled(theme.TEXT_PX) + 1)
             if is_text
-            else _font(theme.STATUS_FONT, theme.STATUS_PX, QFont.Weight.DemiBold)
+            else _font(theme.STATUS_FONT, self._scaled(theme.STATUS_PX), QFont.Weight.DemiBold)
         )
         self.detail.setText(display.detail)
         self.detail.setVisible(bool(display.detail))
+        self.queued.setVisible(bool(self.queued.text()))
         self.hint.setVisible(asking)
         self.picture.setVisible(asking and display.picture is not None)
         if asking and display.picture is not None:
@@ -275,26 +373,14 @@ class Bar(Strap):
         for button in (self.no, self.yes):
             button.setVisible(asking)
         self._deadline = time.monotonic() + display.seconds
-        width = 0
-        for label in (self.title, self.detail, self.hint):
-            label.setMinimumWidth(0)
-            if asking:
-                self._update_hint()
-            lines = label.text().splitlines() if label.isVisibleTo(self) else []
-            natural = max((QFontMetrics(label.font()).horizontalAdvance(line) + 4 for line in lines), default=0)
-            most = theme.LIST_WIDTH_PX if len(lines) > 2 else theme.TEXT_WIDTH_PX
-            width = max(width, min(most, natural))
-        label_width = max(width, 160)
-        for label in (self.title, self.detail, self.hint):
-            label.setFixedWidth(label_width)
-            if label.isVisibleTo(self) and label.text():
-                height = label.heightForWidth(label_width)
-                if height < 0:
-                    height = label.sizeHint().height()
-                label.setFixedHeight(max(0, height))
-            else:
-                label.setFixedHeight(0)
-        self.setAccessibleName(f"{display.title}. {display.detail}")
+        self._layout_labels(asking)
+        badge = self.badge.text()
+        self.badge.setVisible(bool(badge))
+        self.mic_pill.setVisible(self.dial.hands_free)
+        queued = self.queued.text()
+        self.setAccessibleName(
+            f"{badge + '. ' if badge else ''}{display.title}. {display.detail}{' ' + queued if queued else ''}"
+        )
         moving = display.mode in {"listening", "confirm"} or (
             display.mode in {"thinking", "loading"} and not self.dial.still
         )
@@ -304,9 +390,73 @@ class Bar(Strap):
         self.update()
         self.show()
 
+    def _layout_labels(self, asking: bool = False) -> None:
+        width = 0
+        for label in (self.title, self.detail, self.queued, self.hint):
+            label.setMinimumWidth(0)
+            if asking and label is self.hint:
+                self._update_hint()
+            lines = label.text().splitlines() if label.isVisibleTo(self) else []
+            natural = max((QFontMetrics(label.font()).horizontalAdvance(line) + 4 for line in lines), default=0)
+            most = self._scaled(theme.LIST_WIDTH_PX) if len(lines) > 2 else self._scaled(theme.TEXT_WIDTH_PX)
+            width = max(width, min(most, natural))
+        label_width = max(width, self._scaled(160))
+        for label in (self.title, self.detail, self.queued, self.hint):
+            label.setFixedWidth(label_width)
+            if label.isVisibleTo(self) and label.text():
+                height = label.heightForWidth(label_width)
+                if height < 0:
+                    height = label.sizeHint().height()
+                label.setFixedHeight(max(0, height))
+            else:
+                label.setFixedHeight(0)
+
     def arm(self, ready: bool) -> None:
         """Make Yes clickable; it is not in the first moment, in case a click was already on its way."""
         self.yes.setEnabled(ready)
+
+    def set_badge(self, text: str) -> None:
+        """Show ``text`` (the mode and the scope, CR12) above every display from now on; empty hides it."""
+        self.badge.setText(text)
+        if self.isVisible():
+            self.badge.setVisible(bool(text))
+            self.adjustSize()
+            self.update()
+
+    def set_queue(self, text: str) -> None:
+        """Show the queued request summary on the bar, or hide it when empty (CR13)."""
+        self.queued.setText(text)
+        self.queued.setVisible(bool(text))
+        self._layout_labels(self.dial.display.mode == "confirm")
+        if self.isVisible():
+            self.adjustSize()
+            self.update()
+
+    def set_hands_free(self, active: bool, window: bool = False) -> None:
+        """Show or hide the lit microphone state on the bar (CR13)."""
+        self.dial.hands_free = active
+        self._mic_text.setText("Listening" if window else "Hands-free")
+        self.mic_pill.setVisible(active)
+        self.mic_pill.setAccessibleName("Hands-free listening window" if window else "Hands-free listening")
+        self.dial.update()
+        if self.isVisible():
+            self.adjustSize()
+            self.update()
+
+    def yes_area(self, frame: Rect) -> Rect:
+        """Return where Yes is on the desktop, given where Windows shows the bar; both in physical pixels.
+
+        Qt places the button in device-independent pixels, which the screen's factor turns into physical ones. The
+        guard reports where the real mouse button went down in physical pixels, and only there may a click on Yes count.
+        """
+        scale = self.devicePixelRatioF()
+        corner = self.yes.mapTo(self, QPoint(0, 0))
+        return Rect(
+            frame.left + math.floor(corner.x() * scale),
+            frame.top + math.floor(corner.y() * scale),
+            frame.left + math.ceil((corner.x() + self.yes.width()) * scale),
+            frame.top + math.ceil((corner.y() + self.yes.height()) * scale),
+        )
 
     def set_level(self, level: float) -> None:
         """Show how loud the microphone hears the user."""
@@ -338,23 +488,48 @@ class TypeBox(Strap):
     submitted = Signal(str)
     closed = Signal()
 
-    def __init__(self, palette: Palette) -> None:
+    def __init__(self, palette: Palette, bar_size: str = "normal") -> None:
         """Build the box; :meth:`open` shows it."""
         super().__init__(palette, Qt.WindowType.Widget)
+        self._bar_size = bar_size if bar_size in theme.BAR_SCALES else "normal"
+        self._scale = theme.BAR_SCALES[self._bar_size]
         self.dial.display = Display("ready", "")
         self.field = QLineEdit()
         self.field.setPlaceholderText("Type what to do, then press Enter")
         self.field.setAccessibleName("What to do")
         # Long enough for the description of a macro.
         self.field.setMaxLength(2000)
-        self.field.setFont(_font(theme.STATUS_FONT, theme.STATUS_PX))
-        self.field.setFixedSize(theme.TEXT_WIDTH_PX, theme.BUTTON_HEIGHT_PX)
+        self.field.returnPressed.connect(self._submit)
+        self.row.addWidget(self.field, 1, Qt.AlignmentFlag.AlignVCenter)
+        self._apply_dimensions()
+        self._apply_palette_styles()
+
+    def _apply_dimensions(self) -> None:
+        dial_px = max(40, round(theme.DIAL_PX * self._scale))
+        self.dial.setFixedSize(dial_px, dial_px)
+        self.field.setFont(_font(theme.STATUS_FONT, max(12, round(theme.STATUS_PX * self._scale))))
+        self.field.setFixedSize(
+            max(280, round(theme.TEXT_WIDTH_PX * self._scale)),
+            max(28, round(theme.BUTTON_HEIGHT_PX * self._scale)),
+        )
+
+    def _apply_palette_styles(self) -> None:
+        palette = self.palette_
         self.field.setStyleSheet(
             f"QLineEdit {{ color: {palette.ink}; background: transparent; border: none;"
             f" border-bottom: 2px solid {palette.active}; padding: 2px; placeholder-text-color: {palette.quiet}; }}"
         )
-        self.field.returnPressed.connect(self._submit)
-        self.row.addWidget(self.field, 1, Qt.AlignmentFlag.AlignVCenter)
+
+    def set_palette(self, palette: Palette) -> None:
+        """Apply ``palette`` to the typed box live (CR19)."""
+        super().set_palette(palette)
+        self._apply_palette_styles()
+
+    def set_bar_size(self, bar_size: str) -> None:
+        """Apply ``bar_size`` to the typed box live (CR19)."""
+        self._bar_size = bar_size if bar_size in theme.BAR_SCALES else "normal"
+        self._scale = theme.BAR_SCALES[self._bar_size]
+        self._apply_dimensions()
 
     def open(self, monitor: Monitor | None) -> None:
         """Show an empty box."""
@@ -470,13 +645,15 @@ class AnnotationOverlay(QWidget):
         super().showEvent(event)
         user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
 
-    def add_annotation(self, rect: Rect, style: AnnotationStyle, label: str, monitor: Monitor) -> None:
-        """Add ``label`` callout on ``monitor`` and refresh the auto-hide timer."""
+    def add_annotation(
+        self, rect: Rect, style: AnnotationStyle, label: str, monitor: Monitor, milliseconds: int = ANNOTATION_TTL_MS
+    ) -> None:
+        """Add ``label`` callout on ``monitor`` and let everything shown stay ``milliseconds`` from now."""
         self._numbers.clear()
         self._items.append(Annotation(rect, style, label))
         if len(self._items) > MAX_ANNOTATIONS:
             self._items = self._items[-MAX_ANNOTATIONS:]
-        self._appear(monitor, ANNOTATION_TTL_MS)
+        self._appear(monitor, milliseconds)
 
     def show_numbers(self, numbered: Sequence[tuple[int, Rect]], monitor: Monitor) -> None:
         """Put each number at the corner of its control on ``monitor``, in place of everything shown before."""
@@ -582,3 +759,172 @@ class AnnotationOverlay(QWidget):
         painter.drawRoundedRect(pill, 6, 6)
         painter.setPen(QColor(theme.NIGHT.ink))
         painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, text)
+
+
+def _logical(point: Point, monitor: Monitor) -> QPointF:
+    """Turn a desktop pixel, which is physical, into Qt's coordinates on the screen that shows ``monitor``."""
+    screen = _screen_of(monitor)
+    ratio, origin = screen.devicePixelRatio() or 1.0, screen.geometry().topLeft()
+    return QPointF(
+        origin.x() + (point.x - monitor.rect.left) / ratio, origin.y() + (point.y - monitor.rect.top) / ratio
+    )
+
+
+def _overlay_flags() -> Qt.WindowType:
+    """Return the window flags of everything drawn over other apps: on top, no frame, no focus, clicks pass through."""
+    return (
+        Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.WindowStaysOnTopHint
+        | Qt.WindowType.Tool
+        | Qt.WindowType.WindowTransparentForInput
+        | Qt.WindowType.WindowDoesNotAcceptFocus
+    )
+
+
+class PointerRing(QWidget):
+    """A ring that glides to where a click is about to land and rests there, so the person sees it first (CR12).
+
+    Clicks pass through it and screen captures leave it out, like the bar, so it changes neither what the models see
+    nor where a click lands. With animations switched off in Windows it appears in place without moving.
+    """
+
+    def __init__(self, palette: Palette) -> None:
+        """Build the ring; :meth:`glide_to` shows it."""
+        super().__init__(None, _overlay_flags())
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._palette = palette
+        # Room for the larger ring with which it appears.
+        self.setFixedSize(theme.POINTER_PX * 2, theme.POINTER_PX * 2)
+        self.still = not theme.motion_allowed()
+        self._start = self._end = QPointF()
+        self._began = 0.0
+        self._glide = 0.0
+        self._appearing = False
+        self._frames = QTimer(self, interval=theme.FRAME_MS)
+        self._frames.timeout.connect(self._frame)
+        self._linger = QTimer(self, singleShot=True)
+        self._linger.timeout.connect(self.hide)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
+        """Keep the ring out of every screen capture, so the models and the checks before a click never see it."""
+        super().showEvent(event)
+        user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
+
+    def glide_to(self, at: Point, monitor: Monitor, hold: float) -> float:
+        """Move to ``at`` on ``monitor``: from where the ring is while it still shows, else appear there.
+
+        Args:
+            at: Where the click will land, in desktop pixels.
+            monitor: The monitor that shows ``at``.
+            hold: How long the ring rests there before the click, in seconds.
+
+        Returns:
+            The seconds until the click may come: the glide and ``hold``.
+        """
+        end = _logical(at, monitor)
+        moving = self.isVisible() and not self.still
+        self._start, self._end = (self._centre() if moving else end), end
+        self._appearing = not moving and not self.still
+        self._glide = 0.0 if self.still else theme.POINTER_GLIDE_S
+        self._began = time.monotonic()
+        self._place(self._start)
+        self.show()
+        self.raise_()
+        if self._glide:
+            self._frames.start()
+        total = self._glide + hold
+        # It stays a moment after the click, so the person can see where it went.
+        self._linger.start(round((total + theme.POINTER_LINGER_S) * 1000))
+        return total
+
+    def progress(self) -> float:
+        """Return how far the glide has come, from 0 to 1."""
+        if not self._glide:
+            return 1.0
+        return min(1.0, (time.monotonic() - self._began) / self._glide)
+
+    def _eased(self) -> float:
+        """Return the progress slowed towards the end, so the ring settles onto the target instead of hitting it."""
+        return 1.0 - (1.0 - self.progress()) ** 3
+
+    def _frame(self) -> None:
+        if not self._appearing:
+            self._place(self._start + (self._end - self._start) * self._eased())
+        self.update()
+        if self.progress() >= 1.0:
+            self._frames.stop()
+
+    def _centre(self) -> QPointF:
+        return QPointF(self.x() + self.width() / 2, self.y() + self.height() / 2)
+
+    def _place(self, centre: QPointF) -> None:
+        self.move(round(centre.x() - self.width() / 2), round(centre.y() - self.height() / 2))
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802 - Qt name
+        """Draw the ring in the theme's accent with a light halo and a dark rim, so it shows on any background."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        centre = QPointF(self.width() / 2, self.height() / 2)
+        radius = theme.POINTER_PX / 2
+        if self._appearing:
+            # It appears larger and closes in on the target.
+            radius *= 1.0 + 0.6 * (1.0 - self._eased())
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for colour, width, inset in (
+            (theme.HALO, 8.0, 0.0),
+            (self._palette.active, 4.0, 0.0),
+            (theme.NIGHT.face, 1.5, 2.75),
+        ):
+            painter.setPen(QPen(QColor(colour), width))
+            painter.drawEllipse(centre, radius - inset, radius - inset)
+        painter.setPen(Qt.PenStyle.NoPen)
+        for colour, size in ((theme.HALO, 4.5), (self._palette.active, 3.0)):
+            painter.setBrush(QColor(colour))
+            painter.drawEllipse(centre, size, size)
+
+
+class ScreenBorder(QWidget):
+    """A thin frame around the screen that a task works on, while it runs (CR12).
+
+    Clicks pass through it and screen captures leave it out, so it is never part of what the models see.
+    """
+
+    def __init__(self, palette: Palette) -> None:
+        """Build the frame; :meth:`mark` shows it."""
+        super().__init__(None, _overlay_flags())
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._palette = palette
+        self.device = ""
+
+    def set_palette(self, palette: Palette) -> None:
+        """Update the screen border palette live (CR19)."""
+        self._palette = palette
+        if self.isVisible():
+            self.update()
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
+        """Keep the frame out of every screen capture."""
+        super().showEvent(event)
+        user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
+
+    def mark(self, monitor: Monitor) -> None:
+        """Frame ``monitor``, moving the frame there if it showed another screen."""
+        geometry = _screen_of(monitor).geometry()
+        if self.isVisible() and self.device == monitor.device and self.geometry() == geometry:
+            return
+        self.device = monitor.device
+        self.setGeometry(geometry)
+        self.show()
+        self.update()
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802 - Qt name
+        """Draw the frame in the theme's accent, with a dark edge that keeps it visible on light content."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        width = float(theme.BORDER_PX)
+        for colour, pen in ((theme.NIGHT.face, width + 2.0), (self._palette.active, width)):
+            painter.setPen(QPen(QColor(colour), pen))
+            painter.drawRect(QRectF(self.rect()).adjusted(pen / 2, pen / 2, -pen / 2, -pen / 2))

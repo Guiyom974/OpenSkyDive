@@ -51,6 +51,7 @@ ICON_FONT = "Segoe Fluent Icons"
 STATUS_PX, TEXT_PX, ICON_PX, BADGE_PX = 17, 14, 20, 13
 
 SPACE_S, SPACE_M, SPACE_L = 6, 12, 20
+BAR_SCALES: dict[str, float] = {"small": 0.85, "normal": 1.0, "large": 1.25}
 DIAL_PX = 64
 # The strap is narrower than the dial that sits on it.
 STRAP_INSET_PX = 6
@@ -64,6 +65,14 @@ SCREEN_MARGIN_PX = 28
 
 FRAME_MS = 33
 SWEEP_S = 2.4
+
+# The pointer ring (CR12): its size, how long it glides to a target, and how long it stays after the click.
+POINTER_PX = 44
+POINTER_GLIDE_S, POINTER_LINGER_S = 0.18, 0.35
+# The frame around the screen in use while a task runs (CR12).
+BORDER_PX = 3
+# The light outline that keeps the ring and the frame visible on dark content.
+HALO = "#FFFFFF"
 
 
 def motion_allowed() -> bool:

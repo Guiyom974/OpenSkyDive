@@ -67,6 +67,60 @@ def test_tab_commands_work_only_in_a_browser() -> None:
     assert found[0].args == {"keys": "ctrl+t"}
 
 
+@pytest.mark.parametrize(
+    ("said", "url"),
+    [
+        # The request that Holo could not finish by clicking around Firefox's New Tab page.
+        ("Open LinkedIn in a separate tab.", "https://linkedin.com"),
+        ("open linkedin in a new tab", "https://linkedin.com"),
+        ("Could you go to YouTube in another tab please", "https://youtube.com"),
+        ("open the LinkedIn website", "https://linkedin.com"),
+        ("visit the BBC site in a new tab", "https://bbc.com"),
+        ("Open linkedin.com.", "https://linkedin.com"),
+        ("go to bbc.co.uk in a new tab", "https://bbc.co.uk"),
+        ("open wikipedia dot org", "https://wikipedia.org"),
+        ("open https://example.org/prices", "https://example.org/prices"),
+    ],
+)
+def test_a_web_site_opens_directly_in_a_new_tab(said: str, url: str) -> None:
+    for seen in (BROWSER, NOTEPAD):
+        found = quick_call(said, seen, is_app)
+        assert found is not None, said
+        assert found.call == Call("open_url", {"url": url})
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "open LinkedIn",  # an app or a site: the planner sees what is installed and open
+        "open Le Monde in a new tab",  # two words make no address; the planner can search for it
+        "open Paint in a new tab",  # an app of that name is not guessed into a web site
+        "open my LinkedIn messages in a new tab",
+        "open a new tab",
+        "open the file report.docx",  # a file name looks like an address but is not one
+        "open ftp://example.org",
+        "open evil@bank.com",  # userinfo in a host would steer a URL elsewhere; the regexes reject it
+        "open https://user:pass@example.org",
+    ],
+)
+def test_what_is_no_plain_web_site_is_not_opened_as_one(said: str) -> None:
+    found = quick_call(said, NOTEPAD, is_app)
+    assert found is None or found.call.tool != "open_url", said
+
+
+def test_a_web_site_needs_no_plan() -> None:
+    hands, planner = PretendHands(), ScriptedPlanner(DONE)
+    result = Agent(planner, hands, CalmWatch()).run("Open LinkedIn in a separate tab.")
+    assert result.end == "done"
+    assert hands.performed == [Call("open_url", {"url": "https://linkedin.com"})]
+
+
+def test_the_policy_lets_a_named_site_open_without_asking() -> None:
+    policy = Policy("Open LinkedIn in a separate tab.")
+    assert policy.open_url("https://linkedin.com").tier.name == "RUN"
+    assert policy.open_url("https://linkedin-login.com").tier.name != "RUN"
+
+
 def test_app_names_must_match_exactly() -> None:
     installed = [apps.App("Paint", "x"), apps.App("Paint 3D", "y")]
     assert apps.is_exactly("  PAINT ", installed)

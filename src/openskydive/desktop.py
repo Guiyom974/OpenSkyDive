@@ -11,22 +11,37 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal, Protocol, TypeVar
 
-from openskydive import apps, screens, windows
+from mss.exception import ScreenShotError
+
+from openskydive import apps, background, files, scope, screens, win32, windows
+from openskydive import office as office_mod
+from openskydive.background import (
+    FOREGROUND_IDLE_S,
+    FOREGROUND_QUESTION,
+    FOREGROUND_WHY,
+    FocusGuard,
+    ForegroundControlStore,
+    can_set_directly,
+    is_rename_box,
+)
 from openskydive.composer import Composer, ComposerError
 from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.decider import Decider, DeciderError
 from openskydive.drawing import DrawSpecError, parse_shapes
 from openskydive.errands import Mail
-from openskydive.geometry import Point, Rect
+from openskydive.geometry import Layout, Point, Rect
 from openskydive.grounder import Grounder, GrounderError
-from openskydive.guard import Guard, Interrupted
-from openskydive.inputs import InputError, Inputs
-from openskydive.keys import UnknownKeyError, parse
+from openskydive.guard import Guard, Interrupted, Stopped
+from openskydive.inputs import MAX_HOLD_S, MIN_HOLD_S, InputError, Inputs
+from openskydive.keys import UnknownKeyError, parse, parse_hold
+from openskydive.language import fold
 from openskydive.memory import MemoryStore
+from openskydive.ocr import OCR_MIN_CONTROLS, Ocr, OcrError, is_password_label, phrase_clusters, word_matches
 from openskydive.pages import (
     BROWSERS,
     ComposeForm,
@@ -37,12 +52,23 @@ from openskydive.pages import (
     suggestions,
     wants_sign_in,
 )
-from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict
+from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict, is_secret_field
 from openskydive.recent import Recent, worth_a_number
+from openskydive.scope import Scope
 from openskydive.sketch import Figure, arrange, find_drawing, free_area, is_house_part, unknown_things
-from openskydive.state import Element, Snapshot, Window, clean, show_breaks, words
+from openskydive.state import (
+    MAX_ELEMENTS,
+    Element,
+    SecretRequest,
+    Snapshot,
+    Window,
+    clean,
+    show_breaks,
+    word_list,
+    words,
+)
 from openskydive.tools import Call
-from openskydive.uia import MAX_VALUE, Uia, UiaError, UiaTimeout
+from openskydive.uia import Uia, UiaError, UiaTimeout
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -69,13 +95,29 @@ _PAINT_COLOURS = {
     "green": "Green", "blue": "Turquoise", "purple": "Purple", "pink": "Rose",
 }  # fmt: skip
 SPOT_PX, SPOT_CHANGED = 120, 0.01
+# Above this share of changed pixels around a spot found by sight, the decision to click is stale (CR22).
+STALE_SPOT = 0.05
 PAGE_LOAD_S, REACTION_S = 25.0, 5.0
+# While Windows asks the user something on its secure desktop (UAC, sign-in), nothing is injected (CR22). Input sent
+# there would go nowhere, and the user may need the keyboard for a password. After this long the step gives up.
+SECURE_WAIT_S, SECURE_POLL_S = 300.0, 0.5
+WINDOWS_ASKS = "Windows is asking you something; I'll wait"
 # A page with less text than this is still loading.
 MIN_PIECES = 8
 # Actions after which numbers on the screen still fit.
 _LEAVES_SCREEN_ALONE = frozenset({"show_numbers", "look", "wait", "remember"})
+# Actions that use no window, so a scope has nothing to say about them; opening is judged on its own (CR12).
+_ANYWHERE = frozenset({"look", "wait", "remember", "clear_annotations"})
+# A click right after the pointer was shown at nearly the same spot needs no second rest there (CR12).
+POINTED_SAME_PX, POINTED_SAME_S = 40, 1.5
+# Guide compares a window by a picture this small, in grey steps this coarse (CR12): a blinking caret changes no step,
+# scrolling a page changes many.
+THUMBNAIL, THUMBNAIL_STEP = (16, 10), 32
 # How closely a planned stroke is checked for windows lying over it.
 STROKE_CHECK_PX = 24
+# Container/surface control types whose outer frame must not swallow inner OCR words (CR15).
+_OCR_CONTAINERS = frozenset({"Document", "Image", "Pane", "Window", "List", "Tree", "Table", "Group", "Custom"})
+_GENERIC_FIELD_NAMES = frozenset({"edit", "input", "text", "textbox", "text box", "champ", "saisie"})
 
 # "declined" means that the user said no.
 Status = Literal["ok", "unverified", "failed", "declined"]
@@ -89,6 +131,11 @@ class Outcome:
     text: str
     # Something the user must hear even if the planner does not mention it.
     note: str = ""
+    # The rules refused the action outright (Tier.REFUSE); the task loop stops after several in a row (CR22).
+    refused: bool = False
+    # The scope the user set refused it (CR12): what the user is told. The task ends there, because only the user can
+    # lift the limit.
+    limit: str = ""
 
     def __str__(self) -> str:
         return f"FAILED: {self.text}" if self.status in {"failed", "declined"} else self.text
@@ -96,13 +143,18 @@ class Outcome:
 
 @dataclass(frozen=True)
 class Question:
-    """A confirmation for the user. ``crop`` shows the spot when the target was found by sight."""
+    """A confirmation for the user. ``crop`` shows the spot when the target was found by sight.
+
+    ``strict`` questions could send something out and need a physical yes; ``lasting`` ones may destroy data. Neither
+    kind is skipped while the user has paused confirmations.
+    """
 
     text: str
     why: str
     strict: bool
     target: Rect | None = None
     crop: Any = None
+    lasting: bool = False
 
 
 class Interface(Protocol):
@@ -114,11 +166,14 @@ class Interface(Protocol):
     def highlight(self, rect: Rect, *also: Rect) -> None:
         """Outline the control that is about to be used, and cover neither it nor anything in ``also``."""
 
-    def waiting(self) -> None:
-        """Say that the assistant is waiting for the user to let go of mouse and keyboard."""
+    def waiting(self, why: str = "") -> None:
+        """Say why nothing happens: ``why``, or by default that the user still uses mouse or keyboard."""
 
-    def annotate(self, rect: Rect, style: str, label: str) -> None:
-        """Show a click-through visual annotation around ``rect``."""
+    def resumed(self) -> None:
+        """Take back what :meth:`waiting` said: the wait is over and the step goes on."""
+
+    def annotate(self, rect: Rect, style: str, label: str, seconds: float = 0.0) -> None:
+        """Show a click-through visual annotation around ``rect``, for ``seconds`` or, with 0, the usual time."""
 
     def clear_annotations(self) -> None:
         """Hide any active visual annotations."""
@@ -126,9 +181,21 @@ class Interface(Protocol):
     def show_numbers(self, rects: Sequence[Rect]) -> None:
         """Put the numbers 1, 2, 3 and so on next to ``rects``, in place of any other annotations."""
 
+    def point(self, at: Point, hold: float) -> float:
+        """Show the pointer ring moving to ``at``, where a click is about to land (CR12).
+
+        Returns:
+            How long to wait before the click so that the person sees it there: the ring's way plus ``hold``, or 0 when
+            nothing is shown.
+        """
+
 
 class NeedsFreshLookError(RuntimeError):
     """The screen no longer matches what was planned or approved."""
+
+
+class _ForegroundDeclined(RuntimeError):
+    """The user declined giving up the foreground screen during background mode."""
 
 
 def failed(text: str) -> Outcome:
@@ -136,8 +203,78 @@ def failed(text: str) -> Outcome:
     return Outcome("failed", text)
 
 
+def _refused(why: str) -> Outcome:
+    """Build the outcome of an action that the rules do not allow."""
+    return Outcome("failed", f"not allowed: {why}", refused=True)
+
+
+def _limited(scope: Scope) -> Outcome:
+    """Build the outcome of an action outside the scope that the user set (CR12)."""
+    return Outcome("failed", f"not allowed: {scope.refusal()}", refused=True, limit=scope.refusal())
+
+
+def _state(element: Element | None) -> tuple[object, ...]:
+    """Return what a person would notice changing about a control: its kind, name, value, on, chosen, open, place."""
+    if element is None:
+        return ()
+    return element.type, element.name, element.value, element.on, element.selected, element.expanded, element.rect
+
+
+def _in_front_outside(
+    everything: Sequence[Window], listed: Sequence[Window], active: Window | None, area: Rect | None = None
+) -> tuple[Rect, ...]:
+    """Return the windows left out by a scope that lie in front of ``active``, so pictures can mask them (CR12).
+
+    ``everything`` is in front-to-back order; windows behind the active one are hidden by it anyway. When no window
+    is active under a screen scope, any non-minimized out-of-scope window overlapping that screen is masked too.
+    """
+    if len(listed) == len(everything):
+        return ()
+    inside = {w.hwnd for w in listed}
+    if active is None:
+        if area is None:
+            return ()
+        return tuple(
+            w.rect for w in everything if w.hwnd not in inside and not w.minimized and w.rect.intersect(area).area > 0
+        )
+    covering: list[Rect] = []
+    for window in everything:
+        if window.hwnd == active.hwnd:
+            break
+        if window.hwnd not in inside and not window.minimized:
+            covering.append(window.rect)
+    return tuple(covering)
+
+
+def _matching_elements(spec: str, seen: Snapshot, *, substring: bool = False) -> list[Element]:
+    """Return the visible elements in ``seen`` matching ``spec`` by key or name."""
+    needle = clean(spec).casefold()
+    matches: list[Element] = []
+    for element in seen.elements:
+        if element.offscreen:
+            continue
+        same_key = element.key() == spec
+        element_name = clean(element.name).casefold()
+        same_name = bool(needle) and (needle in element_name if substring else element_name == needle)
+        if same_key or same_name:
+            matches.append(element)
+    return matches
+
+
 class Desktop:
     """Eyes and hands of the assistant for one task."""
+
+    # Where the user allows it to look and act (CR12); none means everywhere. Set by the constructor; the class value
+    # covers desktops that tests build without it.
+    _scope: Scope | None = None
+    _ocr: Ocr | None = None
+    _office: office_mod.OfficeBackend | None = None
+    _ocr_password_hwnd: int | None = None
+    _background: bool = False
+    _running_bg: bool = False
+    _fg_to_restore: windows.FocusState | None = None
+    _bg_target: int | None = None
+    _bg_since: float = 0.0
 
     def __init__(
         self,
@@ -152,10 +289,43 @@ class Desktop:
         memory: MemoryStore | None = None,
         composer: Composer | None = None,
         recent: Recent | None = None,
+        scope: Scope | None = None,
+        history_pictures: bool = False,
+        bar_rect: Callable[[], Rect | None] | None = None,
+        ocr: Ocr | None = None,
+        background: bool = False,
+        learned_foreground: ForegroundControlStore | None = None,
+        office: office_mod.OfficeBackend | None = None,
+        secret_box: bool = False,
     ) -> None:
-        """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short."""
+        """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short.
+
+        ``scope`` limits what is seen and used to one program or one screen (CR12).
+        """
         profile = speed or SPEED_PROFILES["balanced"]
         self._guard, self._uia, self._policy, self._ui = guard, uia, policy, interface
+        self._scope = scope
+        self._ocr = ocr
+        self._office = office or office_mod.ComOfficeBackend()
+        self._secret_box = secret_box
+        self._used_secret_ids: set[int] = set()
+        self._ocr_password_hwnd = None
+        self._background = background
+        self._bg_target = 0
+        self._bg_since = time.perf_counter()
+        self._running_bg = False
+        self._fg_to_restore: windows.FocusState | None = None
+        self._focus_guard = FocusGuard()
+        self._learned_fg = learned_foreground or ForegroundControlStore()
+        self.last_step_background = False
+        self.last_took_foreground = False
+        self.newly_learned_fg = False
+        self.history_pictures_on = history_pictures
+        self._bar_rect = bar_rect or (lambda: None)
+        self.last_react_ms = 0.0
+        self._pointer_hold = profile.pointer_hold
+        # Where and when the pointer ring was last shown, so a click right after it needs no second rest.
+        self._pointed: tuple[Point, float] | None = None
         self._inputs = Inputs(guard, profile)
         self._installed = installed
         self._grounder, self._decider = grounder, decider
@@ -168,49 +338,215 @@ class Desktop:
         # Only this process has windows of ours (the bar). Child processes must not be excluded: apps we start are some.
         self._own_pids = frozenset({os.getpid()})
         self._target = 0
+        # Whether the interface was told that a wait began, so that it hears when the wait is over.
+        self._told_waiting = False
         self._opened: set[int] = set()
         self._visited: set[int] = set()
         self._moved: set[int] = set()
 
+    @property
+    def ocr_password_hwnd(self) -> int | None:
+        """Window handle where clicking an OCR password label currently blocks typing and key presses."""
+        return self._ocr_password_hwnd
+
+    @property
+    def learned_foreground(self) -> ForegroundControlStore:
+        """Return the store of per-app controls learned to require the foreground (CR17)."""
+        return self._learned_fg
+
+    def reset_bg_since(self) -> None:
+        """Advance the target-window input watermark to now, e.g. after resuming from an interruption (CR17)."""
+        self._bg_since = time.perf_counter()
+
+    def can_scroll_active(self, seen: Snapshot) -> bool:
+        """Return whether ``seen.active`` supports UIA ScrollPattern (CR17)."""
+        if seen.active is None:
+            return False
+        if hasattr(self._uia, "can_scroll"):
+            try:
+                return bool(self._uia.can_scroll(seen.active.hwnd))
+            except UiaError:
+                return False
+        return any("Scroll" in e.patterns for e in seen.elements)
+
+    def background_app_name(self, seen: Snapshot | None = None) -> str:
+        """Return the short program name of the active background target window, or empty string."""
+        win = seen.active if seen is not None else None
+        if win is None and self._bg_target and windows.exists(self._bg_target):
+            win = windows.describe(self._bg_target)
+        return scope.program_name(win) if win is not None else ""
+
     # --- observing ---------------------------------------------------------------------------------------------------
 
-    def observe(self, goal: str, *, beyond: bool = True) -> Snapshot:
+    def observe(self, goal: str, *, beyond: bool = True, window: int = 0) -> Snapshot:
         """Read monitors, windows and the controls of the window being worked in.
 
-        ``beyond`` also looks for controls that ``goal`` names and that are scrolled out of view.
+        ``beyond`` also looks for controls that ``goal`` names and that are scrolled out of view. With a scope (CR12),
+        only the windows inside it are listed, and only one of them can be the active one. ``window`` reads the
+        controls of that listed window instead of the one in front, without bringing it forward (CR11); a minimized
+        or unlisted one leaves no window active.
         """
         layout = screens.read_layout()
-        listed = windows.list_windows(self._own_pids)
+        everything = windows.list_windows(self._own_pids)
+        active_scope = self._scope
+        listed = [w for w in everything if active_scope.holds(w, layout)] if active_scope else everything
         front = windows.foreground(self._own_pids)
-        active = next((w for w in listed if w.hwnd == front), None)
+        active: Window | None = None
+        if window:
+            active = next((w for w in listed if w.hwnd == window and not w.minimized), None)
+            return self._read_controls(goal, layout, everything, listed, active, beyond=beyond)
+        if self._background:
+            if self._bg_target:
+                active = next((w for w in listed if w.hwnd == self._bg_target and not w.minimized), None)
+                if active is None:
+                    self._bg_target = 0
+            if active is None:
+                front_win = next((w for w in listed if w.hwnd == front), None)
+                if front_win is None or not self._policy.user_means(front_win):
+                    named = [w for w in listed if not w.minimized and self._policy.user_means(w)]
+                    if len(named) == 1:
+                        active = named[0]
+                        self._bg_target = active.hwnd
+        if active is None:
+            active = next((w for w in listed if w.hwnd == front), None)
         if active is None and front:
             # The front window may be a menu or dialog of a listed window; then that window is the active one.
             active = next((w for w in listed if front in windows.popups_of(w, self._own_pids)), None)
         if active is None:
             active = next((w for w in listed if w.hwnd == self._target and not w.minimized), None)
+        return self._read_controls(goal, layout, everything, listed, active, beyond=beyond)
+
+    def _read_controls(
+        self,
+        goal: str,
+        layout: Layout,
+        everything: Sequence[Window],
+        listed: Sequence[Window],
+        active: Window | None,
+        *,
+        beyond: bool,
+    ) -> Snapshot:
+        """Read the controls of ``active`` and make the snapshot, with OCR words where UI Automation has too few."""
+        active_scope = self._scope
         elements: tuple[Element, ...] = ()
         total = 0
+        password_rects: tuple[Rect, ...] = ()
         if active is not None and not active.elevated:
             self._target = active.hwnd
             self._visited.add(active.hwnd)
             try:
                 popups = windows.popups_of(active, self._own_pids)
                 elements, total = self._uia.snapshot(active.hwnd, popups, goal, beyond=beyond)
+                if isinstance(self._uia, Uia):
+                    password_rects = self._uia.last_password_rects
             except UiaError as exc:
                 log.info("no elements: %s", exc)
-        return Snapshot(layout, tuple(listed), active, elements, total)
+        base = Snapshot(
+            layout,
+            tuple(listed),
+            active,
+            elements,
+            total,
+            _in_front_outside(everything, listed, active, active_scope.area(layout) if active_scope else None),
+            password_rects,
+        )
+        named_count = sum(1 for e in elements if not e.offscreen and e.name.strip())
+        if (
+            self._ocr is not None
+            and active is not None
+            and not active.elevated
+            and not self._policy.is_sensitive(active)
+            and named_count < OCR_MIN_CONTROLS
+        ):
+            combined, combined_total = self._augment_with_ocr(base, active, elements, total, goal)
+            return Snapshot(
+                layout,
+                base.windows,
+                active,
+                combined,
+                combined_total,
+                base.covered,
+                password_rects,
+            )
+        return base
+
+    def _augment_with_ocr(
+        self, base: Snapshot, active: Window, elements: tuple[Element, ...], total: int, goal: str
+    ) -> tuple[tuple[Element, ...], int]:
+        """Read visible words via local OCR when UI Automation exposes too few named controls (CR15)."""
+        assert self._ocr is not None  # noqa: S101 - checked by caller
+        try:
+            region = self._visible_region(base)
+            result = self._ocr.read_region(region, mask=self._picture_mask(base), hwnd=active.hwnd)
+        except (OcrError, ScreenShotError, NeedsFreshLookError, OSError) as exc:
+            log.info("no OCR targets: %s", exc)
+            return elements, total
+        if not result.words:
+            return elements, total
+        named_rects = [e.rect for e in elements if not e.offscreen and e.name.strip() and e.type not in _OCR_CONTAINERS]
+        next_id = max((e.id for e in elements), default=0) + 1
+        ocr_elements: list[Element] = []
+        for word, phrase in phrase_clusters(result.lines, result.words):
+            if any(rect.contains(word.rect.center) for rect in named_rects):
+                continue
+            ocr_elements.append(
+                Element(
+                    id=next_id,
+                    type="Text",
+                    name=word.text,
+                    rect=word.rect,
+                    hwnd=active.hwnd,
+                    ocr=True,
+                    ocr_line=phrase,
+                )
+            )
+            next_id += 1
+        if not ocr_elements:
+            return elements, total
+        room = max(0, MAX_ELEMENTS - len(elements))
+        if len(ocr_elements) > room:
+            wanted = word_list(fold(goal))
+            scored = sorted(
+                range(len(ocr_elements)),
+                key=lambda i: (
+                    -sum(
+                        any(word_matches(w, cw, allow_fuzzy=True) for w in wanted)
+                        for cw in word_list(fold(ocr_elements[i].name))
+                    ),
+                    i,
+                ),
+            )[:room]
+            ocr_elements = [ocr_elements[i] for i in sorted(scored)]
+        combined = (*elements, *ocr_elements)
+        return combined, max(total, len(combined))
+
+    def _check_bg_input(self, window: Window | None) -> None:
+        """Check stop keys and verify the user has not acted inside the background target window itself (CR17)."""
+        self._guard.check_running()
+        if window is not None and hasattr(self._guard, "check_target_input"):
+            self._guard.check_target_input(
+                window.hwnd,
+                self._bg_since,
+                popups=windows.popups_of(window, self._own_pids),
+                foreground=windows.foreground(self._own_pids),
+                root_at=windows.root_at,
+            )
 
     def _settled(self, goal: str, before: Snapshot, wait_for_change: float) -> Snapshot:
         """Observe until two looks agree, giving a slow app ``wait_for_change`` seconds to react at all."""
         start, last = time.perf_counter(), before.signature()
         first_signature = last
         while True:
-            self._guard.check_running()
+            if self._running_bg:
+                self._check_bg_input(before.active)
+            else:
+                self._guard.check_running()
             now = self.observe(goal, beyond=False)
             signature, elapsed = now.signature(), time.perf_counter() - start
             stable = signature == last
             changed = signature != first_signature
             if (stable and (changed or elapsed >= wait_for_change)) or elapsed >= max(SETTLE_MAX_S, wait_for_change):
+                self.last_react_ms += (time.perf_counter() - start) * 1000
                 return now
             last = signature
             time.sleep(0.08)
@@ -223,13 +559,65 @@ class Desktop:
         Raises:
             Stopped, Interrupted, GuardDead: from the guard; the task loop handles them.
         """
+        self.last_react_ms = 0.0
+        self.last_step_background = False
+        self.last_took_foreground = False
+        self.newly_learned_fg = False
         handler: Callable[[Call, Snapshot, str], Outcome] = getattr(self, f"_do_{call.tool}")
+        if refused := self._outside(call, seen):
+            return refused
         if self._recent.numbers_shown and call.tool not in _LEAVES_SCREEN_ALONE:
             # They would stay where they are while the controls below them move.
             self._recent.hide()
             self._ui.clear_annotations()
+        if self._background:
+            can_scroll = self.can_scroll_active(seen) if call.tool == "scroll" else None
+            cap = background.capability(call, seen, learned=self._learned_fg, can_scroll=can_scroll)
+            self._running_bg = cap.background
+        else:
+            self._running_bg = False
         try:
+            if self._running_bg:
+                self._check_bg_input(seen.active)
+                focus_before = self._focus_guard.capture(self._own_pids)
+                step_started = time.perf_counter()
+                outcome = handler(call, seen, goal)
+                target_hwnd = seen.active.hwnd if seen.active else 0
+                popups = windows.popups_of(seen.active, self._own_pids) if seen.active else ()
+                if self._focus_guard.restore_if_moved(
+                    focus_before,
+                    target_hwnd,
+                    step_started,
+                    own_pids=self._own_pids,
+                    popups=popups,
+                    guard=self._guard,
+                ):
+                    self.last_took_foreground = True
+                    if (
+                        seen.active is not None
+                        and "element" in call.args
+                        and (el := seen.element(call.args["element"])) is not None
+                        and self._learned_fg.mark(seen.active.exe, el)
+                    ):
+                        self.newly_learned_fg = True
+                elif (
+                    call.tool == "click"
+                    and outcome.status == "failed"
+                    and "nothing changed" in outcome.text
+                    and seen.active is not None
+                    and "element" in call.args
+                    and (el := seen.element(call.args["element"])) is not None
+                    and el.type == "MenuItem"
+                    and self._learned_fg.mark(seen.active.exe, el)
+                ):
+                    # Owner-drawn menus often ignore Invoke silently when not in front; remember for next attempt.
+                    self.newly_learned_fg = True
+                self.last_step_background = True
+                self._bg_since = time.perf_counter()
+                return outcome
             return handler(call, seen, goal)
+        except _ForegroundDeclined:
+            return Outcome("declined", "the user did not give the screen; use a background-capable action or finish")
         except NeedsFreshLookError as exc:
             return failed(str(exc))
         except InputError as exc:
@@ -238,10 +626,171 @@ class Desktop:
             return Outcome("unverified", "the app did not answer in time; look at the current state before going on")
         except UiaError as exc:
             return failed(str(exc))
+        finally:
+            if self._fg_to_restore is not None:
+                restore_state, self._fg_to_restore = self._fg_to_restore, None
+                windows.restore_focus(restore_state, self._own_pids)
+                self._bg_since = time.perf_counter()
+            elif self._running_bg:
+                self._bg_since = time.perf_counter()
+            self._running_bg = False
 
     def is_app(self, name: str) -> bool:
         """Return whether ``name`` is exactly that of an installed app."""
         return apps.is_exactly(name, self._installed)
+
+    # --- scope, and what Preview and Guide need (CR12) ---------------------------------------------------------------
+
+    def _outside(self, call: Call, seen: Snapshot) -> Outcome | None:
+        """Refuse an action outside the scope the user set; ``None`` when there is none or the action is inside it.
+
+        A window that the rules refuse anyway keeps that refusal, so the blocked-windows check still comes first.
+        """
+        scope = self._scope
+        if scope is None or call.tool in _ANYWHERE:
+            return None
+        if call.tool in {"open_app", "open_url"}:
+            return None if self._may_open(call) else _limited(scope)
+        window = seen.windows[call.args["window"] - 1] if "window" in call.args else seen.active
+        if window is None:
+            return None  # the action fails by itself: no window is active
+        if (verdict := self._policy.read(window)).tier is Tier.REFUSE:
+            return _refused(verdict.why)
+        inside = scope.holds(window, seen.layout)
+        if inside and call.tool == "move_window" and scope.kind == "screen":
+            monitor = seen.layout.find(call.args["screen"])
+            inside = monitor is None or monitor.device == scope.key
+        element = seen.element(call.args["element"]) if "element" in call.args else None
+        if inside and element is not None:
+            inside = scope.holds_point(element.rect.center, seen.layout)
+        if inside and scope.kind == "screen":
+            if call.tool == "drag":
+                for spec in (call.args["start"], call.args["end"]):
+                    if matches := _matching_elements(spec, seen):
+                        inside = inside and any(scope.holds_point(e.rect.center, seen.layout) for e in matches)
+            elif call.tool == "annotate" and (matches := _matching_elements(call.args["target"], seen, substring=True)):
+                inside = any(scope.holds_point(e.rect.center, seen.layout) for e in matches)
+        if inside and call.tool == "office" and call.args.get("op") == "paste_chart":
+            excel_windows = [w for w in seen.windows if office_mod.OFFICE_EXES.get(w.exe.casefold()) == "excel"]
+            for xl_win in excel_windows:
+                if (verdict := self._policy.read(xl_win)).tier is Tier.REFUSE:
+                    return _refused(verdict.why)
+                if not scope.holds(xl_win, seen.layout):
+                    return _limited(scope)
+        return None if inside else _limited(scope)
+
+    def _may_open(self, call: Call) -> bool:
+        """Return whether opening something keeps to the scope.
+
+        A screen scope allows it, and the new window is moved onto that screen. A program scope allows only starting
+        that program; a web address would open in whichever browser is the default, which may be another program.
+        """
+        scope = self._scope
+        if scope is None or scope.kind == "screen":
+            return True
+        if call.tool != "open_app":
+            return False
+        app = apps.match(call.args["name"], self._installed)
+        return app is not None and PureWindowsPath(app.target).name.casefold() == scope.key
+
+    def may_mark(self, call: Call, seen: Snapshot) -> Outcome | None:
+        """Return the refusal for showing ``call`` in Preview or Guide, else ``None``.
+
+        A mark is drawn over the user's screen, so it is judged like an annotation: never on a blocked window, and
+        never outside the scope.
+        """
+        if refused := self._outside(call, seen):
+            return refused
+        window = seen.windows[call.args["window"] - 1] if "window" in call.args else seen.active
+        verdict = self._policy.annotate(window)
+        if verdict.tier is Tier.REFUSE:
+            return _refused(verdict.why)
+        if call.tool == "write" and (element := seen.element(call.args["element"])) is not None and element.password:
+            return _refused("I do not type into password fields")
+        if call.tool == "press" and seen.focused is not None and seen.focused.password:
+            return _refused("I do not press keys in password fields")
+        if window is not None and self._ocr_password_hwnd == window.hwnd and call.tool in {"write", "press"}:
+            return _refused(
+                "I do not press keys in password fields"
+                if call.tool == "press"
+                else "I do not type into password fields"
+            )
+        return None
+
+    def spot_by_sight(self, what: str, seen: Snapshot) -> Point | None:
+        """Find a described spot by sight, as a click by sight would, without clicking; ``None`` if it is not found."""
+        if self._grounder is None:
+            return None
+        try:
+            return self._grounder.find(self._visible_region(seen), what, self._sensitive_rects(seen))
+        except (GrounderError, NeedsFreshLookError) as exc:
+            log.info("no spot for the preview: %s", exc)
+            return None
+
+    def glance(self, target: Element | None = None, look: bool = False) -> tuple[object, ...]:
+        """Return what changes when the person uses a control, for Guide (CR12). Only reads; nothing is kept.
+
+        Args:
+            target: The control pointed at. Its own state counts too, since a ribbon button seldom takes the keyboard.
+            look: Also compare a coarse grey picture of the window in front, for steps without a control, such as
+                scrolling, which change neither the window nor the control that has the keyboard.
+
+        Returns:
+            The window in front, its title, the state and place of the control that has the keyboard, and as asked
+            the state of ``target`` and the picture; equal tuples mean that nothing the person did shows yet.
+        """
+        front = windows.foreground(self._own_pids)
+        try:
+            focused = self._uia.focused()
+        except UiaError as exc:
+            log.info("no focused control: %s", exc)
+            focused = None
+        parts: list[object] = [front, win32.window_text(front) if front else "", _state(focused)]
+        if target is not None and not target.ocr:
+            try:
+                parts.append(_state(self._uia.live(target)))
+            except (UiaError, KeyError):
+                # Gone, or no longer readable: that is a change too, such as a dialog that closed.
+                parts.append("gone")
+        elif target is not None and target.ocr:
+            look = True
+        if look and front:
+            parts.append(self._thumbnail(front))
+        return tuple(parts)
+
+    def _thumbnail(self, hwnd: int) -> bytes:
+        """Return a tiny grey picture of a window, coarse enough that a blinking caret does not change it."""
+        rect = windows.rect_of(hwnd)
+        monitor = screens.read_layout().monitor_of(rect)
+        if monitor is None:
+            return b""
+        try:
+            picture = screens.capture(monitor.rect.intersect(rect)).convert("L").resize(THUMBNAIL)
+        except ScreenShotError as exc:
+            # Such as while Windows shows its secure desktop (UAC): that the picture is gone counts as a change.
+            log.info("no picture of the window: %s", exc)
+            return b""
+        return bytes(value // THUMBNAIL_STEP for value in picture.tobytes())
+
+    def _point_at(self, point: Point) -> None:
+        """Show the pointer ring on ``point`` and rest there before the click, so the person sees where it acts (CR12).
+
+        The guard is asked while it rests: the user may still stop the task.
+        """
+        now = time.perf_counter()
+        last = self._pointed
+        if (
+            last is not None
+            and abs(last[0].x - point.x) <= POINTED_SAME_PX
+            and abs(last[0].y - point.y) <= POINTED_SAME_PX
+            and now - last[1] < POINTED_SAME_S
+        ):
+            return
+        deadline = now + self._ui.point(point, self._pointer_hold)
+        while (left := deadline - time.perf_counter()) > 0:
+            self._guard.check_running()
+            time.sleep(min(0.05, left))
+        self._pointed = (point, time.perf_counter())
 
     def _active(self, seen: Snapshot) -> Window:
         if seen.active is None:
@@ -251,29 +800,119 @@ class Desktop:
     def _approve(self, verdict: Verdict, target: Rect | None = None, crop: Any = None) -> Outcome | None:
         """Return ``None`` when the action may run, else the outcome that ends it."""
         if verdict.tier is Tier.REFUSE:
-            return failed(f"not allowed: {verdict.why}")
+            return _refused(verdict.why)
         if verdict.tier is Tier.RUN:
             return None
-        question = Question(verdict.question, verdict.why, verdict.tier is Tier.ASK_STRICT, target, crop)
+        question = Question(
+            verdict.question, verdict.why, verdict.tier is Tier.ASK_STRICT, target, crop, lasting=verdict.lasting
+        )
         if not self._ui.confirm(question):
             return Outcome("declined", "the user said no. Do not try this again; use another way or finish")
         self._policy.grant(verdict)
         return None
 
+    def _wait_for_user(self, quiet: float = 0.4) -> float:
+        """Wait until Windows asks the user nothing and the user has paused; return the current time.
+
+        Raises:
+            NeedsFreshLookError: if Windows was still asking after :data:`SECURE_WAIT_S`.
+            Stopped, GuardDead: from the guard, also while waiting.
+        """
+        told, deadline = False, time.perf_counter() + SECURE_WAIT_S
+        while windows.windows_is_asking(self._own_pids):
+            self._guard.check_running()
+            if not told:
+                self._tell_waiting(WINDOWS_ASKS)
+                told = True
+            if time.perf_counter() > deadline:
+                raise NeedsFreshLookError("Windows was still asking you something, so I stopped waiting")
+            time.sleep(SECURE_POLL_S)
+        return self._wait_until_idle(quiet)
+
+    def _wait_until_idle(self, quiet: float = 0.4) -> float:
+        """Wait until the user has paused, saying so if needed, and take that back once they have; return the time.
+
+        Raises:
+            Stopped, GuardDead: from the guard, also while waiting.
+        """
+        if quiet == 0.4:
+            now = self._guard.wait_idle(on_wait=self._tell_waiting)
+        else:
+            now = self._guard.wait_idle(quiet, on_wait=self._tell_waiting)
+        if self._told_waiting:
+            # Otherwise the bar would go on saying that it waits while the step acts, and again after a question.
+            self._told_waiting = False
+            self._ui.resumed()
+        return now
+
+    def _tell_waiting(self, why: str = "") -> None:
+        """Say why nothing happens; the next :meth:`_wait_until_idle` takes it back once the wait is over."""
+        self._told_waiting = True
+        self._ui.waiting(why)
+
+    @contextlib.contextmanager
+    def _foreground_handoff(self) -> Iterator[None]:
+        """Restore captured foreground focus when an outer non-``perform`` foreground flow exits (CR17)."""
+        already_captured = self._fg_to_restore is not None
+        try:
+            yield
+        finally:
+            if not already_captured and self._fg_to_restore is not None:
+                restore_state, self._fg_to_restore = self._fg_to_restore, None
+                windows.restore_focus(restore_state, self._own_pids)
+                self._bg_since = time.perf_counter()
+
+    def _ensure_foreground(self) -> None:
+        """Wait for 2 s idle, ask to take the screen, and save focus to restore afterwards in background mode (CR17)."""
+        if not self._background or self._running_bg:
+            return
+        if self._fg_to_restore is None:
+            self._wait_for_user(FOREGROUND_IDLE_S)
+            if not self._ui.confirm(Question(FOREGROUND_QUESTION, FOREGROUND_WHY, False)):
+                raise _ForegroundDeclined
+            self._fg_to_restore = self._focus_guard.capture(self._own_pids)
+
     def _ready(self, window: Window) -> float:
         """Wait for the user to pause, bring ``window`` to the front, and return the start time for the guard."""
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if self._running_bg:
+            return time.perf_counter()
+        if self._background:
+            self._ensure_foreground()
+        else:
+            self._wait_for_user()
         front = windows.foreground(self._own_pids)
         if (
             front != window.hwnd
             and front not in windows.popups_of(window, self._own_pids)
             and not windows.focus(window.hwnd)
         ):
-            raise InputError(f'"{clean(window.title)}" did not come to the front')
+            raise InputError(f"{self._label_window(window)} did not come to the front")
         return time.perf_counter()
 
-    def _recheck(self, element: Element) -> Element:
+    def _recheck(self, element: Element, seen: Snapshot | None = None, *, ignore_occluding: bool = False) -> Element:
         """Read the control again, scrolling it into view if needed, and make sure it is still the one chosen."""
+        if element.ocr:
+            if not windows.exists(element.hwnd):
+                raise NeedsFreshLookError("the window closed before I could act")
+            if seen is not None and seen.active is not None:
+                region = self._visible_region(seen)
+                if self._ocr is not None:
+                    try:
+                        # Bypass the thumbnail cache so recheck always verifies live pixels (CR15).
+                        result = self._ocr.read_region(
+                            region, mask=self._picture_mask(seen, include_occluding=not ignore_occluding), hwnd=0
+                        )
+                    except (OcrError, ScreenShotError, OSError) as exc:
+                        raise NeedsFreshLookError("the screen could not be read before I could act") from exc
+                    still_there = any(
+                        word_matches(element.name, w.text, allow_fuzzy=True)
+                        and abs(w.rect.center.x - element.rect.center.x) <= 60
+                        and abs(w.rect.center.y - element.rect.center.y) <= 40
+                        for w in result.words
+                    )
+                    if not still_there:
+                        raise NeedsFreshLookError("the screen changed before I could act")
+            return element
         if element.offscreen:
             self._uia.scroll_into_view(element)
         now = self._uia.live(element)
@@ -290,25 +929,56 @@ class Desktop:
         chosen = seen.element(call.args["element"])
         assert chosen is not None  # noqa: S101 - the number was checked against this snapshot
         kind = call.args["kind"]
-        element = self._recheck(chosen)
-        self._ui.highlight(element.rect)
+        element = self._recheck(chosen, seen)
+        if not self._running_bg:
+            self._ui.highlight(element.rect)
         verdict = self._policy.click(element, window, kind, picked=self._recent.was_picked(chosen))
         if stop := self._approve(verdict, element.rect):
             return stop
         if verdict is not RUN:
-            element = self._recheck(chosen)
+            element = self._recheck(chosen, seen)
             self._require_same_window(window)
-        since = self._ready(window)
-        before = self._pixels(window)
-        self._guard.check(since)
-        if element.type == "Document" and kind != "right":
-            # The middle of a page can be any button or link, so a page gets the keyboard without the mouse.
-            self._uia.focus(element)
-            return Outcome("ok", f"{element.label()} has the keyboard now; write text or press keys")
-        done = self._uia.activate(element) if kind == "left" else None
-        if done is None:
-            self._click_at(element, window, kind, since)
+        if self._running_bg:
+            self._check_bg_input(window)
+            before: tuple[Rect, Any] | None = (
+                self._pixels(window) if windows.foreground(self._own_pids) == window.hwnd else None
+            )
+            if self._ocr_password_hwnd == window.hwnd and not _may_be_ocr_password_field(element):
+                self._ocr_password_hwnd = None
+            done = self._uia.activate(element, background=True)
+            if done is None:
+                raise NeedsFreshLookError("that control cannot be clicked in the background")
+        else:
+            since = self._ready(window)
+            if self._background:
+                self._require_same_window(window)
+                element = self._recheck(chosen, seen, ignore_occluding=True)
+            before = self._pixels(window)
+            if element.ocr:
+                self._click_ocr(element, window, kind, since)
+                if is_password_label(element.name) or (element.ocr_line and is_password_label(element.ocr_line)):
+                    self._ocr_password_hwnd = window.hwnd
+                elif self._ocr_password_hwnd == window.hwnd:
+                    self._ocr_password_hwnd = None
+            else:
+                if self._ocr_password_hwnd == window.hwnd and not _may_be_ocr_password_field(element):
+                    self._ocr_password_hwnd = None
+                # Also before an accessibility action: to the person it is a click on that control.
+                self._point_at(element.rect.center)
+                self._guard.check(since)
+                if element.type == "Document" and kind != "right":
+                    # The middle of a page can be any button or link, so a page gets the keyboard without the mouse.
+                    self._uia.focus(element)
+                    return Outcome("ok", f"{element.label()} has the keyboard now; write text or press keys")
+                done = self._uia.activate(element) if kind == "left" else None
+                if done is None:
+                    self._click_at(element, window, kind, since)
         outcome = self._verify(seen, goal, before, element)
+        if self._running_bg and outcome.status == "failed" and element.type == "MenuItem":
+            # Owner-drawn menus often ignore Invoke silently when not in front; learn and retry in foreground.
+            if self._learned_fg.mark(window.exe, element):
+                self.newly_learned_fg = True
+            return failed("this menu item did not respond in the background; try again in the foreground")
         if outcome.status == "failed" and self._policy.user_named(element.name):
             # The user asked for exactly this control, so it is done even if the app shows no reaction.
             return Outcome(
@@ -318,6 +988,18 @@ class Desktop:
             return Outcome(outcome.status, f"{outcome.text}, but not opened; kind=double opens it")
         return outcome
 
+    def _click_ocr(self, element: Element, window: Window, kind: str, since: float) -> None:
+        """Click the centre of an OCR target's bounding box after verifying it is uncovered."""
+        layout = screens.read_layout()
+        visible = layout.visible_part(element.rect.intersect(windows.rect_of(element.hwnd)))
+        if visible is None or visible.area <= 0:
+            raise InputError(f"{element.label()} is outside the visible part of the window")
+        point = element.rect.center if visible.contains(element.rect.center) else visible.center
+        self._point_at(point)
+        self._guard.check(since)
+        self._require_hit(point, window)
+        self._inputs.click(point, kind, layout, since)
+
     def _click_at(self, element: Element, window: Window, kind: str, since: float) -> None:
         """Click a control at a point where nothing lies over it, its middle if possible."""
         layout = screens.read_layout()
@@ -326,6 +1008,8 @@ class Desktop:
             for point in visible.probe_points() if visible else []:
                 root = windows.root_at(point)
                 if root == element.hwnd and self._uia.hits(element, point):
+                    self._point_at(point)
+                    # Checked after the ring's rest, right before the click: something may have covered the spot.
                     self._require_hit(point, window)
                     self._inputs.click(point, kind, layout, since)
                     return
@@ -359,6 +1043,65 @@ class Desktop:
                 if windows.root_at(point) != window.hwnd:
                     raise InputError("a dialog or another window covers the canvas; close it first")
 
+    def _do_ask_secret(self, call: Call, seen: Snapshot, _goal: str) -> Outcome:
+        """Let the physical owner supply one secret, then revalidate its field before writing it once."""
+        if self._background:
+            return failed("the secret box needs the foreground; turn off background mode first")
+        window = self._active(seen)
+        chosen = seen.element(call.args["element"])
+        assert chosen is not None  # noqa: S101 - validated against this snapshot
+        element = self._recheck(chosen)
+        if element.runtime_id != chosen.runtime_id:
+            return failed("the field changed before the secret box opened; nothing was typed")
+        address = self._uia.address(window.hwnd) if window.exe.casefold() in BROWSERS else ""
+        verdict = self._policy.ask_secret(element, window, enabled=self._secret_box, address=address)
+        if verdict.tier is Tier.REFUSE:
+            return _refused(verdict.why)
+        ask = getattr(self._ui, "ask_secret", None)
+        if not callable(ask):
+            return failed("this interface cannot open the secret box")
+        value = ask(SecretRequest(window, replace(element, value=""), address))
+        if value is None:
+            return Outcome("declined", "the secret box was cancelled; nothing was typed")
+        if not isinstance(value, bytearray):
+            return failed("the secret box returned an invalid value; nothing was typed")
+        if id(value) in self._used_secret_ids:
+            return failed("this secret was already used; ask the person for a new one")
+        self._used_secret_ids.add(id(value))
+        try:
+            if not value:
+                return failed("the secret was empty or already used; nothing was typed")
+            if windows.foreground(self._own_pids) != window.hwnd or not windows.exists(window.hwnd):
+                raise NeedsFreshLookError("the window changed while the secret box was open; nothing was typed")
+            current_window = windows.describe(window.hwnd)
+            if (current_window.title, current_window.exe, current_window.pid) != (window.title, window.exe, window.pid):
+                raise NeedsFreshLookError("the window changed while the secret box was open; nothing was typed")
+            current = self._uia.live(chosen)
+            if not current.same_as(element) or current.runtime_id != element.runtime_id:
+                raise NeedsFreshLookError("the field changed while the secret box was open; nothing was typed")
+            if not is_secret_field(current) or (element.password and not current.password):
+                raise NeedsFreshLookError("the field is no longer a secret field; nothing was typed")
+            if not self._uia.has_focus(current):
+                raise NeedsFreshLookError("the field no longer has focus; nothing was typed")
+            current_address = self._uia.address(window.hwnd) if window.exe.casefold() in BROWSERS else ""
+            if current_address != address:
+                raise NeedsFreshLookError("the sign-in address changed while the secret box was open")
+            still_allowed = self._policy.ask_secret(
+                current, current_window, enabled=self._secret_box, address=current_address
+            )
+            if still_allowed.tier is Tier.REFUSE:
+                return _refused(still_allowed.why)
+            text = bytes(value).decode("utf-8")
+            if not self._uia.set_value(current, text):
+                since = time.perf_counter()
+                self._guard.check(since)
+                self._inputs.type_text(text, window.hwnd, since)
+            return Outcome("ok", f"secret entered into {clean(element.name)} in {clean(window.exe)}")
+        except UnicodeDecodeError:
+            return failed("the secret was not valid UTF-8; nothing was typed")
+        finally:
+            value[:] = b"\0" * len(value)
+
     def _do_write(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = self._active(seen)
         chosen = seen.element(call.args["element"])
@@ -369,28 +1112,49 @@ class Desktop:
             return self._rename(element, window, text, seen, goal)
         if window.exe.casefold() in CALCULATORS:
             return self._type_sum(text, window, seen, goal)
-        if element.type not in {"Edit", "Document", "ComboBox", "Spinner"}:
+        is_range = "RangeValue" in element.patterns and "RangeReadOnly" not in element.patterns
+        if element.type not in {"Edit", "Document", "ComboBox", "Spinner"} and not (is_range and self._running_bg):
             return failed(f"{element.label()} is not a text field")
         outward = window.exe.casefold() in OUTWARD
         if not element.multiline or outward:
             # A line break is Enter, and Enter submits one-line fields and sends chat messages.
             text = re.sub(r"\s*\n\s*", " ", text).strip()
-        self._ui.highlight(element.rect)
-        verdict = self._policy.write(element, window, text, mode)
+        if not self._running_bg:
+            self._ui.highlight(element.rect)
+        verdict = self._policy.write(
+            element, window, text, mode, after_ocr_password=self._ocr_password_hwnd == window.hwnd
+        )
         if stop := self._approve(verdict, element.rect):
             return stop
         if verdict is not RUN:
             element = self._recheck(chosen)
             self._require_same_window(window)
-        since = self._ready(window)
         old = element.value.strip()
         if is_rename_box(element, window):
             text = with_extension(text, old)
         if mode == "add" and old:
             text = text.lstrip()
             text = ("\n" if element.type == "Document" and not outward else " ") + text
-        self._guard.check(since)
         whole = element.value + text if mode == "add" else text
+        if self._running_bg:
+            self._check_bg_input(window)
+            wrote = can_set_directly(element, outward, mode) and self._uia.set_value(element, whole)
+            if (
+                not wrote
+                and "RangeValue" in element.patterns
+                and "RangeReadOnly" not in element.patterns
+                and background.is_finite_number(text)
+                and hasattr(self._uia, "set_range_value")
+            ):
+                wrote = self._uia.set_range_value(element, float(text.strip()))
+            if not wrote:
+                raise NeedsFreshLookError("that field cannot be written in the background")
+            return self._written(chosen, text.strip(), old if mode == "add" else "")
+        since = self._ready(window)
+        if self._background:
+            self._require_same_window(window)
+            element = self._recheck(chosen)
+        self._guard.check(since)
         if not (can_set_directly(element, outward, mode) and self._uia.set_value(element, whole)):
             self._type_into(element, window, text, mode, since)
         written = self._written(chosen, text.strip(), old if mode == "add" else "")
@@ -476,20 +1240,50 @@ class Desktop:
             if window.exe.casefold() in CALCULATORS:
                 return self._type_sum(call.args["keys"], window, seen, goal)
             return failed(str(exc))
-        if str(chord) in {"ctrl+s", "ctrl+shift+s"} and not self._policy.wants_saving():
-            # Small planners like to save when a task is finished, which opens dialogs nobody asked for.
+        if str(chord) in {"ctrl+s", "ctrl+shift+s"} and not self._policy.origin and not self._policy.wants_saving():
+            # Small planners like to save when a task is finished, which opens dialogs nobody asked for. Another agent
+            # (CR11) has no words of the user to ask with, and saving is its own decision; its dialogs are judged.
             return Outcome("ok", "skipped: the goal does not ask to save. If nothing else is missing, use done")
-        since = self._ready(window)
-        focused = self._uia.focused()
-        verdict = self._policy.press(chord, focused, window)
-        if stop := self._approve(verdict, focused.rect if focused else None):
-            return stop
-        if verdict is not RUN:
-            self._require_same_window(window)
+        if self._background:
+            # Judge refusals and snapshot focus before asking for the foreground screen (CR17).
+            pre_verdict = self._policy.press(
+                chord, seen.focused, window, after_ocr_password=self._ocr_password_hwnd == window.hwnd
+            )
+            if pre_verdict.tier is Tier.REFUSE:
+                return _refused(pre_verdict.why)
+            if stop := self._approve(pre_verdict, seen.focused.rect if seen.focused else None):
+                return stop
             since = self._ready(window)
-            now = self._uia.focused()
-            if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
-                raise NeedsFreshLookError("the keyboard focus changed before I could act")
+            self._require_same_window(window)
+            focused = self._uia.focused()
+            if (focused is None) != (seen.focused is None) or (
+                focused and seen.focused and not focused.same_as(seen.focused)
+            ):
+                verdict = self._policy.press(
+                    chord, focused, window, after_ocr_password=self._ocr_password_hwnd == window.hwnd
+                )
+                if stop := self._approve(verdict, focused.rect if focused else None):
+                    return stop
+                if verdict is not RUN:
+                    self._require_same_window(window)
+                    since = self._ready(window)
+                    now = self._uia.focused()
+                    if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
+                        raise NeedsFreshLookError("the keyboard focus changed before I could act")
+        else:
+            since = self._ready(window)
+            focused = self._uia.focused()
+            verdict = self._policy.press(
+                chord, focused, window, after_ocr_password=self._ocr_password_hwnd == window.hwnd
+            )
+            if stop := self._approve(verdict, focused.rect if focused else None):
+                return stop
+            if verdict is not RUN:
+                self._require_same_window(window)
+                since = self._ready(window)
+                now = self._uia.focused()
+                if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
+                    raise NeedsFreshLookError("the keyboard focus changed before I could act")
         before = self._pixels(window)
         self._inputs.press(chord, windows.foreground(self._own_pids), since)
         outcome = self._verify(seen, goal, before, focused)
@@ -501,34 +1295,224 @@ class Desktop:
             )
         return outcome
 
+    def _do_hold(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        window = self._active(seen)
+        try:
+            chord = parse_hold(call.args["keys"])
+        except UnknownKeyError as exc:
+            return failed(str(exc))
+        try:
+            seconds = float(call.args["seconds"])
+        except (KeyError, ValueError):
+            return failed("hold duration must be between 0.1 and 10 seconds")
+        if not MIN_HOLD_S <= seconds <= MAX_HOLD_S:
+            return _refused(f"hold duration must be between {MIN_HOLD_S:g} and {MAX_HOLD_S:g} seconds")
+        since = self._ready(window)
+        focused = self._uia.focused()
+        verdict = self._policy.hold(
+            chord, seconds, focused, window, after_ocr_password=self._ocr_password_hwnd == window.hwnd
+        )
+        if stop := self._approve(verdict, focused.rect if focused else None):
+            return stop
+        self._require_same_window(window)
+        if verdict is not RUN:
+            since = self._ready(window)
+            now = self._uia.focused()
+            if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
+                raise NeedsFreshLookError("the keyboard focus changed before I could act")
+        self._inputs.hold(chord, seconds, window.hwnd, since)
+        return Outcome("ok", f"held {chord} for {seconds:g} s")
+
+    def _do_office(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Run one fixed, allow-listed Office COM operation on the active Excel, Word or PowerPoint window (CR20)."""
+        self._guard.check_running()
+        try:
+            op, args = office_mod.parse_and_validate(call.args["op"], call.args["args"])
+        except office_mod.OfficeValidationError as exc:
+            return failed(str(exc))
+        window = seen.active
+        needed = office_mod.OP_APP[op]
+        if window is not None and self._policy.is_sensitive(window):
+            refusal = self._policy.office(op, args, window)
+            return _refused(refusal.why)
+        if window is None or office_mod.OFFICE_EXES.get(window.exe.casefold()) != needed:
+            label = office_mod.APP_DISPLAY[needed]
+            return failed(f"no {label} document is in front; falling back to the screen")
+        expected_by_app: dict[office_mod.OfficeApp, list[tuple[int, str]]] = {needed: [(window.hwnd, window.title)]}
+        excel_windows: list[Window] = []
+        if op == "paste_chart":
+            excel_windows = [w for w in seen.windows if office_mod.OFFICE_EXES.get(w.exe.casefold()) == "excel"]
+            if not excel_windows:
+                return failed("no Excel workbook window is open; falling back to the screen")
+            for xl_win in excel_windows:
+                if self._policy.is_sensitive(xl_win):
+                    refusal = self._policy.office(op, args, xl_win)
+                    return _refused(refusal.why)
+                if self._scope is not None and not self._scope.holds(xl_win, seen.layout):
+                    return _limited(self._scope)
+            expected_by_app["excel"] = [(w.hwnd, w.title) for w in excel_windows]
+        verdict = self._policy.office(op, args, window)
+        if stop := self._approve(verdict):
+            return stop
+        self._guard.check_running()
+        if verdict is not RUN:
+            self._require_same_window(window)
+        if op == "paste_chart":
+            for xl_win in excel_windows:
+                if not windows.exists(xl_win.hwnd):
+                    raise NeedsFreshLookError("the Excel window closed before I could act")
+                live_xl = windows.describe(xl_win.hwnd)
+                if self._policy.is_sensitive(live_xl):
+                    refusal = self._policy.office(op, args, live_xl)
+                    return _refused(refusal.why)
+                if live_xl.title != xl_win.title or office_mod.OFFICE_EXES.get(live_xl.exe.casefold()) != "excel":
+                    raise NeedsFreshLookError("the Excel window changed before I could act")
+                if self._scope is not None and not self._scope.holds(live_xl, seen.layout):
+                    return _limited(self._scope)
+        backend = self._office or office_mod.ComOfficeBackend()
+        checked = _CheckedOfficeBackend(backend, expected_by_app, self._policy.is_blocked_title)
+        try:
+            result = office_mod.execute(checked, op, args)
+        except office_mod.OfficeRefusedError as exc:
+            return _refused(str(exc))
+        except office_mod.OfficeUnavailableError as exc:
+            return failed(f"{exc}; falling back to the screen")
+        except (office_mod.OfficeValidationError, office_mod.OfficeError) as exc:
+            return failed(str(exc))
+        return Outcome("ok", result.message, note=result.backup_note)
+
+    def _do_repeat(self, call: Call, _seen: Snapshot, goal: str) -> Outcome:
+        from openskydive import repeat
+
+        action = call.args["action"]
+        target = str(call.args["target"])
+        until = call.args["until"]
+        value = str(call.args["value"])
+        try:
+            max_rounds = min(repeat.MAX_ROUNDS, max(1, int(call.args["max_rounds"])))
+        except ValueError:
+            return failed("max_rounds must be an integer between 1 and 500")
+        stop_target = ""
+        max_seconds = repeat.MAX_SECONDS
+        if until == "gone":
+            stop_target = value or target
+        elif until == "text":
+            stop_target = value
+        elif until == "count":
+            try:
+                max_rounds = min(max_rounds, max(1, int(value)))
+            except ValueError:
+                return failed("count value must be an integer between 1 and 500")
+        elif until == "time":
+            try:
+                max_seconds = min(repeat.MAX_SECONDS, max(0.1, float(value)))
+            except ValueError:
+                return failed("time value must be seconds between 0.1 and 7200")
+        if "max_seconds" in call.args:
+            try:
+                max_seconds = min(max_seconds, max(0.1, float(call.args["max_seconds"])))
+            except ValueError:
+                return failed("max_seconds must be seconds between 0.1 and 7200")
+        raw_click_kind = str(call.args.get("click_kind", "left"))
+        click_kind: Literal["left", "double", "right"] = (
+            "double" if raw_click_kind == "double" else "right" if raw_click_kind == "right" else "left"
+        )
+        spec = repeat.RepeatSpec(
+            action=action,
+            target=target,
+            stop=repeat.StopCondition(until, stop_target, max_rounds=max_rounds, max_seconds=max_seconds),
+            click_kind=click_kind,
+        )
+        base_policy = self._policy
+        desk = self
+
+        class _FreshPolicyDesk:
+            """Re-evaluates a fresh Policy every round so grants never leak across different targets."""
+
+            def observe(self, obs_goal: str) -> Snapshot:
+                return desk.observe(obs_goal)
+
+            def perform(self, step_call: Call, step_seen: Snapshot, step_goal: str) -> Outcome:
+                saved_policy = desk._policy
+                saved_ui = desk._ui
+                desk._policy = Policy(base_policy._said_text, tuple(base_policy._blocked), origin=base_policy.origin)
+                desk._ui = runner.approver
+                try:
+                    return desk.perform(step_call, step_seen, step_goal)
+                finally:
+                    desk._policy = saved_policy
+                    desk._ui = saved_ui
+
+        runner = repeat.RepeatRunner(_FreshPolicyDesk(), self._guard, self._ui)
+        res = runner.run(spec, goal)
+        if res.reason == "stopped":
+            raise Stopped("stopped by the user")
+        if res.reason == "gone" and res.rounds == 0:
+            return Outcome("failed", res.message)
+        if res.reason in {"condition", "gone", "count", "time"}:
+            return Outcome("ok", res.message)
+        if res.reason == "declined":
+            return Outcome("declined", res.message)
+        return Outcome(
+            "failed",
+            res.message,
+            refused=res.reason == "refused",
+            limit=res.message if res.reason == "limit" else "",
+        )
+
     def _do_scroll(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = self._active(seen)
+        direction = call.args["direction"]
+        if self._running_bg:
+            self._check_bg_input(window)
+            if not hasattr(self._uia, "scroll") or not self._uia.scroll(window.hwnd, direction):
+                raise NeedsFreshLookError("the window does not support background scrolling")
+            before: tuple[Rect, Any] | None = (
+                self._pixels(window) if windows.foreground(self._own_pids) == window.hwnd else None
+            )
+            outcome = self._verify(seen, goal, before, None)
+            return (
+                Outcome("ok", "the content moved")
+                if outcome.status == "ok"
+                else failed("nothing moved; this may be the end")
+            )
         since = self._ready(window)
         layout = screens.read_layout()
         point = layout.click_point(windows.rect_of(window.hwnd))
         if point is None:
             return failed("the window is not visible")
         self._require_hit(point, window)
-        before = self._pixels(window)
-        direction = call.args["direction"]
+        before_px = self._pixels(window)
         notches = SCROLL_ALL_NOTCHES if direction in {"top", "bottom"} else SCROLL_NOTCHES
         self._inputs.wheel(point, notches if direction in {"up", "top"} else -notches, layout, since)
-        outcome = self._verify(seen, goal, before, None)
+        outcome = self._verify(seen, goal, before_px, None)
         return (
             Outcome("ok", "the content moved")
             if outcome.status == "ok"
             else failed("nothing moved; this may be the end")
         )
 
+    def _label_window(self, window: Window) -> str:
+        """Return a quoted window title, or a neutral phrase for a sensitive window when an agent drives."""
+        if self._policy.origin and self._policy.is_sensitive(window):
+            return _HIDDEN_WINDOW
+        return f'"{clean(window.title)}"'
+
     def _do_switch_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = seen.windows[call.args["window"] - 1]
         if window.hwnd not in self._visited and not self._is_meant(window, seen):
-            return failed(f'the user did not mention "{clean(window.title)}"')
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+            return failed(f"the user did not mention {self._label_window(window)}")
+        if self._running_bg:
+            if window.minimized:
+                windows.show_no_activate(window.hwnd)
+            self._bg_target = window.hwnd
+            self._target = window.hwnd
+            return Outcome("ok", f"{self._label_window(window)} is now targeted in the background")
+        self._wait_for_user()
         if not windows.focus(window.hwnd):
-            return failed(f'"{clean(window.title)}" did not come to the front')
+            return failed(f"{self._label_window(window)} did not come to the front")
         self._target = window.hwnd
-        return Outcome("ok", f'"{clean(window.title)}" is now active')
+        return Outcome("ok", f"{self._label_window(window)} is now active")
 
     def _do_move_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = seen.windows[call.args["window"] - 1]
@@ -537,16 +1521,27 @@ class Desktop:
         if monitor is None:
             return failed("there is no such screen")
         if not self._is_meant(window, seen):
-            return failed(f'the user did not mention "{clean(window.title)}"; open or choose the right window first')
+            return failed(
+                f"the user did not mention {self._label_window(window)}; open or choose the right window first"
+            )
         if layout.monitor_of(window.rect) == monitor and not window.minimized:
             return Outcome("ok", f"the window is already on {layout.name_of(monitor)}")
         if window.hwnd in self._moved:
             # After "put it on the other screen", the first screen is the other one, and a small model moves it back.
             return Outcome("ok", "it was moved already; use done if nothing else is missing")
-        self._guard.wait_idle(on_wait=self._ui.waiting)
-        if not windows.move_to(window.hwnd, monitor, layout):
+        if not self._running_bg:
+            self._wait_for_user()
+        moved = (
+            windows.move_to(window.hwnd, monitor, layout, activate=False)
+            if self._running_bg
+            else windows.move_to(window.hwnd, monitor, layout)
+        )
+        if not moved:
             return failed("the window did not move")
-        windows.focus(window.hwnd)
+        if self._running_bg:
+            self._bg_target = window.hwnd
+        else:
+            windows.focus(window.hwnd)
         self._target = window.hwnd
         self._moved.add(window.hwnd)
         return Outcome("ok", f"the window is now on {layout.name_of(monitor)}")
@@ -554,13 +1549,15 @@ class Desktop:
     def _do_arrange_window(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window, how = seen.windows[call.args["window"] - 1], call.args["how"]
         if not self._is_meant(window, seen):
-            return failed(f'the user did not mention "{clean(window.title)}"')
-        if stop := self._approve(self._policy.arrange(window)):
+            return failed(f"the user did not mention {self._label_window(window)}")
+        if stop := self._approve(self._policy.arrange(window, how)):
             return stop
-        self._guard.wait_idle(on_wait=self._ui.waiting)
-        if not windows.arrange(window.hwnd, how, screens.read_layout()):
+        if not self._running_bg:
+            self._wait_for_user()
+        if not windows.arrange(window.hwnd, how, screens.read_layout(), activate=not self._running_bg):
             if how == "close":
-                windows.focus(window.hwnd)
+                if not self._running_bg:
+                    windows.focus(window.hwnd)
                 return Outcome("unverified", "it did not close yet; it may be asking about unsaved changes")
             return failed("the window did not change")
         return Outcome(
@@ -586,9 +1583,12 @@ class Desktop:
         app = apps.match(wanted, self._installed)
         if app is None:
             return failed(f'no installed app matches "{clean(wanted)}"')
-        if stop := self._approve(self._policy.open_app(app.name, app.target)):
+        if stop := self._approve(self._policy.open_app(app.name, app.target, admin=_needs_admin(app))):
             return stop
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if self._background:
+            self._ensure_foreground()
+        else:
+            self._wait_for_user()
         return self._start(lambda: apps.launch(app), app.name)
 
     def _do_open_url(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
@@ -597,7 +1597,10 @@ class Desktop:
             url = f"https://{url}"
         if stop := self._approve(self._policy.open_url(url)):
             return stop
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if self._background:
+            self._ensure_foreground()
+        else:
+            self._wait_for_user()
         return self._start(lambda: apps.open_url(url), "the browser")
 
     def _start(self, launch: Callable[[], None], name: str) -> Outcome:
@@ -609,7 +1612,8 @@ class Desktop:
         except (OSError, ValueError) as exc:
             log.info("launch failed: %s", type(exc).__name__)
             return failed(f"Windows could not start {clean(name)}")
-        deadline = time.perf_counter() + APP_START_S
+        wait_start = time.perf_counter()
+        deadline = wait_start + APP_START_S
         while time.perf_counter() < deadline:
             self._guard.check_running()
             time.sleep(0.1)
@@ -629,39 +1633,201 @@ class Desktop:
                 )
             )
             if hit:
+                self.last_react_ms += (time.perf_counter() - wait_start) * 1000
                 self._target = hit.hwnd
+                if self._background:
+                    self._bg_target = hit.hwnd
                 self._opened.add(hit.hwnd)
                 windows.focus(hit.hwnd)
                 layout = screens.read_layout()
+                self._into_scope(hit.hwnd, layout)
                 monitor = layout.monitor_of(windows.rect_of(hit.hwnd))
                 where = f" on {layout.name_of(monitor)}" if monitor else ""
                 verb = "opened" if new else "is now active"
-                return Outcome("ok", f'window "{clean(win_title(hit.hwnd))}" {verb}{where}')
+                label = self._label_window(windows.describe(hit.hwnd))
+                # _HIDDEN_WINDOW already starts with "a window", so omit the leading "window " prefix.
+                subject = label if label == _HIDDEN_WINDOW else f"window {label}"
+                return Outcome("ok", f"{subject} {verb}{where}")
+        self.last_react_ms += (time.perf_counter() - wait_start) * 1000
         return Outcome("unverified", f"asked Windows to start {clean(name)}, but no window appeared yet")
+
+    def _into_scope(self, hwnd: int, layout: Layout) -> None:
+        """Move a window that this task just opened onto the screen of a screen scope, where Windows may not put it."""
+        scope = self._scope
+        if scope is None or scope.kind != "screen":
+            return
+        monitor = next((m for m in layout.monitors if m.device == scope.key), None)
+        now = layout.monitor_of(windows.rect_of(hwnd))
+        if monitor is not None and now != monitor and not windows.move_to(hwnd, monitor, layout):
+            log.info("the new window could not be moved onto %s", scope.name)
+
+    def open_file(self, path: Path, roots: list[Path]) -> Outcome:
+        """Open a user file with its usual program, keeping to the active scope (CR7, CR12)."""
+        if stop := self._opening_refused(files.opener_of(path)):
+            return stop
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                return self._start(lambda: files.open_file(path, roots), path.name)
+        except _ForegroundDeclined:
+            return Outcome("declined", "the user did not give the screen; use a background-capable action or finish")
+
+    def _opening_refused(self, program: str = "") -> Outcome | None:
+        """Refuse opening a page or a program window under a program scope for another program (CR12).
+
+        ``program`` is the file of what opens, such as ``notepad.exe``; empty for the default browser, which may be any.
+        """
+        scope = self._scope
+        if scope is None or scope.kind == "screen" or (program and program == scope.key):
+            return None
+        return _limited(scope)
 
     def _do_look(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         if self._grounder is None:
             return failed("the vision model is off because GPU memory is short")
         region = self._visible_region(seen)
-        mask = self._sensitive_rects(seen)
+        mask = list(dict.fromkeys([*self._sensitive_rects(seen), *self._occluding_rects(seen)]))
+        # The picture paints a blocked window over, so its text must not reach the vision model either; the answer
+        # could quote it, and for another agent (CR11) it leaves the computer.
+        hidden = seen.active is not None and self._policy.is_sensitive(seen.active)
+        text = "" if hidden else readable_text(seen)
+        if (
+            self._ocr is not None
+            and seen.active is not None
+            and not seen.active.elevated
+            and not self._policy.is_sensitive(seen.active)
+        ):
+            try:
+                ocr_result = self._ocr.read_region(region, mask=self._picture_mask(seen), hwnd=seen.active.hwnd)
+                if ocr_result.text.strip():
+                    text = f"{text}\n{ocr_result.text}".strip()[:4000] if text else ocr_result.text[:4000]
+            except (OcrError, ScreenShotError, OSError) as exc:
+                log.info("look OCR failed: %s", exc)
         try:
             return Outcome(
                 "ok",
-                f'"{clean(self._grounder.describe(region, call.args["question"], readable_text(seen), mask), 500)}"',
+                f'"{clean(self._grounder.describe(region, call.args["question"], text, mask), 500)}"',
             )
         except GrounderError as exc:
             return failed(str(exc))
 
+    def _occluding_rects(self, seen: Snapshot) -> list[Rect]:
+        """Return rectangles of non-minimized windows ordered in front of ``seen.active`` (CR17)."""
+        if seen.active is None:
+            return []
+        active_hwnd = seen.active.hwnd
+        before_active: list[Window] = []
+        found_active = False
+        for win in seen.windows:
+            if win.hwnd == active_hwnd:
+                found_active = True
+                break
+            if not win.minimized:
+                before_active.append(win)
+        if not found_active or not before_active:
+            return []
+        popups = set(windows.popups_of(seen.active, self._own_pids))
+        return [w.rect for w in before_active if w.hwnd not in popups]
+
     def _sensitive_rects(self, seen: Snapshot) -> list[Rect]:
-        return [w.rect for w in seen.windows if not w.minimized and self._policy.is_sensitive(w)]
+        """Return what every picture masks: blocked windows, and windows outside the scope lying in front (CR12)."""
+        return [w.rect for w in seen.windows if not w.minimized and self._policy.is_sensitive(w)] + list(seen.covered)
+
+    def _picture_mask(self, seen: Snapshot, *, include_occluding: bool = True) -> list[Rect]:
+        """Return all rectangles painted over in pictures: blocked windows, occluding windows, passwords and bar."""
+        rects = self._sensitive_rects(seen)
+        if include_occluding:
+            rects.extend(self._occluding_rects(seen))
+        rects.extend(seen.password_rects)
+        rects.extend(e.rect for e in seen.elements if e.password)
+        if seen.focused is not None and seen.focused.password:
+            rects.append(seen.focused.rect)
+        if (bar := self._bar_rect()) is not None:
+            rects.append(bar)
+        return list(dict.fromkeys(rects))
+
+    def capture_step_picture(self, seen: Snapshot) -> Any:
+        """Capture and mask a 480 px picture of the active window after a step when ``history_pictures`` is on."""
+        if not self.history_pictures_on or seen.active is None:
+            return None
+        try:
+            region = self._visible_region(seen)
+        except NeedsFreshLookError:
+            return None
+        try:
+            image = screens.capture(region)
+        except ScreenShotError as exc:
+            log.info("no history picture captured: %s", exc)
+            return None
+        masked = screens.mask_rects(image, region, self._picture_mask(seen))
+        if max(masked.size) > 480:
+            from PIL import Image
+
+            masked.thumbnail((480, 480), Image.Resampling.LANCZOS)
+        return masked
+
+    def agent_picture(self, seen: Snapshot, longest: int = 1280) -> Any:
+        """Return a picture of ``seen.active`` only, for another agent (CR11), or ``None`` when there is none to take.
+
+        The window's part of its screen is taken, with everything painted over that pictures always hide: blocked
+        windows, windows lying in front of it, password fields and the bar. A blocked window gives no picture at all.
+        """
+        if seen.active is None or self._policy.is_sensitive(seen.active):
+            return None
+        try:
+            region = self._visible_region(seen)
+            image = screens.capture(region)
+        except (NeedsFreshLookError, ScreenShotError) as exc:
+            log.info("no picture for an agent: %s", exc)
+            return None
+        masked = screens.mask_rects(image, region, self._picture_mask(seen))
+        if max(masked.size) > longest:
+            from PIL import Image
+
+            masked.thumbnail((longest, longest), Image.Resampling.LANCZOS)
+        return masked
+
+    def read_window(self, window: Window) -> str:
+        """Return everything ``window`` says, for another agent (CR11): its page if it shows one, else its controls.
+
+        Password fields are never read. A window that the rules refuse is not read either.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+        verdict = self._policy.read(window)
+        if verdict.tier is Tier.REFUSE:
+            raise UiaError(f"not allowed: {verdict.why}")
+        page = self._uia.page(window.hwnd)
+        if page is not None and page.raw.strip():
+            return f"{window.title}\n{page.raw}"
+        return str(self._uia.text(window.hwnd))
 
     def _visible_region(self, seen: Snapshot) -> Rect:
-        """Return the active window's part of its monitor, or the main monitor when no window is active."""
+        """Return the active window's part of its monitor, or the main monitor when no window is active.
+
+        With a scope (CR12) the picture stays inside it: without an active window, a screen scope gives its screen and
+        a program scope gives nothing to look at.
+
+        Raises:
+            NeedsFreshLookError: if a program scope is set and none of its windows is active.
+        """
+        scope = self._scope
         if seen.active is None:
-            return seen.layout.main.rect
+            if scope is None:
+                return seen.layout.main.rect
+            if (area := scope.area(seen.layout)) is None:
+                raise NeedsFreshLookError(f"no window of {scope.name} is in front; switch to one first")
+            return area
         rect = windows.rect_of(seen.active.hwnd)
         monitor = seen.layout.monitor_of(rect)
-        return monitor.rect.intersect(rect) if monitor else seen.layout.main.rect
+        region = monitor.rect.intersect(rect) if monitor else seen.layout.main.rect
+        if scope is None or (area := scope.area(seen.layout)) is None:
+            return region
+        if not (inside := region.intersect(area)).area:
+            raise NeedsFreshLookError(f"that window is not on {scope.name}")
+        return inside
 
     def _canvas_rect(self, seen: Snapshot, window: Window) -> Rect:
         region = self._visible_region(seen)
@@ -685,11 +1851,8 @@ class Desktop:
                 min(region.left + round((nx / 1000.0) * max(1, region.width - 1)), region.right - 1),
                 min(region.top + round((ny / 1000.0) * max(1, region.height - 1)), region.bottom - 1),
             )
-        needle = clean(spec).casefold()
-        for element in seen.elements:
-            same_key = element.key() == spec
-            same_name = bool(needle) and clean(element.name).casefold() == needle
-            if not element.offscreen and (same_key or same_name):
+        for element in _matching_elements(spec, seen):
+            if self._scope is None or self._scope.holds_point(element.rect.center, seen.layout):
                 return element.rect.center
         if self._grounder is None:
             raise InputError("the vision model is off; use 0..1000 'x,y' coordinates or a listed element")
@@ -804,7 +1967,7 @@ class Desktop:
                 pen_ready = False  # the user may have picked another one
                 if pauses > MAX_PAUSES:
                     raise
-                self._guard.wait_idle(PAUSE_QUIET_S, on_wait=self._ui.waiting)
+                self._guard.wait_idle(PAUSE_QUIET_S, on_wait=self._tell_waiting)
                 since = self._ready(window)
                 if self._canvas_rect(self.observe("", beyond=False), window) != canvas:
                     raise InputError("the sheet moved while I was drawing, so I stopped") from None
@@ -871,6 +2034,10 @@ class Desktop:
         mask = self._sensitive_rects(seen)
         start_pt = self._resolve_spot(start_spec, seen, region, mask)
         end_pt = self._resolve_spot(end_spec, seen, region, mask)
+        if self._scope is not None and not (
+            self._scope.holds_point(start_pt, seen.layout) and self._scope.holds_point(end_pt, seen.layout)
+        ):
+            return _limited(self._scope)
         self._ui.highlight(
             Rect(
                 min(start_pt.x, end_pt.x),
@@ -879,6 +2046,8 @@ class Desktop:
                 max(start_pt.y, end_pt.y) + 1,
             )
         )
+        # The ring is left out of captures, so the pictures below do not see it (CR12).
+        self._point_at(start_pt)
         self._require_hit(start_pt, window)
         before = self._pixels(window)
         end_around = region.around(end_pt, SPOT_PX, SPOT_PX)
@@ -896,11 +2065,8 @@ class Desktop:
             return stop
         target, style, label = call.args["target"], call.args["style"], call.args["label"]
         rect: Rect | None = None
-        needle = clean(target).casefold()
-        for element in seen.elements:
-            if not element.offscreen and (
-                element.key() == target or (needle and needle in clean(element.name).casefold())
-            ):
+        for element in _matching_elements(target, seen, substring=True):
+            if self._scope is None or self._scope.holds_point(element.rect.center, seen.layout):
                 rect = element.rect
                 break
         if rect is None:
@@ -908,10 +2074,13 @@ class Desktop:
                 return failed("the vision model is off because GPU memory is short")
             region = self._visible_region(seen)
             try:
-                point = self._grounder.find(region, target, self._sensitive_rects(seen))
+                mask = list(dict.fromkeys([*self._sensitive_rects(seen), *self._occluding_rects(seen)]))
+                point = self._grounder.find(region, target, mask)
             except GrounderError as exc:
                 return failed(str(exc))
             rect = region.around(point, 72, 72)
+        if self._scope is not None and not self._scope.holds_point(rect.center, seen.layout):
+            return _limited(self._scope)
         self._ui.annotate(rect, style, label)
         return Outcome("ok", f'highlighted "{clean(label, 60)}" on screen')
 
@@ -954,6 +2123,8 @@ class Desktop:
         if self._grounder is None:
             return failed("the vision model is off because GPU memory is short")
         window = self._active(seen)
+        if self._background and (refusal := self._policy.read(window)).tier is Tier.REFUSE:
+            return _refused(refusal.why)
         what = call.args["what"]
         since = self._ready(window)
         region = self._visible_region(seen)
@@ -972,14 +2143,19 @@ class Desktop:
         element = self._uia.at_point(point, window.hwnd)
         spot = Rect(point.x - 20, point.y - 20, point.x + 20, point.y + 20)
         self._ui.highlight(spot)
-        verdict = self._policy.click_by_sight(what, element, window)
+        monitor = seen.layout.monitor_of(window.rect)
+        verdict = self._policy.click_by_sight(what, element, window, at=point, scale=monitor.scale if monitor else 1.0)
         if stop := self._approve(verdict, spot, crop):
             return stop
         if verdict is not RUN:
             self._require_same_window(window)
             since = self._ready(window)
-            if screens.changed_fraction(crop, screens.marked_crop(point, region, mask=mask)) > 0.05:
-                raise NeedsFreshLookError("the screen changed before I could act")
+        # The ring is left out of captures, so showing it first does not change the comparison below (CR12).
+        self._point_at(point)
+        # The spot was judged on ``crop``. Something may have moved in since, also without a question (CR22), so the
+        # surroundings are compared right before the click; if they changed, the next step looks again instead.
+        if screens.changed_fraction(crop, screens.marked_crop(point, region, mask=mask)) > STALE_SPOT:
+            raise NeedsFreshLookError("the screen changed around that spot before I could click; look again")
         before = self._pixels(window)
         around = region.around(point, SPOT_PX, SPOT_PX)
         spot_before = screens.capture(around)
@@ -995,7 +2171,7 @@ class Desktop:
 
     def read_site(self, site: Site, about: str) -> tuple[Outcome, Page | None]:
         """Open the search page of ``site`` for ``about`` in the browser and read it once it has finished loading."""
-        if stop := self._approve(self._policy.search(site.name, about)):
+        if stop := self._opening_refused() or self._approve(self._policy.search(site.name, about)):
             return stop, None
         looks: list[Page] = []
 
@@ -1008,14 +2184,26 @@ class Desktop:
             settled = len(looks) > 2 and looks[-1].pieces == looks[-2].pieces
             return page if settled and len(page.pieces) >= MIN_PIECES else None
 
-        page, window = self._open_page(site.url(about), complete)
-        if page is None:
-            return failed(why_not_open(site.name, window)), None
-        return Outcome("ok", f"read {site.name}"), page
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                page, window = self._open_page(site.url(about), complete)
+                if page is None:
+                    return failed(why_not_open(site.name, window)), None
+                return Outcome("ok", f"read {site.name}"), page
+        except _ForegroundDeclined:
+            return (
+                Outcome("declined", "the user did not give the screen; use a background-capable action or finish"),
+                None,
+            )
 
     def front_identity(self) -> tuple[str, str]:
         """Return the title and, for a browser, the address of the window in front; empty if it may not be read."""
-        window = self._active(self.observe("", beyond=False))
+        seen = self.observe("", beyond=False)
+        if seen.active is None:
+            return "", ""
+        window = seen.active
         if self._approve(self._policy.read(window)):
             return "", ""
         try:
@@ -1025,7 +2213,12 @@ class Desktop:
 
     def read_front(self) -> tuple[Outcome, Page | None]:
         """Read the page or document in front."""
-        window = self._active(self.observe("", beyond=False))
+        seen = self.observe("", beyond=False)
+        if seen.active is None:
+            if self._scope is not None:
+                return _limited(self._scope), None
+            return failed("no window is active; switch to one first"), None
+        window = seen.active
         if stop := self._approve(self._policy.read(window)):
             return stop, None
         try:
@@ -1044,7 +2237,7 @@ class Desktop:
             to: The person as the user named them; may be empty.
             address: Their mail address, if it is known.
         """
-        if stop := self._approve(self._policy.draft(mail.subject)):
+        if stop := self._opening_refused() or self._approve(self._policy.draft(mail.subject)):
             return stop
         try:
             url = compose_url(mail.subject, mail.body, address)
@@ -1055,19 +2248,25 @@ class Desktop:
             elements, _ = self._uia.snapshot(window.hwnd, [], mail.subject)
             return compose_form(elements, mail.subject, mail.body)
 
-        form, window = self._open_page(url, filled)
-        if form is None or window is None:
-            return failed(why_not_open("Gmail", window))
-        ready = "The draft is open in Gmail. I have not sent it."
-        if address:
-            return Outcome("ok", "the draft is open in Gmail", ready)
-        if not to:
-            return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add who it goes to.")
         try:
-            return self._choose_recipient(to, form, window, ready)
-        except (InputError, UiaError, Interrupted) as exc:
-            log.info("recipient not chosen: %s", exc)
-            return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add {clean(to, 40)} yourself.")
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                form, window = self._open_page(url, filled)
+                if form is None or window is None:
+                    return failed(why_not_open("Gmail", window))
+                ready = "The draft is open in Gmail. I have not sent it."
+                if address:
+                    return Outcome("ok", "the draft is open in Gmail", ready)
+                if not to:
+                    return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add who it goes to.")
+                try:
+                    return self._choose_recipient(to, form, window, ready)
+                except (InputError, UiaError, Interrupted) as exc:
+                    log.info("recipient not chosen: %s", exc)
+                    return Outcome("ok", "the draft is open in Gmail", f"{ready} Please add {clean(to, 40)} yourself.")
+        except _ForegroundDeclined:
+            return Outcome("declined", "the user did not give the screen; use a background-capable action or finish")
 
     def _choose_recipient(self, to: str, form: ComposeForm, window: Window, ready: str) -> Outcome:
         """Type a name into Gmail's recipient field and take the suggestion if only one person fits."""
@@ -1102,13 +2301,16 @@ class Desktop:
 
     def _soon(self, look: Callable[[], T | None]) -> T | None:
         """Return the first result of ``look`` that is not ``None``, or ``None`` after a few seconds."""
-        deadline = time.perf_counter() + REACTION_S
+        start = time.perf_counter()
+        deadline = start + REACTION_S
         while time.perf_counter() < deadline:
             self._guard.check_running()
             time.sleep(0.25)
             with contextlib.suppress(UiaError):
                 if (found := look()) is not None:
+                    self.last_react_ms += (time.perf_counter() - start) * 1000
                     return found
+        self.last_react_ms += (time.perf_counter() - start) * 1000
         return None
 
     def _open_page(self, url: str, look: Callable[[Window], T | None]) -> tuple[T | None, Window | None]:
@@ -1117,7 +2319,10 @@ class Desktop:
         Returns:
             What ``look`` returned, ``None`` after :data:`PAGE_LOAD_S`, and the browser window if one is in front.
         """
-        self._guard.wait_idle(on_wait=self._ui.waiting)
+        if self._background:
+            self._ensure_foreground()
+        else:
+            self._wait_for_user()
         apps.open_url(url)
         deadline = time.perf_counter() + PAGE_LOAD_S
         window: Window | None = None
@@ -1131,6 +2336,9 @@ class Desktop:
             described = windows.describe(shown) if shown else None
             if described is None or described.exe.casefold() not in BROWSERS or self._policy.is_sensitive(described):
                 continue
+            if window is None:
+                # The page is read from this window; under a screen scope it must be on that screen (CR12).
+                self._into_scope(described.hwnd, screens.read_layout())
             window = described
             with contextlib.suppress(UiaError):
                 if (found := look(window)) is not None:
@@ -1144,26 +2352,35 @@ class Desktop:
         app = apps.match("notepad", self._installed)
         if app is None:
             return failed("Notepad is not installed")
-        self._guard.wait_idle(on_wait=self._ui.waiting)
-        opened = self._start(lambda: apps.launch(app), app.name)
-        if opened.status != "ok":
-            return opened
-        window = self._active(self.observe("", beyond=False))
-        if window.exe.casefold() != "notepad.exe":
-            return failed("Notepad did not come to the front")
+        if stop := self._opening_refused("notepad.exe"):
+            return stop
+        try:
+            with self._foreground_handoff():
+                if self._background:
+                    self._ensure_foreground()
+                else:
+                    self._wait_for_user()
+                opened = self._start(lambda: apps.launch(app), app.name)
+                if opened.status != "ok":
+                    return opened
+                window = self._active(self.observe("", beyond=False))
+                if window.exe.casefold() != "notepad.exe":
+                    return failed("Notepad did not come to the front")
 
-        def empty_page() -> tuple[Snapshot, Element] | None:
-            seen = self.observe("", beyond=False)
-            page = next((e for e in seen.elements if e.type in {"Document", "Edit"} and e.multiline), None)
-            return (seen, page) if page and not page.value.strip() else None
+                def empty_page() -> tuple[Snapshot, Element] | None:
+                    seen = self.observe("", beyond=False)
+                    page = next((e for e in seen.elements if e.type in {"Document", "Edit"} and e.multiline), None)
+                    return (seen, page) if page and not page.value.strip() else None
 
-        # Notepad brings back the texts of last time, so a tab of our own is needed.
-        self._inputs.press(parse("ctrl+n"), windows.foreground(self._own_pids), self._ready(window))
-        found = self._soon(empty_page)
-        if found is None:
-            return failed("Notepad did not open an empty page")
-        seen, page = found
-        return self.perform(Call("write", {"element": page.id, "text": text, "mode": "add"}), seen, "")
+                # Notepad brings back the texts of last time, so a tab of our own is needed.
+                self._inputs.press(parse("ctrl+n"), windows.foreground(self._own_pids), self._ready(window))
+                found = self._soon(empty_page)
+                if found is None:
+                    return failed("Notepad did not open an empty page")
+                seen, page = found
+                return self.perform(Call("write", {"element": page.id, "text": text, "mode": "add"}), seen, "")
+        except _ForegroundDeclined:
+            return Outcome("declined", "the user did not give the screen; use a background-capable action or finish")
 
     def may_send(self, helper: str, place: str, text: str, attached: str) -> Outcome | None:
         """Ask, if needed, whether text may go to another model; ``None`` means that it may."""
@@ -1177,17 +2394,32 @@ class Desktop:
         region = monitor.rect.intersect(rect) if monitor else Rect(0, 0, 1, 1)
         return region, screens.capture(region)
 
-    def _verify(self, seen: Snapshot, goal: str, pixels: tuple[Rect, Any], element: Element | None) -> Outcome:
+    def _verify(self, seen: Snapshot, goal: str, pixels: tuple[Rect, Any] | None, element: Element | None) -> Outcome:
         """Compare the desktop with ``seen`` and describe the difference."""
         now = self._settled(goal, seen, self._settle_wait)
-        difference = describe_change(seen, now, element)
+        hidden = self._policy.is_sensitive if self._policy.origin else None
+        difference = describe_change(seen, now, element, hidden=hidden)
         if difference:
             return Outcome("ok", difference)
-        region, before = pixels
-        # Canvas-like apps change only their picture. A blinking cursor is far below this threshold.
-        if screens.changed_fraction(before, screens.capture(region)) > PIXELS_CHANGED:
-            return Outcome("ok", "the picture in the window changed")
+        if pixels is not None:
+            region, before = pixels
+            # Canvas-like apps change only their picture. A blinking cursor is far below this threshold.
+            if screens.changed_fraction(before, screens.capture(region)) > PIXELS_CHANGED:
+                return Outcome("ok", "the picture in the window changed")
         return failed("nothing changed")
+
+
+def _needs_admin(app: apps.App) -> bool:
+    """Return whether ``app`` asks Windows for administrator rights; ``False`` when its manifest cannot be read.
+
+    An unreadable manifest is no reason to refuse a start. If the program does ask for rights, Windows shows its prompt
+    on the secure desktop, and :meth:`Desktop._wait_for_user` waits for the user to answer it (CR22).
+    """
+    try:
+        return apps.needs_admin(app)
+    except OSError as exc:
+        log.info("could not read the manifest of %s: %s", clean(app.name), type(exc).__name__)
+        return False
 
 
 def why_not_open(name: str, window: Window | None) -> str:
@@ -1236,34 +2468,17 @@ def bounds_of(strokes: list[list[Point]], canvas: Rect, margin: int = 12) -> Rec
     return canvas.intersect(Rect(min(xs) - margin, min(ys) - margin, max(xs) + margin, max(ys) + margin))
 
 
-def can_set_directly(element: Element, outward: bool, mode: str) -> bool:
-    """Return whether replacing a field's whole content is safe and gives the same result as typing.
-
-    Setting is instant and exact. It is not used to add to something we may not have read completely, or to a rich
-    text such as a half-written mail, where it would drop formatting and quoted replies.
-    """
-    if mode == "replace" or not element.value.strip():
-        return True
-    return len(element.value) < MAX_VALUE and not (outward and element.multiline)
-
-
 def with_extension(new: str, old: str) -> str:
     """Keep the file type when the user only said a new name: "bill" for "invoice.txt" becomes "bill.txt"."""
     ending = re.search(r"\.[A-Za-z0-9]{1,5}$", old)
     return new + ending[0] if ending and not re.search(r"\.[A-Za-z0-9]{1,5}$", new) else new
 
 
-def is_rename_box(element: Element, window: Window) -> bool:
-    """Return whether this is the small field in which File Explorer lets the user name a file or folder."""
-    is_bar = bool(words(element.name) & {"address", "search", "filter"})
-    return window.exe.casefold() == "explorer.exe" and element.type == "Edit" and element.focused and not is_bar
-
-
 def readable_text(seen: Snapshot, limit: int = 4000) -> str:
     """Collect the text of the visible controls, longest contents cut first, for a question about the window."""
     lines = []
     for element in seen.elements:
-        if not element.offscreen:
+        if not element.offscreen and not element.ocr:
             value = clean(show_breaks(element.value), 1500)
             lines.append(f"{clean(element.name)}: {value}" if value else clean(element.name))
     return "\n".join(line for line in lines if line.strip())[:limit]
@@ -1274,31 +2489,86 @@ def win_title(hwnd: int) -> str:
     return windows.describe(hwnd).title
 
 
-def describe_change(before: Snapshot, after: Snapshot, element: Element | None) -> str:
-    """Say in a few words what is different, most telling difference first; empty if nothing is."""
+_HIDDEN_WINDOW = "a window that agents may not see"
+
+
+def describe_change(
+    before: Snapshot,
+    after: Snapshot,
+    element: Element | None,
+    *,
+    hidden: Callable[[Window], bool] | None = None,
+) -> str:
+    """Say in a few words what is different, most telling difference first; empty if nothing is.
+
+    When ``hidden`` is given (an agent drives), titles and controls of windows it matches are replaced with neutral
+    wording so they never reach the agent, its step log or the planner history.
+    """
+
+    def is_hidden(window: Window) -> bool:
+        return hidden is not None and hidden(window)
+
     old = {w.hwnd: w for w in before.windows}
     new = {w.hwnd: w for w in after.windows}
     if opened := [w for h, w in new.items() if h not in old]:
-        return f'window "{clean(opened[0].title)}" opened'
-    if element is not None and after.active and before.active and after.active.hwnd == before.active.hwnd:
-        same = [e for e in after.elements if e.type == element.type and e.runtime_id == element.runtime_id]
+        return f"{_HIDDEN_WINDOW} opened" if is_hidden(opened[0]) else f'window "{clean(opened[0].title)}" opened'
+    active_hidden = after.active is not None and is_hidden(after.active)
+    if (
+        element is not None
+        and not active_hidden
+        and after.active
+        and before.active
+        and after.active.hwnd == before.active.hwnd
+    ):
+        if element.ocr:
+            same = [
+                e
+                for e in after.elements
+                if e.ocr
+                and e.type == element.type
+                and e.id == element.id
+                and abs(e.rect.center.x - element.rect.center.x) <= 20
+                and abs(e.rect.center.y - element.rect.center.y) <= 20
+            ]
+        elif element.runtime_id:
+            same = [e for e in after.elements if e.type == element.type and e.runtime_id == element.runtime_id]
+        else:
+            same = [e for e in after.elements if not e.ocr and e.type == element.type and e.id == element.id]
         if same and (change := _element_change(element, same[0])):
             return change
     if closed := [w for h, w in old.items() if h not in new]:
-        return f'window "{clean(closed[0].title)}" closed'
+        return f"{_HIDDEN_WINDOW} closed" if is_hidden(closed[0]) else f'window "{clean(closed[0].title)}" closed'
     if after.active and (before.active is None or after.active.hwnd != before.active.hwnd):
-        return f'"{clean(after.active.title)}" is now active'
+        return f"{_HIDDEN_WINDOW} is now active" if active_hidden else f'"{clean(after.active.title)}" is now active'
     if before.active and after.active and before.active.title != after.active.title:
-        return f'the window title is now "{clean(after.active.title)}"'
+        return (
+            f"the window changed to {_HIDDEN_WINDOW}"
+            if active_hidden
+            else f'the window title is now "{clean(after.active.title)}"'
+        )
     popup_before = {e.label() for e in before.elements if e.in_popup}
     if popup := [e for e in after.elements if e.in_popup and e.label() not in popup_before]:
+        if active_hidden:
+            return "a menu or dialog opened"
         return f"a menu or dialog opened with {', '.join(e.label() for e in popup[:4])}"
     labels = {e.label() for e in before.elements}
     if added := [e for e in after.elements if e.label() not in labels and not e.offscreen]:
+        if active_hidden:
+            return "the screen changed"
         return f"new on screen: {', '.join(e.label() for e in added[:4])}"
     if before.signature() != after.signature():
         return "the screen changed"
     return ""
+
+
+def _may_be_ocr_password_field(element: Element) -> bool:
+    """Keep the post-OCR-password lock active when clicking an unlabeled/generic input without IsPassword."""
+    if element.password:
+        return True
+    if element.type not in {"Edit", "Document", "ComboBox", "Spinner", "Custom"}:
+        return False
+    label = element.name.strip().casefold()
+    return not label or label in _GENERIC_FIELD_NAMES or is_password_label(label)
 
 
 def _element_change(old: Element, new: Element) -> str:
@@ -1313,3 +2583,34 @@ def _element_change(old: Element, new: Element) -> str:
     if old.value != new.value:
         return f'it now contains "{clean(show_breaks(new.value), 200)}"'
     return ""
+
+
+class _CheckedOfficeBackend:
+    """Guards ``OfficeBackend.attach`` so attached documents match allowed, unblocked windows (CR20)."""
+
+    def __init__(
+        self,
+        backend: office_mod.OfficeBackend,
+        expected_by_app: dict[office_mod.OfficeApp, list[tuple[int, str]]],
+        is_blocked: Callable[[str], bool],
+    ) -> None:
+        self._backend = backend
+        self._expected = expected_by_app
+        self._is_blocked = is_blocked
+
+    def attach(self, app: office_mod.OfficeApp) -> Any:
+        expected = self._expected.get(app)
+        if isinstance(self._backend, office_mod.ComOfficeBackend):
+            return self._backend.attach(app, expected_windows=expected, is_blocked=self._is_blocked)
+        handle = self._backend.attach(app)
+        doc_name = str(getattr(handle, "name", ""))
+        if self._is_blocked(doc_name):
+            raise office_mod.OfficeRefusedError("I do not operate banking and payment windows")
+        if expected and not any(office_mod.doc_name_matches_title(doc_name, title) for _, title in expected):
+            raise office_mod.OfficeUnavailableError(
+                f"the running {office_mod.APP_DISPLAY[app]} document does not match the active window"
+            )
+        return handle
+
+    def detect_installed(self) -> dict[office_mod.OfficeApp, str]:
+        return self._backend.detect_installed()

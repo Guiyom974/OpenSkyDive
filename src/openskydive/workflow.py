@@ -16,7 +16,7 @@ from typing import Protocol
 
 from openskydive.agent import Result, Step, Watch
 from openskydive.coder import Coder, CoderError
-from openskydive.desktop import Outcome
+from openskydive.desktop import NeedsFreshLookError, Outcome
 from openskydive.documents import DocumentError
 from openskydive.errands import Errand, ErrandError, Mail, Note, Writer, in_user_words, may_have_parts
 from openskydive.guard import GuardDead, Interrupted, Stopped
@@ -104,6 +104,10 @@ class Workflow:
         self._read_document = read_document
         self._paused: _Progress | None = None
         self._run_macro: Callable[[str, str], Result] | None = None
+
+    def update_contacts(self, contacts: Mapping[str, str]) -> None:
+        """Update known email contacts live without restarting (CR19)."""
+        self._contacts = {name.casefold(): address for name, address in contacts.items()}
 
     def run(
         self,
@@ -221,7 +225,7 @@ class Workflow:
             return Result("fail", "You took over the mouse or keyboard, so I stopped there.", steps)
         except GuardDead as exc:
             return Result("fail", f"I had to stop: {exc}.", steps)
-        except (ErrandError, HelperError, CoderError, SandboxError) as exc:
+        except (ErrandError, HelperError, CoderError, SandboxError, NeedsFreshLookError) as exc:
             return Result("fail", f"{' '.join(work.messages)} {_sentence(str(exc))}".strip(), steps)
 
     def _do(self, errand: Errand, work: _Progress, desk: Desk, plan: Callable[[str], None]) -> Outcome:

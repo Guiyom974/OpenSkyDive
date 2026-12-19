@@ -14,6 +14,9 @@ kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 dwmapi = ctypes.WinDLL("dwmapi")
 advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
 shcore = ctypes.WinDLL("shcore")
+shell32 = ctypes.WinDLL("shell32")
+shlwapi = ctypes.WinDLL("shlwapi")
+ole32 = ctypes.WinDLL("ole32")
 
 ULONG_PTR = ctypes.c_size_t
 LRESULT = ctypes.c_ssize_t
@@ -24,17 +27,26 @@ ENUM_MONITORS_PROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HMONITOR, wt.HDC, ctypes.POI
 WH_KEYBOARD_LL, WH_MOUSE_LL = 13, 14
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 WM_MOUSEMOVE, WM_HOTKEY, WM_TIMER, WM_QUIT = 0x200, 0x312, 0x113, 0x12
+WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_MOUSEWHEEL = 0x201, 0x202, 0x204, 0x205, 0x20A
 LLKHF_INJECTED, LLMHF_INJECTED = 0x10, 0x01
+# GetStdHandle's identifier of standard input, (DWORD)-10.
+STD_INPUT_HANDLE = 0xFFFFFFF6
 PM_REMOVE = 1
 GA_ROOT, GW_OWNER = 2, 4
 GWL_STYLE, WS_POPUP, WS_CAPTION = -16, 0x80000000, 0xC00000
 GWL_EXSTYLE, WS_EX_TOOLWINDOW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE = -20, 0x80, 0x40000, 0x08000000
 DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_CLOAKED = 9, 14
-SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE = 3, 6, 9, 4
+SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE = 3, 6, 9, 4, 7
 WM_CLOSE = 0x10
 SWP_NOZORDER, SWP_NOACTIVATE = 0x4, 0x10
 MONITORINFOF_PRIMARY = 1
 INPUT_KEYBOARD, KEYEVENTF_KEYUP, VK_UNASSIGNED = 1, 2, 0xE8
+# Reading a program's resources without running any of it (CR22): mapped as a data file and as an image of resources.
+LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE = 0x2, 0x20
+RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID = 24, 1
+# What GetDriveTypeW says a drive is: only the remote kind is a share behind a drive letter.
+DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR, DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE, DRIVE_CDROM, DRIVE_RAMDISK = range(7)
+DESKTOP_READOBJECTS, UOI_NAME = 0x1, 2
 # Marks our own injected events, so the guard can report having seen them and never takes them for the user's.
 OWN_TAG = 0x05D15D1E
 
@@ -111,6 +123,22 @@ class MONITORINFOEXW(ctypes.Structure):
     ]
 
 
+class GUITHREADINFO(ctypes.Structure):
+    """Focus and caret state of a GUI thread, read without activating its window (CR17)."""
+
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("flags", wt.DWORD),
+        ("hwndActive", wt.HWND),
+        ("hwndFocus", wt.HWND),
+        ("hwndCapture", wt.HWND),
+        ("hwndMenuOwner", wt.HWND),
+        ("hwndMoveSize", wt.HWND),
+        ("hwndCaret", wt.HWND),
+        ("rcCaret", wt.RECT),
+    ]
+
+
 def _declare(function: object, result: object, *arguments: object) -> None:
     function.restype = result  # type: ignore[attr-defined]
     function.argtypes = list(arguments)  # type: ignore[attr-defined]
@@ -151,15 +179,34 @@ _declare(user32.GetWindowRect, wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
 _declare(user32.GetWindowLongPtrW, ctypes.c_ssize_t, wt.HWND, ctypes.c_int)
 _declare(user32.SetWindowPos, wt.BOOL, wt.HWND, wt.HWND, *[ctypes.c_int] * 4, wt.UINT)
 _declare(user32.GetWindowThreadProcessId, wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD))
+_declare(user32.GetGUIThreadInfo, wt.BOOL, wt.DWORD, ctypes.POINTER(GUITHREADINFO))
+_declare(user32.SetFocus, wt.HWND, wt.HWND)
 _declare(kernel32.OpenProcess, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
 _declare(kernel32.CloseHandle, wt.BOOL, wt.HANDLE)
 _declare(kernel32.GetModuleHandleW, wt.HMODULE, wt.LPCWSTR)
 _declare(kernel32.GetCurrentThreadId, wt.DWORD)
+_declare(kernel32.GetStdHandle, wt.HANDLE, wt.DWORD)
+_declare(kernel32.FlushConsoleInputBuffer, wt.BOOL, wt.HANDLE)
 _declare(kernel32.QueryFullProcessImageNameW, wt.BOOL, wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD))
 _declare(advapi32.OpenProcessToken, wt.BOOL, wt.HANDLE, wt.DWORD, ctypes.POINTER(wt.HANDLE))
 _declare(
     advapi32.GetTokenInformation, wt.BOOL, wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD)
 )
+_declare(kernel32.LoadLibraryExW, wt.HMODULE, wt.LPCWSTR, wt.HANDLE, wt.DWORD)
+_declare(kernel32.FreeLibrary, wt.BOOL, wt.HMODULE)
+_declare(kernel32.FindResourceW, wt.HANDLE, wt.HMODULE, ctypes.c_void_p, ctypes.c_void_p)
+_declare(kernel32.SizeofResource, wt.DWORD, wt.HMODULE, wt.HANDLE)
+_declare(kernel32.LoadResource, wt.HANDLE, wt.HMODULE, wt.HANDLE)
+_declare(kernel32.LockResource, ctypes.c_void_p, wt.HANDLE)
+_declare(kernel32.GetDriveTypeW, wt.UINT, wt.LPCWSTR)
+_declare(user32.OpenInputDesktop, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
+_declare(user32.CloseDesktop, wt.BOOL, wt.HANDLE)
+_declare(user32.GetUserObjectInformationW, wt.BOOL, wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, wt.LPDWORD)
+_declare(shell32.SHGetKnownFolderPath, ctypes.c_long, ctypes.c_void_p, wt.DWORD, wt.HANDLE, ctypes.c_void_p)
+_declare(
+    shlwapi.AssocQueryStringW, ctypes.c_long, wt.DWORD, ctypes.c_int, wt.LPCWSTR, wt.LPCWSTR, wt.LPWSTR, wt.LPDWORD
+)
+_declare(ole32.CoTaskMemFree, None, ctypes.c_void_p)
 _declare(dwmapi.DwmGetWindowAttribute, ctypes.c_long, wt.HWND, wt.DWORD, ctypes.c_void_p, wt.DWORD)
 _declare(shcore.GetDpiForMonitor, ctypes.c_long, wt.HMONITOR, ctypes.c_int, *[ctypes.POINTER(wt.UINT)] * 2)
 

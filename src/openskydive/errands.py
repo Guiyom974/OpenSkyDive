@@ -31,7 +31,7 @@ MAX_HEADLINES = 12
 # Only requests with such words are worth the extra question to the model; "scroll down" must stay fast.
 _TRIGGERS = re.compile(
     r"\b(?:e-?mails?|g-?mail|draft|news|headlines?|search|google|look (?:it )?up|find out|research|wikipedia|"
-    r"summari[sz]e|summary|script|coding|then|after that|afterwards|mimo|claude|poe|"
+    r"summari[sz]e|summary|script|coding|then|after that|afterwards|mimo|claude|codex|poe|"
     r"(?:this|the open|that) (?:pdf|document|doc|contract|report|paper|article|file)|"
     r"(?:pdf|document|contract|report|paper|article) (?:that is|that's|which is) open|"
     r"(?:write|make|create|build|code|program|send|compose|prepare)\b.{0,40}\b(?:mail|web ?page|web ?site|game|app|"
@@ -40,6 +40,8 @@ _TRIGGERS = re.compile(
     r"courriels?|brouillon|actualités|nouvelles|titres|cherche|recherche|wikipédia|résume|résumé|résumer|puis|"
     r"ensuite|(?:ce|cet|cette|le) (?:pdf|document|contrat|rapport|article|fichier) (?:qui est )?ouvert|"
     r"(?:ce|cet|cette) (?:pdf|document|contrat|rapport|article|fichier)|"
+    r"(?:excel|powerpoint)\b.{0,40}\b(?:slide|diapositive|chart|graphique)|"
+    r"(?:chart|graphique)\b.{0,40}\b(?:slide|diapositive|powerpoint)|"
     r"(?:écris|rédige|crée|fais|programme|envoie|compose|prépare)\b.{0,40}\b(?:mail|courriel|page web|site|jeu|"
     r"appli|application|programme|outil|code|poème|histoire|lettre|texte|liste))\b",
     re.IGNORECASE,
@@ -122,8 +124,8 @@ none. about: what the mail is about.
 dictates: typing "good morning" into Notepad is a computer step.
 - code: write a script, a program, a game or a web page. It is always tested as well, so testing or running it is \
 never a step of its own. task: what it must do, in the user's words.
-- computer: everything else that is done in apps and windows: opening, clicking, typing, drawing, settings, files. \
-goal: what to do, in the user's words.%s
+- computer: everything else that is done in apps and windows: opening, clicking, typing, drawing, settings, files, and \
+Office documents (Excel, Word, PowerPoint). goal: what to do, in the user's words.%s
 
 Use as few steps as possible, in the order in which they are needed. Join everything done in the same app into one \
 computer step. Never add a step that the user did not ask for. A step can use what earlier steps found.

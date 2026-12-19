@@ -16,6 +16,17 @@ MAX_NAME = 80
 MAX_ELEMENTS = 60
 # Names the planner has to write out itself are kept shorter, for speed.
 MAX_KEY = 48
+_SECRET_FIELD_NAME = re.compile(
+    r"\b(?:password|passcode|passphrase|pin|api[_\s-]?key|security\s+key|secret|token|"
+    r"mot\s+de\s+passe|mdp|cl[eé][_\s-]+api|jeton|code\s+confidentiel)\b",
+    re.I,
+)
+
+
+def secret_name(name: str) -> bool:
+    """Return whether an editable field's name marks it as holding a secret in English or French."""
+    return bool(_SECRET_FIELD_NAME.search(name))
+
 
 # Types a person acts on. Others are listed only when they carry text that answers a question (see rank()).
 ACTIONABLE = frozenset(
@@ -78,6 +89,9 @@ class Element:
     # Exists further up or down the page or list; it must be scrolled into view before use.
     offscreen: bool = False
     patterns: frozenset[str] = field(default_factory=frozenset)
+    ocr: bool = False
+    # Containing phrase on the OCR line so multi-word labels ("Mot de passe", "Don't save") stay whole.
+    ocr_line: str = ""
 
     def label(self) -> str:
         """Return type and name, for example ``Button "Save"``."""
@@ -85,17 +99,25 @@ class Element:
 
     def key(self) -> str:
         """Return how the planner refers to this element, spelled exactly as :meth:`line` starts."""
-        return element_key(self.type, self.name, self.id)
+        return element_key(self.type, self.name, self.id, ocr=self.ocr)
 
     @property
     def takes_text(self) -> bool:
         """Whether text can be put into this element."""
-        return self.type in {"Edit", "Document", "ComboBox", "Spinner"} and not self.password
+        return (
+            not self.ocr
+            and self.type in {"Edit", "Document", "ComboBox", "Spinner"}
+            and not self.password
+            and not secret_name(self.name)
+        )
 
     def line(self) -> str:
         """Describe the element in one line for the planner, including the state that matters for choosing."""
         parts = [self.key()]
-        if self.type in {"Edit", "Document", "ComboBox", "Slider", "Spinner", "DataItem"} and not self.password:
+        is_secret = self.password or (
+            self.type in {"Edit", "Document", "ComboBox", "Spinner"} and secret_name(self.name)
+        )
+        if self.type in {"Edit", "Document", "ComboBox", "Slider", "Spinner", "DataItem"} and not is_secret:
             # Documents show a little more, because their content is usually what the request is about.
             parts.append(f'value="{clean(show_breaks(self.value), 300 if self.type == "Document" else MAX_NAME)}"')
         if self.on is not None:
@@ -108,11 +130,27 @@ class Element:
             parts.append("focused")
         if self.offscreen:
             parts.append("further down or up, can be used directly")
+        if self.ocr:
+            parts.append("seen (OCR)")
         return " ".join(parts)
 
     def same_as(self, other: Element) -> bool:
         """Return whether ``other`` is still the control that was chosen, judged by what a person would notice."""
-        return (self.type, clean(self.name), self.hwnd) == (other.type, clean(other.name), other.hwnd)
+        return (self.type, clean(self.name), self.hwnd, self.ocr) == (
+            other.type,
+            clean(other.name),
+            other.hwnd,
+            other.ocr,
+        )
+
+
+@dataclass(frozen=True)
+class SecretRequest:
+    """Identify the one field into which the physical owner may enter one secret (CR21)."""
+
+    window: Window
+    element: Element
+    address: str = ""
 
 
 @dataclass(frozen=True)
@@ -125,6 +163,10 @@ class Snapshot:
     elements: tuple[Element, ...]
     # How many elements exist in total; more than len(elements) when the list was cut.
     total: int = 0
+    # Windows outside the scope (CR12) that lie in front of the active one; pictures mask them.
+    covered: tuple[Rect, ...] = ()
+    # All visible password field rectangles in the active window (captured before the 60-element planner cap).
+    password_rects: tuple[Rect, ...] = ()
 
     def element(self, number: int) -> Element | None:
         """Return the listed element with this number."""
@@ -182,9 +224,10 @@ class Snapshot:
         )
 
 
-def element_key(kind: str, name: str, number: int) -> str:
-    """Return how the planner refers to an element, for example ``Button "Save" [12]``."""
-    return f'{kind} "{clean(name, MAX_KEY)}" [{number}]'
+def element_key(kind: str, name: str, number: int, *, ocr: bool = False) -> str:
+    """Return how the planner refers to an element, for example ``Button "Save" [12]`` or ``Text "Export" [o12]``."""
+    tag = f"o{number}" if ocr else str(number)
+    return f'{kind} "{clean(name, MAX_KEY)}" [{tag}]'
 
 
 def window_key(title: str, number: int) -> str:

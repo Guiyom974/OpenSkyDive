@@ -13,7 +13,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import ssl
 import tempfile
@@ -25,6 +24,7 @@ import httpx
 
 from openskydive.chat import ChatError, Route, as_route
 from openskydive.processes import ProcessError, run
+from openskydive.redact import holds_key
 
 log = logging.getLogger(__name__)
 
@@ -35,17 +35,6 @@ MAX_ANSWER_TOKENS = 8000
 # What Poe charges: 1,000,000 points cost 30 US dollars.
 POINTS_PER_DOLLAR = 1_000_000 / 30
 _POE_HOST = "api.poe.com"
-
-_SECRETS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}"),
-    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}"),
-    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
-    re.compile(r"\bhf_[A-Za-z0-9]{20,}"),
-    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-)
 
 
 class HelperError(RuntimeError):
@@ -71,8 +60,8 @@ class Helper(Protocol):
 
 
 def holds_secret(text: str) -> bool:
-    """Return whether ``text`` contains something that looks like a key."""
-    return any(pattern.search(text) for pattern in _SECRETS)
+    """Return whether ``text`` contains something that looks like a key; the logs mask the same shapes (CR22)."""
+    return holds_key(text)
 
 
 def _guarded(prompt: str) -> str:

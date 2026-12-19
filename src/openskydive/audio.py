@@ -58,8 +58,11 @@ class _Devices(comtypes.IUnknown):
     ]
 
 
-def default_devices() -> tuple[str, str]:
-    """Return Windows' identifiers of the default loudspeaker and microphone; empty where there is none."""
+def default_devices(role: int = 0) -> tuple[str, str]:
+    """Return Windows' identifiers of the default loudspeaker and microphone; empty where there is none.
+
+    ``role`` is ``0`` for console (default audio) or ``2`` for communications.
+    """
     comtypes.CoInitialize()
     found = []
     devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices)
@@ -67,7 +70,7 @@ def default_devices() -> tuple[str, str]:
         device: Any = ctypes.POINTER(_Device)()
         name = ctypes.c_wchar_p()
         try:
-            devices.GetDefaultAudioEndpoint(flow, 0, ctypes.byref(device))
+            devices.GetDefaultAudioEndpoint(flow, role, ctypes.byref(device))
             device.GetId(ctypes.byref(name))
             found.append(name.value or "")
         except comtypes.COMError:
@@ -130,15 +133,39 @@ def _wasapi_device(kind: str, name: str = "") -> int:
     return int(api[f"default_{kind}_device"])
 
 
+def list_microphones() -> list[str]:
+    """Return the distinct WASAPI microphone names available on this machine."""
+    try:
+        api = next((a for a in sd.query_hostapis() if "WASAPI" in a["name"]), None)
+        if api is None:
+            return []
+        names: list[str] = []
+        seen: set[str] = set()
+        for number in api["devices"]:
+            info = sd.query_devices(number)
+            if info["max_input_channels"] > 0:
+                name = str(info["name"]).strip()
+                if name and name.casefold() not in seen:
+                    seen.add(name.casefold())
+                    names.append(name)
+        return names
+    except sd.PortAudioError:
+        return []
+
+
 class Microphone:
-    """Records only between :meth:`start` and :meth:`stop`."""
+    """Records between :meth:`start` and :meth:`stop`, and can stream 32 ms frames when listening is active."""
 
     def __init__(self, name: str = "") -> None:
         """Choose the microphone whose name contains ``name``, or the Windows default."""
         self._name = name
         self._stream: sd.InputStream | None = None
+        self._lock = threading.Lock()
         self._blocks: list[Samples] = []
         self._length = 0
+        self._recording = False
+        self._on_block: Callable[[Samples], None] | None = None
+        self._frame_tail: Samples = np.zeros(0, np.float32)
         # Loudness of the latest block, 0 to 1, for the meter in the bar.
         self.level = 0.0
         self._library = _shared_library()
@@ -171,23 +198,35 @@ class Microphone:
                 ) from exc
 
     def _collect(self, block: Samples, _frames: int, _time: Any, _status: Any) -> None:
-        self.level = min(1.0, float(np.abs(block).max()) * 3)
-        if self._length < RATE * MAX_SECONDS:
-            self._blocks.append(block[:, 0].copy())
-            self._length += len(block)
+        mono = block[:, 0].copy()
+        self.level = min(1.0, float(np.abs(mono).max()) * 3)
+        cb: Callable[[Samples], None] | None = None
+        frames: list[Samples] = []
+        with self._lock:
+            if self._recording and self._length < RATE * MAX_SECONDS:
+                self._blocks.append(mono)
+                self._length += len(mono)
+            cb = self._on_block
+            if cb is not None:
+                buf = np.concatenate((self._frame_tail, mono)) if len(self._frame_tail) else mono
+                step = 512
+                pos = 0
+                while pos + step <= len(buf):
+                    frames.append(buf[pos : pos + step])
+                    pos += step
+                self._frame_tail = buf[pos:].copy()
+        if cb is not None:
+            for frame in frames:
+                cb(frame)
 
-    def start(self) -> None:
-        """Begin recording.
-
-        Raises:
-            AudioError: if the microphone cannot be used.
-        """
-        self._blocks, self._length = [], 0
+    def _start_stream(self) -> None:
+        """Ensure the underlying PortAudio stream is started, retrying once if the device changed."""
         for attempt in (1, 2):
             self.prepare()
             assert self._stream is not None  # noqa: S101 - prepare() raised otherwise
             try:
-                self._stream.start()
+                if not self._stream.active:
+                    self._stream.start()
                 return
             except sd.PortAudioError as exc:
                 # The device went away after the stream was opened, for example a headset that was switched off.
@@ -195,33 +234,109 @@ class Microphone:
                 if attempt == 2:
                     raise AudioError("the microphone stopped working") from exc
 
-    def stop(self) -> Samples:
-        """End the recording and return it as 16 kHz mono."""
-        time.sleep(TAIL_S)
-        stream = self._stream
-        if stream is not None:
+    def start(self, on_block: Callable[[Samples], None] | None = None) -> None:
+        """Begin recording into the utterance buffer, optionally also delivering 32 ms frames to ``on_block``.
+
+        Raises:
+            AudioError: if the microphone cannot be used.
+        """
+        with self._lock:
+            self._blocks, self._length = [], 0
+            self._recording = True
+            if on_block is not None:
+                self._on_block = on_block
+                self._frame_tail = np.zeros(0, np.float32)
+        self._start_stream()
+
+    def snapshot(self) -> Samples:
+        """Return a copy of the audio buffered so far during an active recording."""
+        with self._lock:
+            return np.concatenate(self._blocks) if self._blocks else np.zeros(0, np.float32)
+
+    def start_listening(self, on_block: Callable[[Samples], None]) -> None:
+        """Stream 32 ms frames to ``on_block`` without buffering an utterance (for barge-in or hands-free)."""
+        with self._lock:
+            self._on_block = on_block
+            self._frame_tail = np.zeros(0, np.float32)
+        self._start_stream()
+
+    def stop_listening(self) -> None:
+        """Stop streaming frames; stops the device stream too unless push-to-talk is currently recording."""
+        with self._lock:
+            self._on_block = None
+            self._frame_tail = np.zeros(0, np.float32)
+            should_stop = not self._recording
+        if should_stop and self._stream is not None:
             try:
-                stream.stop()
+                self._stream.stop()
             except sd.PortAudioError as exc:
                 log.warning("microphone: %s", exc)
                 self.close()
-        blocks, self._blocks, self.level = self._blocks, [], 0.0
+            self.level = 0.0
+
+    def stop(self) -> Samples:
+        """End the recording and return it as 16 kHz mono."""
+        time.sleep(TAIL_S)
+        with self._lock:
+            self._recording = False
+            blocks, self._blocks, self._length = self._blocks, [], 0
+            should_stop = self._on_block is None
+        if should_stop and self._stream is not None:
+            try:
+                self._stream.stop()
+            except sd.PortAudioError as exc:
+                log.warning("microphone: %s", exc)
+                self.close()
+        if should_stop:
+            self.level = 0.0
         return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
 
     def close(self) -> None:
         """Release the device."""
+        with self._lock:
+            self._recording = False
+            self._on_block = None
+            self._blocks, self._length = [], 0
+            self._frame_tail = np.zeros(0, np.float32)
         with self._library.lock:
             if self._stream is not None:
                 self._stream.close(ignore_errors=True)
                 self._stream = None
 
 
+def _resample_to_16k(samples: Samples, rate: int) -> Samples:
+    """Resample ``samples`` from ``rate`` to 16 kHz for echo comparison."""
+    if rate == RATE or len(samples) == 0:
+        return samples.astype(np.float32, copy=False)
+    target_len = max(1, round(len(samples) * RATE / rate))
+    x_new = np.linspace(0.0, len(samples) - 1, target_len, dtype=np.float32)
+    x_old = np.arange(len(samples), dtype=np.float32)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
 class Loudspeaker:
-    """Plays one piece of sound at a time and can be cut off at any moment."""
+    """Plays one piece of sound at a time, can be cut off within 20 ms, and keeps a short echo reference."""
 
     def __init__(self) -> None:
         """Nothing is opened until something is played."""
         self._library = _shared_library()
+        self._lock = threading.Lock()
+        self._echo: Samples = np.zeros(0, np.float32)
+        self._echo_at = 0.0
+        self._playing = False
+
+    @property
+    def is_playing(self) -> bool:
+        """Return whether audio is currently being written to the loudspeaker."""
+        return self._playing
+
+    def echo_window(self, seconds: float = 0.4) -> Samples:
+        """Return the trailing ``seconds`` of 16 kHz playback audio for echo comparison."""
+        keep = max(1, int(seconds * RATE))
+        with self._lock:
+            if len(self._echo) == 0 or time.perf_counter() - self._echo_at > max(seconds, 0.5):
+                return np.zeros(0, np.float32)
+            return self._echo[-keep:].copy()
 
     def play(self, samples: Samples, rate: int, wanted: Callable[[], bool] = lambda: True) -> bool:
         """Play ``samples`` and wait until they are over.
@@ -229,7 +344,7 @@ class Loudspeaker:
         Args:
             samples: Mono sound.
             rate: Samples per second.
-            wanted: Asked every 50 ms; once it says no, the sound ends at once.
+            wanted: Asked every 20 ms; once it says no, the sound ends at once.
 
         Returns:
             Whether everything was played.
@@ -238,6 +353,9 @@ class Loudspeaker:
             AudioError: if there is no loudspeaker.
         """
         self._library.refresh()
+        echo_full = _resample_to_16k(samples, rate)
+        max_echo = int(0.6 * RATE)
+        self._playing = True
         try:
             with sd.OutputStream(
                 device=_wasapi_device("output"),
@@ -246,13 +364,23 @@ class Loudspeaker:
                 dtype="float32",
                 extra_settings=sd.WasapiSettings(auto_convert=True),
             ) as stream:
-                # Short blocks, because a block that is already handed over can no longer be stopped.
-                step = rate // 20
+                # 20 ms blocks so barge-in and hush() stop playback well within 150 ms.
+                step = max(1, rate // 50)
                 for start in range(0, len(samples), step):
                     if not wanted():
                         stream.abort()
                         return False
-                    stream.write(samples[start : start + step].reshape(-1, 1))
+                    chunk = samples[start : start + step]
+                    e_start = round(start * RATE / rate)
+                    e_end = round((start + len(chunk)) * RATE / rate)
+                    e_chunk = echo_full[e_start:e_end]
+                    with self._lock:
+                        combined = np.concatenate((self._echo, e_chunk)) if len(self._echo) else e_chunk
+                        self._echo = combined[-max_echo:].copy()
+                        self._echo_at = time.perf_counter()
+                    stream.write(chunk.reshape(-1, 1))
         except sd.PortAudioError as exc:
             raise AudioError("I cannot use the loudspeaker") from exc
+        finally:
+            self._playing = False
         return True

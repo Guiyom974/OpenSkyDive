@@ -327,6 +327,12 @@ def test_doctor_run_checks_counts_problems(monkeypatch) -> None:
     monkeypatch.setattr(doctor, "check_screens", ok_check)
     monkeypatch.setattr(doctor, "check_guard", lambda _c: ok_check())
     monkeypatch.setattr(doctor, "check_rights", ok_check)
+    # It reads the real input desktop, which is not "Default" while the screen is locked or UAC asks.
+    monkeypatch.setattr(doctor, "check_prompts", ok_check)
+    # It reads the ways learnt from the owner's tasks (CR18), which a test must not.
+    monkeypatch.setattr(doctor, "check_experience", lambda _c: ok_check())
+    # It asks the owner's running app over its pipe (CR11), which a test must never connect to.
+    monkeypatch.setattr(doctor, "check_mcp", lambda _c: ok_check())
     assert doctor.run_checks(Config()) == 0
 
     monkeypatch.setattr(doctor, "check_gpu", bad_check)

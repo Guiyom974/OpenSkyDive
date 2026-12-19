@@ -17,6 +17,7 @@ import httpx
 from openskydive.chat import ChatError, chat
 from openskydive.decider import jpeg_url
 from openskydive.geometry import Point, Rect
+from openskydive.ocr import Ocr, OcrError
 from openskydive.screens import MAX_PIXELS, capture, fit, mask_rects, to_jpeg
 
 log = logging.getLogger(__name__)
@@ -52,10 +53,11 @@ class GrounderError(RuntimeError):
 class Grounder:
     """Client for the vision model."""
 
-    def __init__(self, client: httpx.Client, slot: int = -1) -> None:
+    def __init__(self, client: httpx.Client, slot: int = -1, ocr: Ocr | None = None) -> None:
         """Use ``client``; ``slot`` keeps pictures out of the planner's cached prompt when both share a server."""
         self._client = client
         self._slot = slot
+        self._ocr = ocr
         # Called while a reply comes in; raising ends it.
         self.check: Callable[[], None] = lambda: None
 
@@ -117,6 +119,12 @@ class Grounder:
         Raises:
             GrounderError: if the model fails.
         """
-        image, _ = fit(mask_rects(capture(region), region, mask), region)
+        masked = mask_rects(capture(region), region, mask)
+        if not text and self._ocr is not None:
+            try:
+                text = self._ocr.read_image(masked, region).text
+            except OcrError as exc:
+                log.info("OCR during look failed: %s", exc)
+        image, _ = fit(masked, region)
         known = f"Text that the window contains, word for word:\n{text}\n\n" if text else ""
         return self._ask(to_jpeg(image), _ANSWER.format(question=question, text=known), 250).strip()

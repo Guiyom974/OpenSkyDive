@@ -7,13 +7,24 @@ checks applied afterwards, so the three cannot drift apart.
 
 from __future__ import annotations
 
+import math
+import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from openskydive import office as office_mod
+
 MAX_TEXT = 4000
 # The planner's private one-line reasoning. Long enough to weigh the situation, short enough to stay fast.
 MAX_THOUGHT = 160
+# Hard bounds for hold and repeat actions (CR23).
+MIN_HOLD_S = 0.1
+MAX_HOLD_S = 10.0
+MAX_REPEAT_ROUNDS = 500
+MAX_REPEAT_SECONDS = 2 * 3600.0
+_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 
 _STR = {"type": "string", "minLength": 1, "maxLength": MAX_TEXT}
 _SHORT = {"type": "string", "minLength": 1, "maxLength": 300}
@@ -21,6 +32,7 @@ _SHORT = {"type": "string", "minLength": 1, "maxLength": 300}
 # 'Button "Save" [12]': a model that only writes a number mixes up "Button 7" with entry 7; the name keeps them clear.
 _ELEMENT = {"type": "string", "from": "elements"}
 _FIELD = {"type": "string", "from": "fields"}
+_SECRET_FIELD = {"type": "string", "from": "secret_fields"}
 _WINDOW = {"type": "string", "from": "windows"}
 _SCREEN = {"type": "string", "from": "screens"}
 
@@ -57,7 +69,26 @@ TOOLS: dict[str, Tool] = {
         "old text stays and the new text comes after it",
         {"element": _FIELD, "text": _STR, "mode": {"type": "string", "enum": ["replace", "add"]}},
     ),
+    "ask_secret": Tool(
+        "ask the person to enter a password, PIN, key or token directly into this field; never ask for the value",
+        {"element": _SECRET_FIELD},
+    ),
     "press": Tool("press a key or shortcut, such as enter, esc, ctrl+s", {"keys": _SHORT}),
+    "hold": Tool(
+        "hold a key, modifier or chord down for 0.1 to 10 seconds (for games, media or shift-click)",
+        {"keys": _SHORT, "seconds": _SHORT},
+    ),
+    "repeat": Tool(
+        "repeat one action (click, press or scroll) until a control disappears, text appears, or a count/time limit "
+        "is reached (at most 500 rounds or 2 hours)",
+        {
+            "action": {"type": "string", "enum": ["click", "press", "scroll"]},
+            "target": _SHORT,
+            "until": {"type": "string", "enum": ["gone", "text", "count", "time"]},
+            "value": _SHORT,
+            "max_rounds": _SHORT,
+        },
+    ),
     "scroll": Tool(
         "scroll the active window a bit (up, down) or all the way to the beginning or end (top, bottom)",
         {"direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]}},
@@ -96,6 +127,11 @@ TOOLS: dict[str, Tool] = {
         "save a short user preference or note locally for future sessions when the user asks to remember it",
         {"note": _SHORT},
     ),
+    "office": Tool(
+        "run one fixed operation on the active Excel, Word or PowerPoint document (no macros or saving). "
+        'args is a JSON object string, e.g. \'{"column": "Date", "order": "desc"}\'',
+        {"op": {"type": "string", "enum": list(office_mod.OFFICE_OPS)}, "args": _STR},
+    ),
     "look": Tool("look at the pixels to learn what a picture, chart, video or page shows", {"question": _SHORT}),
     "ask": Tool("ask the user for something only they know", {"question": _SHORT}),
     "done": Tool("the goal is reached, or the question can be answered now: tell the user", {"message": _STR}),
@@ -122,6 +158,7 @@ class Choices:
     fields: Mapping[str, int] = field(default_factory=dict)
     windows: Mapping[str, int] = field(default_factory=dict)
     screens: Collection[str] = ()
+    secret_fields: Mapping[str, int] = field(default_factory=dict)
 
     def of(self, kind: str) -> list[str]:
         """Return the allowed values for one of the attributes."""
@@ -155,13 +192,15 @@ def tool_list() -> str:
     return "\n".join(lines)
 
 
-def action_schema(choices: Choices, *, thought: bool = True) -> dict[str, Any]:
+def action_schema(choices: Choices, *, thought: bool = True, exclude: Collection[str] = ()) -> dict[str, Any]:
     """Build the JSON schema the model server enforces while the planner writes.
 
     Tools that need an element, window or screen are left out when there is none, so the model cannot invent one.
     """
     options = []
     for name, tool in TOOLS.items():
+        if name in exclude:
+            continue
         properties: dict[str, Any] = {"tool": {"const": name}}
         usable = True
         for arg, spec in tool.args.items():
@@ -183,14 +222,14 @@ def _object(properties: dict[str, Any]) -> dict[str, Any]:
     return {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
 
 
-def validate(reply: object, choices: Choices) -> Call:
+def validate(reply: object, choices: Choices, *, exclude: Collection[str] = ()) -> Call:
     """Check the planner's parsed reply and return it as a :class:`Call`.
 
     The grammar should already guarantee all of this; it is checked again because the reply crosses a process boundary.
 
     Raises:
-        InvalidCallError: for an unknown tool, missing or extra arguments, wrong types, things that are not on
-            screen, or oversized text.
+        InvalidCallError: for an unknown or excluded tool, missing or extra arguments, wrong types, things that are not
+            on screen, or oversized text.
     """
     if not isinstance(reply, dict) or not isinstance(reply.get("action"), dict):
         raise InvalidCallError("the reply has no action")
@@ -199,6 +238,8 @@ def validate(reply: object, choices: Choices) -> Call:
     tool = TOOLS.get(name) if isinstance(name, str) else None
     if tool is None or not isinstance(name, str):
         raise InvalidCallError(f"unknown tool {name!r}")
+    if name in exclude:
+        raise InvalidCallError(f"tool {name!r} is not allowed here")
     if set(args) != set(tool.args):
         raise InvalidCallError(f"{name} needs exactly: {', '.join(tool.args)}")
     for arg, spec in tool.args.items():
@@ -210,5 +251,51 @@ def validate(reply: object, choices: Choices) -> Call:
             raise InvalidCallError(f"{name}: {arg} {value!r} is not one of the listed values")
         if "from" in spec:
             args[arg] = choices.meaning(spec["from"], value)
+    _validate_bounds(name, args)
     thought = reply.get("thought", "")
     return Call(name, args, thought if isinstance(thought, str) else "")
+
+
+def _parse_ascii_int(raw: str) -> int | None:
+    return int(raw) if _INT_RE.fullmatch(raw.strip()) else None
+
+
+def _parse_ascii_float(raw: str) -> float | None:
+    text = raw.strip()
+    if not _FLOAT_RE.fullmatch(text):
+        return None
+    value = float(text)
+    return value if math.isfinite(value) else None
+
+
+def _validate_bounds(name: str, args: dict[str, Any]) -> None:
+    """Reject out-of-range or unsafe arguments for ``hold``, ``repeat`` (CR23) and ``office`` (CR20)."""
+    if name == "office":
+        try:
+            office_mod.parse_and_validate(args["op"], args["args"])
+        except office_mod.OfficeValidationError as exc:
+            raise InvalidCallError(f"office: {exc}") from exc
+    elif name == "hold":
+        seconds = _parse_ascii_float(args["seconds"])
+        if seconds is None:
+            raise InvalidCallError("hold: seconds must be a number between 0.1 and 10")
+        if not MIN_HOLD_S <= seconds <= MAX_HOLD_S:
+            raise InvalidCallError("hold: seconds must be between 0.1 and 10")
+    elif name == "repeat":
+        max_rounds = _parse_ascii_int(args["max_rounds"])
+        if max_rounds is None:
+            raise InvalidCallError("repeat: max_rounds must be an integer between 1 and 500")
+        if not 1 <= max_rounds <= MAX_REPEAT_ROUNDS:
+            raise InvalidCallError(f"repeat: max_rounds must be between 1 and {MAX_REPEAT_ROUNDS}")
+        if args["until"] == "count":
+            count = _parse_ascii_int(args["value"])
+            if count is None:
+                raise InvalidCallError("repeat: count value must be an integer between 1 and 500")
+            if not 1 <= count <= MAX_REPEAT_ROUNDS:
+                raise InvalidCallError(f"repeat: count value must be between 1 and {MAX_REPEAT_ROUNDS}")
+        elif args["until"] == "time":
+            seconds = _parse_ascii_float(args["value"])
+            if seconds is None:
+                raise InvalidCallError("repeat: time value must be seconds between 0.1 and 7200")
+            if not 0.1 <= seconds <= MAX_REPEAT_SECONDS:
+                raise InvalidCallError(f"repeat: time value must be between 0.1 and {int(MAX_REPEAT_SECONDS)} seconds")

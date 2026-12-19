@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from openskydive import screens, windows
+from openskydive import approval, screens, windows
 from openskydive.desktop import Desktop
 from openskydive.geometry import Point, Rect
 from openskydive.guard import TALK_KEYS, Guard, GuardDead, Interrupted, Stopped
@@ -92,7 +92,10 @@ class FakeInterface:
     def highlight(self, rect, *also) -> None:
         pass
 
-    def waiting(self) -> None:
+    def waiting(self, why: str = "") -> None:
+        pass
+
+    def resumed(self) -> None:
         pass
 
     def annotate(self, rect, style: str, label: str) -> None:
@@ -103,6 +106,9 @@ class FakeInterface:
 
     def show_numbers(self, rects) -> None:
         self.annotations = list(rects)
+
+    def point(self, at, hold: float) -> float:
+        return 0.0
 
 
 @pytest.fixture(scope="module")
@@ -418,3 +424,21 @@ def test_drag_reaches_target_and_releases_button_on_takeover(target, desk, guard
     delay = time.perf_counter() - stopped_at
     assert 0 < delay < 0.2
     assert not (user32.GetAsyncKeyState(0x01) & 0x8000)
+
+
+def test_an_injected_click_never_counts_as_a_click_on_yes(guard, target):
+    """CR22 item 8: a synthetic click, such as a page or another program could send onto the bar's Yes, never counts.
+
+    The guard must not take it for a real mouse button, so the rule for Yes rejects it even once the question is armed.
+    """
+    shown = time.perf_counter()
+    before = guard.last_real_click
+    time.sleep(approval.ARM_S + 0.1)
+    since = guard.wait_idle(0)
+    spot = windows.rect_of(target.hwnd).center
+    Inputs(guard).click(spot, "left", LAYOUT, since)
+    time.sleep(0.1)
+    assert guard.last_real_click == before
+    # Even if Yes were exactly where the injected click went, it would not count.
+    yes = Rect(spot.x - 5, spot.y - 5, spot.x + 5, spot.y + 5)
+    assert not approval.click_counts(shown, time.perf_counter(), guard.last_real_click, yes)

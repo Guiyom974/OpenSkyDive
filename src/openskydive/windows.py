@@ -1,17 +1,23 @@
-"""Lists, focuses and moves top-level windows."""
+"""Lists, focuses and moves top-level windows, and tells when Windows itself is asking the user something."""
 
 from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import logging
 import os
 import time
+from dataclasses import dataclass
 from pathlib import PureWindowsPath
+
+import psutil
 
 from openskydive import win32
 from openskydive.geometry import Layout, Monitor, Point, Rect
 from openskydive.state import Window
 from openskydive.win32 import advapi32, dwmapi, kernel32, user32
+
+log = logging.getLogger(__name__)
 
 _QUERY_LIMITED = 0x1000
 _TOKEN_QUERY, _TOKEN_ELEVATION = 0x8, 20
@@ -19,6 +25,9 @@ _TOKEN_QUERY, _TOKEN_ELEVATION = 0x8, 20
 _SHELL_CLASSES = frozenset(
     {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Windows.UI.Core.CoreWindow"}
 )
+# Prompts of Windows itself that may also appear on the normal desktop: UAC with dimming switched off, and the
+# credential prompt.
+_WINDOWS_PROMPTS = frozenset({"consent.exe", "credentialuibroker.exe"})
 
 _process_cache: dict[int, tuple[str, bool]] = {}
 
@@ -29,7 +38,11 @@ def _process_info(pid: int) -> tuple[str, bool]:
         return _process_cache[pid]
     exe, elevated = "", False
     handle = kernel32.OpenProcess(_QUERY_LIMITED, False, pid)
-    if handle:
+    if not handle:
+        # Processes of the system, such as consent.exe of UAC, cannot be opened; their name still tells a prompt.
+        # Process 0 is no program: a window that is gone has it.
+        exe = _name_from_snapshot(pid) if pid else ""
+    else:
         buffer, size = ctypes.create_unicode_buffer(1024), wt.DWORD(1024)
         if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
             exe = PureWindowsPath(buffer.value).name
@@ -47,6 +60,15 @@ def _process_info(pid: int) -> tuple[str, bool]:
         _process_cache.clear()  # process ids are reused over time
     _process_cache[pid] = (exe, elevated)
     return exe, elevated
+
+
+def _name_from_snapshot(pid: int) -> str:
+    """Return the program name of a process that cannot be opened, from Windows' list of processes; empty if gone."""
+    try:
+        return psutil.Process(pid).name()
+    except psutil.Error as exc:
+        log.debug("no name for process %d: %s", pid, exc)
+        return ""
 
 
 def running_as_administrator() -> bool:
@@ -185,6 +207,105 @@ def visible_instead_of(hwnd: int, own_pids: frozenset[int] = frozenset()) -> int
     return next((w.hwnd for w in list_windows(own_pids) if w.pid == pid), 0)
 
 
+@dataclass(frozen=True)
+class FocusState:
+    """Foreground window, thread focus, caret rectangle, and cursor position (CR17)."""
+
+    hwnd: int
+    thread_id: int = 0
+    focus_hwnd: int = 0
+    caret_hwnd: int = 0
+    caret_rect: Rect | None = None
+    cursor: Point | None = None
+
+
+def capture_focus(own_pids: frozenset[int] = frozenset()) -> FocusState:
+    """Read the foreground window, focused control, caret, and cursor without activating anything."""
+    hwnd = foreground(own_pids)
+    cursor_pt = wt.POINT()
+    cursor = Point(cursor_pt.x, cursor_pt.y) if user32.GetCursorPos(ctypes.byref(cursor_pt)) else None
+    if not hwnd:
+        return FocusState(hwnd=0, cursor=cursor)
+    thread_id = int(user32.GetWindowThreadProcessId(hwnd, None) or 0)
+    focus_hwnd, caret_hwnd, caret_rect = 0, 0, None
+    if thread_id:
+        info = win32.GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(win32.GUITHREADINFO)
+        if user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            focus_hwnd = int(info.hwndFocus or 0)
+            caret_hwnd = int(info.hwndCaret or 0)
+            if caret_hwnd:
+                rc = info.rcCaret
+                caret_rect = Rect(rc.left, rc.top, rc.right, rc.bottom)
+    return FocusState(
+        hwnd=hwnd,
+        thread_id=thread_id,
+        focus_hwnd=focus_hwnd,
+        caret_hwnd=caret_hwnd,
+        caret_rect=caret_rect,
+        cursor=cursor,
+    )
+
+
+def restore_focus(state: FocusState, own_pids: frozenset[int] = frozenset()) -> bool:
+    """Give focus back to ``state.hwnd`` (and its focused control if changed); return whether it is in front."""
+    if not state.hwnd or not exists(state.hwnd):
+        return False
+    ok = True if foreground(own_pids) == state.hwnd else focus(state.hwnd)
+    if ok and state.focus_hwnd and exists(state.focus_hwnd) and state.thread_id:
+        info = win32.GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(win32.GUITHREADINFO)
+        if (
+            user32.GetGUIThreadInfo(state.thread_id, ctypes.byref(info))
+            and int(info.hwndFocus or 0) != state.focus_hwnd
+        ):
+            own = kernel32.GetCurrentThreadId()
+            attached = state.thread_id != own and user32.AttachThreadInput(own, state.thread_id, True)
+            try:
+                user32.SetFocus(state.focus_hwnd)
+            finally:
+                if attached:
+                    user32.AttachThreadInput(own, state.thread_id, False)
+    return ok
+
+
+def show_no_activate(hwnd: int) -> None:
+    """Restore a minimized window without taking the foreground (CR17)."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, win32.SW_SHOWNOACTIVATE)
+
+
+def input_desktop() -> str:
+    """Return the name of the desktop that receives input now: ``Default`` normally.
+
+    The secure desktop of UAC and of the sign-in screen (``Winlogon``) cannot be opened by a normal process, so it
+    shows as an empty name.
+    """
+    handle = user32.OpenInputDesktop(0, False, win32.DESKTOP_READOBJECTS)
+    if not handle:
+        return ""
+    try:
+        name, needed = ctypes.create_unicode_buffer(256), wt.DWORD()
+        if not user32.GetUserObjectInformationW(
+            handle, win32.UOI_NAME, name, ctypes.sizeof(name), ctypes.byref(needed)
+        ):
+            return ""
+        return name.value
+    finally:
+        user32.CloseDesktop(handle)
+
+
+def windows_is_asking(own_pids: frozenset[int] = frozenset()) -> bool:
+    """Return whether Windows shows a prompt of its own that the user must answer, such as UAC (CR22).
+
+    Input sent meanwhile would not reach the secure desktop, and the user may be typing a password there.
+    """
+    if input_desktop().casefold() != "default":
+        return True
+    front = foreground(own_pids)
+    return bool(front) and describe(front).exe.casefold() in _WINDOWS_PROMPTS
+
+
 def exists(hwnd: int) -> bool:
     """Return whether the window is still there."""
     return bool(user32.IsWindow(hwnd))
@@ -241,15 +362,30 @@ def _earn_focus_right(hwnd: int) -> None:
     user32.SetForegroundWindow(hwnd)
 
 
-def move_to(hwnd: int, monitor: Monitor, layout: Layout) -> bool:
+def _maximize_no_activate(hwnd: int, work: Rect) -> bool:
+    """Size ``hwnd`` to fill ``work`` without activating it or stealing focus (CR17)."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, win32.SW_SHOWNOACTIVATE)
+        _settle(hwnd)
+    flags = win32.SWP_NOZORDER | win32.SWP_NOACTIVATE
+    for _ in range(2):
+        user32.SetWindowPos(hwnd, None, work.left, work.top, work.width, work.height, flags)
+        _settle(hwnd)
+    if user32.IsZoomed(hwnd):
+        return True
+    placed = rect_of(hwnd)
+    return work.area > 0 and placed.intersect(work).area >= work.area * 0.9
+
+
+def move_to(hwnd: int, monitor: Monitor, layout: Layout, *, activate: bool = True) -> bool:
     """Move a window to ``monitor`` and return whether most of it is now there.
 
     A maximised window is restored first and maximised again afterwards. The size is kept in relation to the monitor's
-    scaling and limited to its work area.
+    scaling and limited to its work area. When ``activate`` is ``False``, restoring and resizing avoid stealing focus.
     """
     maximized = bool(user32.IsZoomed(hwnd))
     if maximized or user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, win32.SW_RESTORE)
+        user32.ShowWindow(hwnd, win32.SW_RESTORE if activate else win32.SW_SHOWNOACTIVATE)
         _settle(hwnd)
     source = layout.monitor_of(rect_of(hwnd)) or layout.main
     rect, work = rect_of(hwnd), monitor.work
@@ -263,15 +399,19 @@ def move_to(hwnd: int, monitor: Monitor, layout: Layout) -> bool:
         user32.SetWindowPos(hwnd, None, left, top, width, height, flags)
         _settle(hwnd)
     if maximized:
-        user32.ShowWindow(hwnd, win32.SW_MAXIMIZE)
-        _settle(hwnd)
+        if activate:
+            user32.ShowWindow(hwnd, win32.SW_MAXIMIZE)
+            _settle(hwnd)
+        else:
+            _maximize_no_activate(hwnd, work)
     return layout.monitor_of(rect_of(hwnd)) == monitor
 
 
-def arrange(hwnd: int, how: str, layout: Layout) -> bool:
+def arrange(hwnd: int, how: str, layout: Layout, *, activate: bool = True) -> bool:
     """Maximize, minimize, restore, close a window or put it on one half of its screen; return whether that worked.
 
     Closing only asks the app, like a click on its X: it may still want to know about unsaved changes.
+    When ``activate`` is ``False``, minimizes, maximizes, restores and snaps avoid stealing the foreground (CR17).
     """
     if how == "close":
         user32.PostMessageW(hwnd, win32.WM_CLOSE, 0, 0)
@@ -282,20 +422,26 @@ def arrange(hwnd: int, how: str, layout: Layout) -> bool:
             time.sleep(0.05)
         return False
     if how == "maximize":
-        user32.ShowWindow(hwnd, win32.SW_MAXIMIZE)
-        _settle(hwnd)
-        return bool(user32.IsZoomed(hwnd))
+        if activate:
+            user32.ShowWindow(hwnd, win32.SW_MAXIMIZE)
+            _settle(hwnd)
+            return bool(user32.IsZoomed(hwnd))
+        if user32.IsZoomed(hwnd):
+            return True
+        work = (layout.monitor_of(rect_of(hwnd)) or layout.main).work
+        return _maximize_no_activate(hwnd, work)
     if how == "minimize":
-        user32.ShowWindow(hwnd, win32.SW_MINIMIZE)
+        user32.ShowWindow(hwnd, win32.SW_MINIMIZE if activate else win32.SW_SHOWMINNOACTIVE)
         return bool(user32.IsIconic(hwnd))
     if user32.IsZoomed(hwnd) or user32.IsIconic(hwnd):
-        user32.ShowWindow(hwnd, win32.SW_RESTORE)
+        user32.ShowWindow(hwnd, win32.SW_RESTORE if activate else win32.SW_SHOWNOACTIVATE)
         _settle(hwnd)
     if how == "restore":
         return not user32.IsZoomed(hwnd) and not user32.IsIconic(hwnd)
     work = (layout.monitor_of(rect_of(hwnd)) or layout.main).work
     left = work.left if how == "left half" else work.left + work.width // 2
-    user32.SetWindowPos(hwnd, None, left, work.top, work.width // 2, work.height, win32.SWP_NOZORDER)
+    flags = win32.SWP_NOZORDER if activate else (win32.SWP_NOZORDER | win32.SWP_NOACTIVATE)
+    user32.SetWindowPos(hwnd, None, left, work.top, work.width // 2, work.height, flags)
     _settle(hwnd)
     middle = rect_of(hwnd).center.x
     return left <= middle < left + work.width // 2

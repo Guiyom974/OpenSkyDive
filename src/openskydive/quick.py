@@ -8,9 +8,15 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Any, Literal, NamedTuple
+from urllib.parse import urlunsplit
 
+from openskydive.config import Config
+from openskydive.guard import TALK_KEYS
 from openskydive.keys import UnknownKeyError, parse
+from openskydive.language import fold
+from openskydive.ocr import words_match
 from openskydive.recent import Recent
 from openskydive.state import ACTIONABLE, Element, Snapshot, word_list
 from openskydive.tools import Call
@@ -61,6 +67,22 @@ _UNITS = dict(
 )
 _TENS = dict(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10), strict=True))
 
+# "open LinkedIn in a new tab", "go to the BBC website", "visit bbc.co.uk": a web site, opened by open_url in a new tab
+# of the default browser. Clicking through a browser's New Tab page failed: its search box there is a button that only
+# hands over to the address bar, and the tiles around it look like fields to a small model.
+_WEB = re.compile(
+    r"(?:open|go to|visit|show me) (?:the )?(?P<site>.+?)"
+    r"(?P<named> (?:web ?site|site|web ?page|home ?page))?"
+    r"(?P<tab> in (?:a |an )?(?:new|separate|other|another|different|second) tab| in another tab)?"
+)
+_ADDRESS = re.compile(r"(?:https?://)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?:/[^\s]*)?")
+# File names look like addresses ("report.docx"); these endings are never meant as web sites.
+_FILE_ENDINGS = frozenset(
+    "txt doc docx xls xlsx xlsm csv pdf ppt pptx png jpg jpeg gif bmp zip exe msi py json md log ini bat".split()
+)
+# A spoken site name becomes <name>.com, which the policy accepts only because the user said that name.
+_SITE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
+
 
 class Quick(NamedTuple):
     """A command recognised without a model."""
@@ -83,10 +105,7 @@ def quick_call(
         is_app: Tells whether a name is exactly that of an installed app.
         recent: What the last few seconds left behind, for "again" and for numbers on the screen.
     """
-    text = re.sub(r"[.!?,]+", " ", request.casefold())
-    text = " ".join(text.split())
-    while (shorter := _POLITE.sub("", text)) != text:
-        text = shorter
+    text = _plain(re.sub(r"[.!?,]+", " ", request.casefold()))
     recent = recent or Recent()
     if seen.active is not None:
         for recognise in (_keys, _movement, _numbers):
@@ -97,12 +116,47 @@ def quick_call(
         # Only now, because a calculator really has a button "7".
         if recent.numbers_gone and (wanted := _CLICK.fullmatch(text)) and _number(wanted["what"]):
             return _explain("The numbers are gone.")
+    if site := _web_site(request, is_app):
+        return site
     if opening := re.fullmatch(r"(?:open|start|launch) (?:the )?(.+?)(?: app)?", text):
         name = opening[1]
         # An app that is already open should come to the front instead of starting twice; the planner knows the windows.
         running = any(name in w.title.casefold() for w in seen.windows)
         if is_app(name) and not running:
             return Quick(Call("open_app", {"name": name}), f"{name[0].upper()}{name[1:]} is open.")
+    return None
+
+
+def _plain(text: str) -> str:
+    """Return ``text`` with single spaces and without polite words around the command."""
+    text = " ".join(text.split())
+    while (shorter := _POLITE.sub("", text)) != text:
+        text = shorter
+    return text
+
+
+def _https_url(site: str) -> str:
+    """Build an https URL from a host already matched by ``_ADDRESS`` or ``_SITE_NAME`` (letters, digits, hyphens)."""
+    host, slash, path = site.partition("/")
+    return urlunsplit(("https", host, f"{slash}{path}" if slash else "", "", ""))
+
+
+def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
+    """Recognise a request to open one web site, by its address or by a one-word name with "site" or "in a new tab".
+
+    The dots of an address must survive, so this reads the request with only the punctuation around words removed.
+    A bare "open LinkedIn" stays with the planner: it may be an installed app or an open window.
+    """
+    text = _plain(re.sub(r"[!?,]+|\.(?=\s|$)", " ", request.casefold()).replace(" dot ", "."))
+    found = _WEB.fullmatch(text)
+    if found is None:
+        return None
+    site = found["site"]
+    if (address := _ADDRESS.fullmatch(site)) and site.rpartition(".")[2].split("/")[0] not in _FILE_ENDINGS:
+        url = site if "://" in site else _https_url(site)
+        return Quick(Call("open_url", {"url": url}), f"I opened {address[0].split('://')[-1].split('/')[0]}.")
+    if (found["named"] or found["tab"]) and _SITE_NAME.fullmatch(site) and not is_app(site):
+        return Quick(Call("open_url", {"url": _https_url(f"{site}.com")}), f"I opened {site}.com in a new tab.")
     return None
 
 
@@ -169,35 +223,52 @@ def _explain(what: str) -> Quick:
 
 def _label(text: str, seen: Snapshot, recent: Recent) -> Quick | None:
     """Recognise a control that is called by its exact name, if only one is called that."""
-    if (found := _CLICK.fullmatch(text)) and (element := _only_one(found["what"], seen)):
-        recent.pick(element)
+    if (found := _CLICK.fullmatch(text)) and (match := _only_one_match(found["what"], seen)):
+        element, exact = match
+        # Fuzzy OCR matches (e.g. "De1ete" for "Delete") must never count as an exact user pick (CR15).
+        if exact:
+            recent.pick(element)
         return Quick(_click(element, found["kind"]), "Done.")
-    if (found := _POINT.fullmatch(text)) and (element := _only_one(found["what"], seen)):
-        name = element.name.strip()
-        return Quick(Call("annotate", {"target": element.key(), "style": "circle", "label": name}), "Here it is.")
+    if (found := _POINT.fullmatch(text)) and (target := _only_one(found["what"], seen)):
+        name = target.name.strip()
+        return Quick(Call("annotate", {"target": target.key(), "style": "circle", "label": name}), "Here it is.")
     return None
 
 
 def _only_one(what: str, seen: Snapshot) -> Element | None:
-    """Return the control that ``what`` names word for word, or ``None`` if there is none or more than one."""
+    """Return the control or OCR target that ``what`` names, or ``None`` if there is none or more than one."""
+    match = _only_one_match(what, seen)
+    return match[0] if match is not None else None
+
+
+def _only_one_match(what: str, seen: Snapshot) -> tuple[Element, bool] | None:
+    """Return ``(element, exact)`` where ``exact`` is ``False`` when matched via fuzzy OCR."""
     usable = [
         e
         for e in seen.reachable()
-        if e.type in ACTIONABLE and e.type != "Document" and not e.offscreen and e.name.strip()
+        if ((e.type in ACTIONABLE and e.type != "Document") or e.ocr) and not e.offscreen and e.name.strip()
     ]
     for wanted in (what, what.removeprefix("the ")):
-        words = word_list(wanted)
-        fitting = [e for e in usable if _name_of(e) == words]
-        if not fitting and len(words) > 1 and (kinds := _CALLED.get(words[-1])):
-            fitting = [e for e in usable if e.type in kinds and _name_of(e) == words[:-1]]
+        wanted_words = word_list(fold(wanted))
+        if not wanted_words:
+            continue
+        fitting = [e for e in usable if _name_of(e) == wanted_words]
+        if not fitting and len(wanted_words) > 1 and (kinds := _CALLED.get(wanted_words[-1])):
+            fitting = [e for e in usable if (e.type in kinds or e.ocr) and _name_of(e) == wanted_words[:-1]]
         if fitting:
-            return fitting[0] if len(fitting) == 1 else None
+            return (fitting[0], True) if len(fitting) == 1 else None
+        ocr_usable = [e for e in usable if e.ocr]
+        fuzzy_fitting = [e for e in ocr_usable if words_match(wanted_words, _name_of(e), allow_fuzzy=True)]
+        if not fuzzy_fitting and len(wanted_words) > 1 and wanted_words[-1] in _CALLED:
+            fuzzy_fitting = [e for e in ocr_usable if words_match(wanted_words[:-1], _name_of(e), allow_fuzzy=True)]
+        if fuzzy_fitting:
+            return (fuzzy_fitting[0], False) if len(fuzzy_fitting) == 1 else None
     return None
 
 
 def _name_of(element: Element) -> list[str]:
-    """Return the words of a name without the shortcut that apps add, as in "Save (Ctrl+S)"."""
-    return word_list(re.sub(r"\s*\([^()]*\)\s*$|\t.*$", "", element.name) or element.name)
+    """Return the folded words of a name without the shortcut that apps add, as in "Save (Ctrl+S)"."""
+    return word_list(fold(re.sub(r"\s*\([^()]*\)\s*$|\t.*$", "", element.name) or element.name))
 
 
 def _click(element: Element, kind: str | None) -> Call:
@@ -222,3 +293,217 @@ def _is_key(text: str) -> bool:
     except UnknownKeyError:
         return False
     return True
+
+
+# --- Voice settings (CR19) -------------------------------------------------------------------------------------------
+
+SPEECH_SPEED_STEP = 0.15
+_BAR_SIZES = ("small", "normal", "large")
+_KEY_ALIASES = {
+    "right control": "right ctrl",
+    "control right": "right ctrl",
+    "ctrl droit": "right ctrl",
+    "alt droit": "right alt",
+    "maj droit": "right shift",
+    "arret defilement": "scroll lock",
+    "arrêt défilement": "scroll lock",
+}
+_SECTION_ALIASES = {
+    "voice": "voice",
+    "voix": "voice",
+    "look": "look",
+    "appearance": "look",
+    "apparence": "look",
+    "models": "models",
+    "modeles": "models",
+    "modèles": "models",
+    "safety": "safety",
+    "securite": "safety",
+    "sécurité": "safety",
+    "blocked windows": "safety",
+    "fenetres bloquees": "safety",
+    "fenêtres bloquées": "safety",
+    "people": "people",
+    "contacts": "people",
+    "personnes": "people",
+    "helpers": "helpers",
+    "assistants": "helpers",
+    "privacy": "privacy",
+    "confidentialite": "privacy",
+    "confidentialité": "privacy",
+    "history": "privacy",
+    "historique": "privacy",
+}
+
+
+@dataclass(frozen=True)
+class SettingCommand:
+    """A spoken request to change a safe setting or open the Settings window (CR19)."""
+
+    action: Literal["save", "open"]
+    changes: dict[str, Any]
+    message: str
+    section: str = "voice"
+    needs_restart: bool = False
+
+
+def _format_speed(speed: float) -> str:
+    return f"{speed:g}x"
+
+
+def understand_setting(text: str, config: Config) -> SettingCommand | None:
+    """Recognise spoken setting commands; safety settings never change by voice and open Settings instead.
+
+    Args:
+        text: The English command (already translated from French by :func:`openskydive.language.to_english`).
+        config: The current settings, used to step values like ``speech_speed`` and ``bar_size``.
+    """
+    cleaned = _plain(re.sub(r"[.!?,]+", " ", text.casefold()))
+    if not cleaned:
+        return None
+
+    # Open settings (optionally at a named section).
+    if cleaned in {"open settings", "show settings", "settings", "open the settings", "show the settings"}:
+        return SettingCommand("open", {}, "Opening settings.", section="voice")
+    if match := re.fullmatch(r"(?:open|show) (?:the )?(.+?) settings", cleaned):
+        section = _SECTION_ALIASES.get(match[1].strip())
+        if section:
+            return SettingCommand("open", {}, f"Opening {section} settings.", section=section)
+
+    # Safety-sensitive settings are NEVER modified by voice; open Settings at the relevant section unchanged.
+    if (
+        re.fullmatch(r"(?:add|remove|delete) .+ (?:to|from) (?:the )?blocked windows", cleaned)
+        or re.fullmatch(r"(?:change|edit|clear|update|reset) (?:the )?blocked windows", cleaned)
+        or re.fullmatch(r"(?:block|unblock) .+ window(?:s)?", cleaned)
+        or re.fullmatch(r"(?:turn on|turn off|enable|disable|allow|disallow) mcp (?:pictures|screenshots)", cleaned)
+        # Letting coding agents in (CR11) is a safety setting too.
+        or re.fullmatch(
+            r"(?:turn on|turn off|enable|disable|allow|disallow|block) (?:the )?(?:mcp |coding )?agents?(?: access)?",
+            cleaned,
+        )
+        or re.fullmatch(r"(?:change|set) (?:the )?(?:pause defaults?|(?:default )?pause length)(?: to .+)?", cleaned)
+    ):
+        return SettingCommand(
+            "open",
+            {},
+            "That safety setting can only be changed in the Settings window.",
+            section="safety",
+        )
+    if re.fullmatch(r"(?:enable|disable|add|remove|turn on|turn off) (?:.+ )?helpers?", cleaned) or re.fullmatch(
+        r"(?:change|set) (?:the )?(?:helpers|coder)(?: to .+)?", cleaned
+    ):
+        return SettingCommand(
+            "open",
+            {},
+            "Helpers can only be changed in the Settings window.",
+            section="helpers",
+        )
+    if re.fullmatch(r"(?:turn on|turn off|enable|disable|save) (?:history|step) pictures", cleaned) or re.fullmatch(
+        r"(?:change|set) history retention(?: to .+)?", cleaned
+    ):
+        return SettingCommand(
+            "open",
+            {},
+            "Privacy settings can only be changed in the Settings window.",
+            section="privacy",
+        )
+
+    # Safe voice settings.
+    if cleaned in {"speak slower", "talk slower", "slower voice", "slow down your voice", "read slower"}:
+        new_speed = round(max(0.5, config.speech_speed - SPEECH_SPEED_STEP), 2)
+        if new_speed == round(config.speech_speed, 2):
+            return SettingCommand(
+                "save", {"speech_speed": new_speed}, f"Already at the slowest speed ({_format_speed(new_speed)})."
+            )
+        return SettingCommand(
+            "save",
+            {"speech_speed": new_speed},
+            f"Speaking slower now ({_format_speed(new_speed)}).",
+        )
+    if cleaned in {"speak faster", "talk faster", "faster voice", "speed up your voice", "speak quicker"}:
+        new_speed = round(min(2.0, config.speech_speed + SPEECH_SPEED_STEP), 2)
+        if new_speed == round(config.speech_speed, 2):
+            return SettingCommand(
+                "save", {"speech_speed": new_speed}, f"Already at the fastest speed ({_format_speed(new_speed)})."
+            )
+        return SettingCommand(
+            "save",
+            {"speech_speed": new_speed},
+            f"Speaking faster now ({_format_speed(new_speed)}).",
+        )
+    if cleaned in {"normal speech speed", "speak at normal speed", "reset speech speed"}:
+        return SettingCommand("save", {"speech_speed": 1.05}, "Speaking at normal speed (1.05x).")
+
+    if cleaned in {
+        "stop talking out loud",
+        "stop speaking out loud",
+        "mute your voice",
+        "turn off voice",
+        "turn off speech",
+    }:
+        return SettingCommand("save", {"speak": False}, "I stopped talking out loud.")
+    if cleaned in {
+        "speak out loud",
+        "start talking out loud",
+        "talk out loud",
+        "turn on voice",
+        "turn on speech",
+        "unmute your voice",
+    }:
+        return SettingCommand("save", {"speak": True}, "I will talk out loud now.")
+
+    if cleaned in {
+        "use the dark theme",
+        "use dark theme",
+        "switch to dark theme",
+        "dark theme",
+        "use dark mode",
+        "switch to dark mode",
+    }:
+        return SettingCommand("save", {"theme": "dark"}, "Switched to the dark theme.")
+    if cleaned in {
+        "use the light theme",
+        "use light theme",
+        "switch to light theme",
+        "light theme",
+        "use light mode",
+        "switch to light mode",
+    }:
+        return SettingCommand("save", {"theme": "light"}, "Switched to the light theme.")
+    if cleaned in {
+        "use the system theme",
+        "use system theme",
+        "switch to system theme",
+        "system theme",
+        "follow system theme",
+    }:
+        return SettingCommand("save", {"theme": "system"}, "Following the system theme.")
+
+    if cleaned in {"make the bar bigger", "bigger bar", "larger bar", "increase the bar size"}:
+        index = _BAR_SIZES.index(config.bar_size) if config.bar_size in _BAR_SIZES else 1
+        next_size = _BAR_SIZES[min(len(_BAR_SIZES) - 1, index + 1)]
+        return SettingCommand("save", {"bar_size": next_size}, f"Bar size is {next_size}.")
+    if cleaned in {"make the bar smaller", "smaller bar", "decrease the bar size"}:
+        index = _BAR_SIZES.index(config.bar_size) if config.bar_size in _BAR_SIZES else 1
+        next_size = _BAR_SIZES[max(0, index - 1)]
+        return SettingCommand("save", {"bar_size": next_size}, f"Bar size is {next_size}.")
+    if cleaned in {"normal bar size", "reset bar size", "default bar size"}:
+        return SettingCommand("save", {"bar_size": "normal"}, "Bar size is normal.")
+
+    if match := (
+        re.fullmatch(r"(?:change|set) (?:the )?talk key to (.+)", cleaned)
+        or re.fullmatch(r"use (.+?) as (?:the )?talk key", cleaned)
+    ):
+        raw_key = match[1].strip()
+        key = _KEY_ALIASES.get(raw_key, raw_key)
+        if key not in TALK_KEYS:
+            allowed = ", ".join(TALK_KEYS)
+            return SettingCommand("open", {}, f"Unknown talk key; choose one of: {allowed}.", section="voice")
+        return SettingCommand(
+            "save",
+            {"talk_key": key},
+            f"Talk key set to {key.title()}. Applies after a restart.",
+            needs_restart=True,
+        )
+
+    return None

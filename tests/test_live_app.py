@@ -189,11 +189,11 @@ def test_tapping_opens_the_box_and_returns_the_keyboard(driver, target) -> None:
     assert driver.app._running == 0
 
 
-def test_a_second_request_replaces_the_first(driver, target) -> None:
+def test_a_second_request_queues_and_a_correction_replaces(driver, target) -> None:
     driver.talk("Write a very long poem about the sea into the notes field.")
     driver.until(lambda: driver.app._running == 1)
     driver.spin(0.8)
-    driver.talk("What is two plus two?")
+    driver.talk("Actually, what is two plus two?")
     driver.until(lambda: driver.app._running == 2, 8)
     driver.until(lambda: driver.app._running == 0, 40)
     assert any(answer in driver.app._display.title.casefold() for answer in ("4", "four"))

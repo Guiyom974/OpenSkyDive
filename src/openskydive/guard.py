@@ -10,6 +10,7 @@ event instead of failing open.
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import ctypes
 import ctypes.wintypes as wt
@@ -17,12 +18,15 @@ import logging
 import multiprocessing as mp
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
 from typing import Any, Literal
 
 from openskydive import win32
+from openskydive.approval import RealClick
+from openskydive.geometry import Point
+from openskydive.keys import EXTENDED
 from openskydive.win32 import OWN_TAG, kernel32, user32
 
 log = logging.getLogger(__name__)
@@ -31,6 +35,7 @@ MOVE_THRESHOLD_PX = 15
 DOUBLE_ESC_S = 0.6
 HEARTBEAT_MS = 100
 STALE_S = 1.0
+MAX_HELD_KEYS = 8
 VK_ESCAPE, VK_RETURN = 0x1B, 0x0D
 TALK_KEYS = {
     "right alt": 0xA5,
@@ -45,6 +50,9 @@ TALK_KEYS = {
 
 # Shift, Ctrl, Alt and both Windows keys: held by the user, they would combine with injected keys.
 _MODIFIER_KEYS = (0x10, 0x11, 0x12, 0x5B, 0x5C)
+# The left and the right button: going down, and the message that lets the same button go. Both, because the hook sees
+# the physical buttons, which a left-handed setting swaps for Qt; wheel turns and other buttons never answer a question.
+_RELEASE_OF = {win32.WM_LBUTTONDOWN: win32.WM_LBUTTONUP, win32.WM_RBUTTONDOWN: win32.WM_RBUTTONUP}
 
 Event = Literal["talk_down", "talk_up", "approve", "stop", "esc"]
 
@@ -67,12 +75,28 @@ class _Shared(ctypes.Structure):
     _fields_ = [
         ("heartbeat", ctypes.c_double),
         ("last_user", ctypes.c_double),
-        ("last_physical_click", ctypes.c_double),
+        # When and where a real mouse button last went down, and when and where that button came up again; only such a
+        # click may answer a question (CR22).
+        ("last_press", ctypes.c_double),
+        ("press_x", ctypes.c_long),
+        ("press_y", ctypes.c_long),
+        ("last_release", ctypes.c_double),
+        ("release_x", ctypes.c_long),
+        ("release_y", ctypes.c_long),
+        # Non-talk, non-Esc physical key presses and non-move mouse events, so background mode pauses only on input
+        # inside its target window (CR17).
+        ("last_key", ctypes.c_double),
+        ("last_button", ctypes.c_double),
+        ("button_x", ctypes.c_long),
+        ("button_y", ctypes.c_long),
         ("own_seen", ctypes.c_uint64),
         ("stops", ctypes.c_uint64),
         ("prompt_open", ctypes.c_bool),
         ("talking", ctypes.c_bool),
         ("ready", ctypes.c_bool),
+        # Virtual key codes currently held down by OpenSkyDive, so the guard releases them if the app dies (CR23).
+        ("held_keys", ctypes.c_uint16 * MAX_HELD_KEYS),
+        ("held_count", ctypes.c_uint32),
     ]
 
 
@@ -83,9 +107,13 @@ class _Watcher:
         self._shared, self._events = shared, events
         self._talk_vk, self._test_tag = talk_vk, test_tag
         self._talking = False
+        # Windows repeats a held key as more key-downs; only a fresh press of Enter may answer a question.
+        self._enter_held = False
         self._last_esc = 0.0
         self._anchor = self._last = (0, 0)
         self._last_move = 0.0
+        # The message that lets go of the button last pressed; 0 once it came up.
+        self._release = 0
 
     def _is_physical(self, injected: int, tag: int) -> bool:
         if tag == OWN_TAG:
@@ -113,10 +141,13 @@ class _Watcher:
                 self._shared.last_user = now
                 self._events.put(("talk_down" if down else "talk_up", now))
             return True
-        if vk == VK_RETURN and self._talking and self._shared.prompt_open:
-            if down:
-                self._events.put(("approve", now))
-            return True
+        if vk == VK_RETURN:
+            # An Enter held down from before the question must not approve it through its repeats (CR22).
+            fresh, self._enter_held = down and not self._enter_held, down
+            if self._talking and self._shared.prompt_open:
+                if fresh:
+                    self._events.put(("approve", now))
+                return True
         if down:
             self._shared.last_user = now
             if vk == VK_ESCAPE:
@@ -126,6 +157,8 @@ class _Watcher:
                 else:
                     self._events.put(("esc", now))
                 self._last_esc = now
+            else:
+                self._shared.last_key = now
         return False
 
     def mouse(self, code: int, wparam: int, lparam: int) -> int:
@@ -143,11 +176,95 @@ class _Watcher:
                     if max(abs(where[0] - self._anchor[0]), abs(where[1] - self._anchor[1])) >= MOVE_THRESHOLD_PX:
                         self._shared.last_user = now
                 else:
-                    self._shared.last_user = self._shared.last_physical_click = now
+                    self._shared.last_user = now
+                    self._shared.button_x, self._shared.button_y = where
+                    self._shared.last_button = now
+                    self._note_button(wparam, where, now)
             else:
                 self._anchor = where
             self._last = where
         return int(user32.CallNextHookEx(None, code, wparam, lparam))
+
+    def _note_button(self, message: int, where: tuple[int, int], now: float) -> None:
+        """Keep when and where a real button went down, and when and where the same button came up again.
+
+        Qt clicks Yes when the button comes up, so both ends are kept: a long press is still a click. In each pair the
+        place is written first, so whoever reads a new time also finds where it happened.
+        """
+        if message in _RELEASE_OF:
+            self._release = _RELEASE_OF[message]
+            self._shared.press_x, self._shared.press_y = where
+            self._shared.last_press = now
+        elif message == self._release:
+            self._release = 0
+            self._shared.release_x, self._shared.release_y = where
+            self._shared.last_release = now
+
+
+def set_shared_held_keys(shared: Any, codes: Sequence[int]) -> None:
+    """Write the currently held virtual key codes into ``shared`` in a reader-safe order (CR23)."""
+    cleaned = [int(vk) for vk in codes if int(vk) > 0][:MAX_HELD_KEYS]
+    # Publish count=0 before mutating slots so a dying-parent check never reads a half-written array.
+    shared.held_count = 0
+    for idx in range(MAX_HELD_KEYS):
+        shared.held_keys[idx] = cleaned[idx] if idx < len(cleaned) else 0
+    shared.held_count = len(cleaned)
+
+
+def get_shared_held_keys(shared: Any) -> tuple[int, ...]:
+    """Return the virtual key codes currently recorded in ``shared`` (CR23)."""
+    count = min(max(0, int(shared.held_count)), MAX_HELD_KEYS)
+    return tuple(int(shared.held_keys[idx]) for idx in range(count) if int(shared.held_keys[idx]) > 0)
+
+
+def _key_up_events(codes: Sequence[int]) -> list[win32.INPUT]:
+    """Build ``KEYEVENTF_KEYUP`` events in reverse press order with extended-key flags where required."""
+    events: list[win32.INPUT] = []
+    for vk in reversed(codes):
+        event = win32.INPUT(type=win32.INPUT_KEYBOARD)
+        event.ki.wVk = int(vk)
+        event.ki.dwFlags = win32.KEYEVENTF_KEYUP | (0x1 if int(vk) in EXTENDED else 0)
+        event.ki.dwExtraInfo = OWN_TAG
+        events.append(event)
+    return events
+
+
+def _send_key_ups(events: list[win32.INPUT]) -> None:
+    if not events:
+        return
+    array = (win32.INPUT * len(events))(*events)
+    user32.SendInput(len(events), array, ctypes.sizeof(win32.INPUT))
+
+
+def release_held_keys(
+    shared: Any,
+    *,
+    send: Callable[[list[win32.INPUT]], None] | None = None,
+) -> tuple[int, ...]:
+    """Send key-up events for every key tracked in ``shared`` and clear the tracked set (CR23).
+
+    Returns the released virtual key codes in reverse (release) order.
+    """
+    codes = get_shared_held_keys(shared)
+    set_shared_held_keys(shared, ())
+    if not codes:
+        return ()
+    sender = send or _send_key_ups
+    sender(_key_up_events(codes))
+    return tuple(reversed(codes))
+
+
+def _release_if_parent_dead(
+    parent_process: Any,
+    shared: Any,
+    *,
+    send: Callable[[list[win32.INPUT]], None] | None = None,
+) -> bool:
+    """Release tracked held keys and return ``True`` when the parent app process is no longer alive (CR23)."""
+    if parent_process is not None and not parent_process.is_alive():
+        release_held_keys(shared, send=send)
+        return True
+    return False
 
 
 def _watch(shared: Any, events: Queue[tuple[Event, float]], talk_vk: int, test_tag: int) -> None:
@@ -167,14 +284,17 @@ def _watch(shared: Any, events: Queue[tuple[Event, float]], talk_vk: int, test_t
     user32.SetTimer(None, 0, HEARTBEAT_MS, None)
     message = wt.MSG()
     parent_process = mp.parent_process()
-    while all(hooks) and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-        if message.message == win32.WM_TIMER:
-            shared.heartbeat = time.perf_counter()
-            # Without its app the guard would keep swallowing the talk key.
-            if parent_process is not None and not parent_process.is_alive():
-                break
-    for hook in hooks:
-        user32.UnhookWindowsHookEx(hook)
+    try:
+        while all(hooks) and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
+            if message.message == win32.WM_TIMER:
+                shared.heartbeat = time.perf_counter()
+                # Without its app the guard would keep swallowing the talk key and could leave held keys stuck.
+                if _release_if_parent_dead(parent_process, shared):
+                    break
+    finally:
+        release_held_keys(shared)
+        for hook in hooks:
+            user32.UnhookWindowsHookEx(hook)
 
 
 def _modifier_held() -> bool:
@@ -209,6 +329,7 @@ class Guard:
         self._local_stops = 0
         self._on_hold = False
         self._hotkey_thread_id = 0
+        atexit.register(self.release_held_keys)
 
     def start(self) -> Guard:
         """Start watching.
@@ -237,8 +358,23 @@ class Guard:
             if message.message == win32.WM_HOTKEY:
                 self.request_stop()
 
+    def set_held_keys(self, codes: Sequence[int]) -> None:
+        """Record virtual key codes currently held down so guard/app exit always releases them (CR23)."""
+        set_shared_held_keys(self._shared, codes)
+
+    def held_keys(self) -> tuple[int, ...]:
+        """Return virtual key codes currently tracked as held down (CR23)."""
+        return get_shared_held_keys(self._shared)
+
+    def release_held_keys(self) -> tuple[int, ...]:
+        """Emergency-release any keys currently tracked as held down without consulting the guard (CR23)."""
+        return release_held_keys(self._shared)
+
     def close(self) -> None:
-        """Stop watching."""
+        """Stop watching and release any keys still tracked as held."""
+        atexit.unregister(self.release_held_keys)
+        with contextlib.suppress(Exception):
+            self.release_held_keys()
         if self._hotkey_thread_id:
             user32.PostThreadMessageW(self._hotkey_thread_id, win32.WM_QUIT, 0, 0)
         if self._process.is_alive():
@@ -260,9 +396,15 @@ class Guard:
         return None
 
     @property
-    def last_physical_click(self) -> float:
-        """When a real mouse button was last used (``time.perf_counter`` clock)."""
-        return float(self._shared.last_physical_click)
+    def last_real_click(self) -> RealClick:
+        """When (``time.perf_counter`` clock) and where (physical pixels) a real mouse button last went down and up."""
+        shared = self._shared
+        return RealClick(
+            float(shared.last_press),
+            Point(int(shared.press_x), int(shared.press_y)),
+            float(shared.last_release),
+            Point(int(shared.release_x), int(shared.release_y)),
+        )
 
     def set_prompt_open(self, is_open: bool) -> None:
         """Tell the guard whether talk key + Enter currently means yes."""
@@ -322,6 +464,36 @@ class Guard:
             raise GuardDead("the input guard stopped working, so I will not touch the mouse or keyboard")
         if self.stopped:
             raise Stopped("stopped by the user")
+
+    def last_input_times(self) -> tuple[float, float, Point]:
+        """Return ``(last_key, last_button, button_point)`` for background-target takeover checks (CR17)."""
+        shared = self._shared
+        return float(shared.last_key), float(shared.last_button), Point(int(shared.button_x), int(shared.button_y))
+
+    def check_target_input(
+        self,
+        target_hwnd: int,
+        since: float,
+        *,
+        popups: Sequence[int] = (),
+        foreground: int = 0,
+        root_at: Callable[[Point], int] | None = None,
+    ) -> None:
+        """Pause a background task only if the user typed or clicked inside ``target_hwnd`` itself (CR17).
+
+        Physical input in other windows (such as Notepad in front) leaves background pattern steps running.
+        """
+        self.check_running()
+        if self._on_hold:
+            raise Interrupted("the user is using the assistant")
+        if not target_hwnd:
+            return
+        targets = {target_hwnd, *popups}
+        last_key, last_button, button_pt = self.last_input_times()
+        if last_key > since and foreground in targets:
+            raise Interrupted("the user is typing in the target window")
+        if last_button > since and root_at is not None and root_at(button_pt) in targets:
+            raise Interrupted("the user clicked in the target window")
 
     def seen(self) -> int:
         """Return how many of our own events the hooks have seen."""

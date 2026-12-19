@@ -5,6 +5,7 @@ description = "Talk to your Windows laptop and have it work your apps, on every 
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "comtypes>=1.4.16",
+    "cryptography>=51.0.1",
     "httpx>=0.28",
     "kokoro-onnx>=0.6.1",
     "mss>=10.2",
@@ -17,8 +18,19 @@ dependencies = [
     "pydantic>=2.12",
     "pypdf>=7.4.0",
     "pyside6-essentials>=6.10",
+    "qrcode>=8.3.1",
     "sounddevice>=0.5.5",
     "websockets>=15",
+    "winrt-runtime>=4.2.1",
+    "winrt-windows-applicationmodel>=4!10.0.28000.3231",
+    "winrt-windows-foundation>=4!10.0.28000.3231",
+    "winrt-windows-foundation-collections>=4!10.0.28000.3231",
+    "winrt-windows-globalization>=4!10.0.28000.3231",
+    "winrt-windows-graphics-imaging>=4!10.0.28000.3231",
+    "winrt-windows-media-ocr>=4!10.0.28000.3231",
+    "winrt-windows-storage-streams>=4!10.0.28000.3231",
+    "winrt-windows-ui-notifications>=4!10.0.28000.3231",
+    "winrt-windows-ui-notifications-management>=4!10.0.28000.3231",
 ]
 
 [project.scripts]

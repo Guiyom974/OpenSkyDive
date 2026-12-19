@@ -188,7 +188,12 @@ def probe(client: httpx.Client) -> str:
         return ""
 
 
-def chat(client: httpx.Client, body: dict[str, Any], check: Callable[[], None] = lambda: None) -> str:
+def chat(
+    client: httpx.Client,
+    body: dict[str, Any],
+    check: Callable[[], None] = lambda: None,
+    on_piece: Callable[[str], None] | None = None,
+) -> str:
     """Send ``body`` to the chat endpoint and return the whole reply.
 
     Args:
@@ -196,6 +201,7 @@ def chat(client: httpx.Client, body: dict[str, Any], check: Callable[[], None] =
         body: The request without ``stream``.
         check: Called for every piece. Whatever it raises ends the reply and is passed on; the server notices the closed
             connection and stops generating.
+        on_piece: Given every piece of text as it arrives, for a window that shows the reply while it is written.
 
     Raises:
         ChatError: if the server fails or sends something unreadable.
@@ -207,6 +213,8 @@ def chat(client: httpx.Client, body: dict[str, Any], check: Callable[[], None] =
             for part in _pieces(response.iter_lines()):
                 check()
                 parts.append(part)
+                if on_piece is not None and part:
+                    on_piece(part)
             return "".join(parts)
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise ChatError(type(exc).__name__) from exc

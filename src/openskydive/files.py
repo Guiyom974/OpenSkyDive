@@ -8,6 +8,8 @@ list and says "open 2". Programs and scripts are never opened this way.
 
 from __future__ import annotations
 
+import ctypes
+import ctypes.wintypes as wt
 import datetime as dt
 import logging
 import os
@@ -15,8 +17,9 @@ import re
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
+from openskydive import win32
 from openskydive.downloads import default_roots
 from openskydive.macros import BLOCKED_TYPES
 from openskydive.state import words
@@ -189,6 +192,22 @@ def describe(found: list[Found]) -> str:
         when = dt.datetime.fromtimestamp(item.changed).strftime("%d %b %Y")
         lines.append(f"{number}. {item.path.name} ({item.path.parent.name}, {when})")
     return "\n".join(lines)
+
+
+def opener_of(path: Path) -> str:
+    """Return the lower-case executable name Windows uses to open ``path``, or empty if unknown."""
+    suffix = path.suffix.lower()
+    if not suffix:
+        return ""
+    size = wt.DWORD(0)
+    # ASSOCF_NONE = 0, ASSOCSTR_EXECUTABLE = 2
+    win32.shlwapi.AssocQueryStringW(0, 2, suffix, "open", None, ctypes.byref(size))
+    if size.value <= 1 or size.value > 4096:
+        return ""
+    buffer = ctypes.create_unicode_buffer(size.value)
+    if win32.shlwapi.AssocQueryStringW(0, 2, suffix, "open", buffer, ctypes.byref(size)) != 0 or not buffer.value:
+        return ""
+    return PureWindowsPath(buffer.value).name.casefold()
 
 
 def open_file(path: Path, roots: list[Path]) -> None:

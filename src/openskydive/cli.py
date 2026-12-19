@@ -1,4 +1,9 @@
-"""Command line: ``run`` (voice and bar), ``do "..."`` (typed tasks), ``doctor`` (checks), ``macros`` (list)."""
+"""Command line: ``run`` (voice and bar), ``do "..."`` (typed tasks), ``doctor`` (checks), ``macros`` (list).
+
+Also ``history`` (past tasks), ``memory``, ``update`` and ``experience`` (ways learnt from tasks that worked, CR18),
+and ``mcp`` (CR11): the stdio MCP server through which a coding agent uses the running app. ``mcp`` keeps stdout for
+its JSON-RPC messages and logs to ``mcp.log`` without truncating the app's own log.
+"""
 
 from __future__ import annotations
 
@@ -7,47 +12,80 @@ import json
 import logging
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
-from openskydive import win32  # noqa: F401 - first: it makes the process DPI aware
+from openskydive import agents_voice, mcp_main, updates, win32  # first: win32 makes the process DPI aware
 from openskydive.agent import Step
 from openskydive.config import Config, ConfigError, load
 from openskydive.desktop import Question
 from openskydive.engine import EngineError
-from openskydive.geometry import Rect
+from openskydive.experience import ANY_PROGRAM, ExperienceStore
+from openskydive.geometry import Point, Rect
 from openskydive.guard import Guard, GuardDead
+from openskydive.history import HistoryStore, format_timing, group_tasks, timing_medians
 from openskydive.macros import MacroStore, describe
 from openskydive.memory import MemoryStore
-from openskydive.paths import DATA_DIR
+from openskydive.paths import DATA_DIR, EXPERIENCE_PATH
+from openskydive.redact import MaskingFormatter
 from openskydive.sandbox import SandboxError
 from openskydive.session import Session
+
+log = logging.getLogger(__name__)
+# A wipe of the history also deletes the ways learnt from it (CR18).
+HISTORY_STORE = HistoryStore(experience=ExperienceStore(EXPERIENCE_PATH))
+
+
+def forget_typed_ahead() -> bool:
+    """Drop everything typed into the console so far; return whether that worked.
+
+    A "yes" typed while the task ran was not an answer to a question that had not appeared yet (CR22).
+    """
+    return bool(win32.kernel32.FlushConsoleInputBuffer(win32.kernel32.GetStdHandle(win32.STD_INPUT_HANDLE)))
 
 
 class ConsoleInterface:
     """Asks for confirmations in the terminal; used by ``do``."""
 
-    def __init__(self, assume_no: bool) -> None:
-        """Answer no to everything when ``assume_no``, for unattended runs."""
+    def __init__(self, assume_no: bool, forget: Callable[[], bool] = forget_typed_ahead) -> None:
+        """Answer no to everything when ``assume_no``, for unattended runs.
+
+        Args:
+            assume_no: Never ask; every question is answered no.
+            forget: Drops what was typed before a question and returns whether it could; replaced in tests.
+        """
         self._assume_no = assume_no
+        self._forget = forget
 
     def confirm(self, question: Question) -> bool:
-        """Ask in the terminal."""
+        """Ask in the terminal. Only a yes typed after the question appeared counts."""
         print(f"  ? {question.text}  ({question.why})")
         if self._assume_no or not sys.stdin.isatty():
             print("    no (not asked, because nobody can answer here)")
+            return False
+        if not self._forget():
+            log.warning("the console input could not be emptied before a question")
+            print("    no (what was typed before the question could not be cleared)")
             return False
         return input("    Type yes to allow: ").strip().casefold() == "yes"
 
     def highlight(self, rect: Rect, *also: Rect) -> None:
         """Nothing to outline in a terminal."""
 
-    def waiting(self) -> None:
-        """Say why nothing is happening."""
-        print("  ... waiting until you let go of mouse and keyboard")
+    def waiting(self, why: str = "") -> None:
+        """Say why nothing is happening: ``why``, or that the user is still using mouse or keyboard."""
+        print(f"  ... {why or 'waiting until you let go of mouse and keyboard'}")
 
-    def annotate(self, rect: Rect, style: str, label: str) -> None:
-        """Report visual annotation in the terminal."""
+    def resumed(self) -> None:
+        """Nothing to take back: the next line in the terminal says what happens."""
+
+    def annotate(self, rect: Rect, style: str, label: str, seconds: float = 0.0) -> None:
+        """Report visual annotation in the terminal; how long it would stay does not matter here."""
         print(f'  [annotate:{style}] "{label}" at {tuple(rect)}')
+
+    def point(self, at: Point, hold: float) -> float:
+        """There is no pointer ring in a terminal, so the click need not wait for one (CR12)."""
+        return 0.0
 
     def clear_annotations(self) -> None:
         """Report annotation clearing in the terminal."""
@@ -58,12 +96,24 @@ class ConsoleInterface:
         print(f"  [numbers] 1 to {len(rects)}")
 
 
-def _do(config: Config, goals: list[str], assume_no: bool) -> int:
+def _do(
+    config: Config, goals: list[str], assume_no: bool, preview: bool = False, only: str = "", background: bool = False
+) -> int:
+    """Carry out ``goals`` in order; ``preview`` only shows their steps, ``only`` limits them to a program or screen."""
     worst = 0
     with Guard(config.talk_key) as guard, Session(config, guard, lambda text: print(f"{text} ...")) as session:
         if session.engine.off:
             print(f"Not enough GPU memory for: {', '.join(session.engine.off)}")
         session.on_news = print
+        if preview:
+            session.set_mode("preview")
+        if background:
+            session.set_background(True)
+        if only:
+            limited = session.limit_to(only)
+            print(f"  {limited.message}")
+            if limited.end != "done":
+                return 2
         for goal in goals:
             print(f"> {goal}")
             started = time.perf_counter()
@@ -105,32 +155,154 @@ def _wait_for_news(session: Session, guard: Guard) -> None:
     session.lookout.stop()
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the command line and return the exit code."""
-    for stream in (sys.stdout, sys.stderr):
-        if stream is not None and hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
-    parser = argparse.ArgumentParser(prog="openskydive", description="Operate this laptop by voice, fully on-device.")
-    commands = parser.add_subparsers(dest="command")
+def log_handler(path: Path) -> logging.Handler:
+    """Return the handler of the app log at ``path``, started afresh, which masks keys and Authorization headers.
+
+    The mask covers the whole line, tracebacks included, because an error message can quote a header (CR22).
+    """
+    handler = logging.FileHandler(path, mode="w", encoding="utf-8")
+    handler.setFormatter(MaskingFormatter("%(asctime)s %(name)s %(levelname)s %(message)s"))
+    return handler
+
+
+def _mcp(print_config: str | None) -> int:
+    """Serve one coding agent over stdin and stdout, or print its settings entry; see :mod:`openskydive.mcp_main`.
+
+    ``python -m openskydive mcp`` reaches that module without this one; the ``openskydive`` script comes here first.
+    """
+
+    return mcp_main.run(print_config)
+
+
+def parser() -> argparse.ArgumentParser:
+    """Return the parser of the command line."""
+    built = argparse.ArgumentParser(prog="openskydive", description="Operate this laptop by voice, fully on-device.")
+    commands = built.add_subparsers(dest="command")
     commands.add_parser("run", help="start the bar and listen for the talk key (default)")
     do = commands.add_parser("do", help="carry out one or more typed requests")
     do.add_argument("goal", nargs="+", help="what to do, in plain words; several are done in order")
     do.add_argument("--no-questions", action="store_true", help="answer no to every confirmation")
+    do.add_argument(
+        "--preview",
+        action="store_true",
+        help="only show the steps, change nothing; a later 'go ahead' carries them out",
+    )
+    do.add_argument("--only", default="", metavar="WHAT", help="look and act only in this program or on this screen")
+    do.add_argument(
+        "--background",
+        action="store_true",
+        help="run UI Automation pattern actions in the background without taking focus",
+    )
     commands.add_parser("doctor", help="check models, microphone, screens and the guard")
     commands.add_parser("sandbox", help="build the sandbox in which programs are written and tested (needs Docker)")
     memory_cmd = commands.add_parser("memory", help="show or clear remembered local notes")
     memory_cmd.add_argument("--clear", action="store_true", help="delete all saved memory notes")
     macros_cmd = commands.add_parser("macros", help="list the saved macros, or show one with its inputs as a schema")
     macros_cmd.add_argument("name", nargs="?", help="which one to show")
-    args = parser.parse_args(argv)
+    history_cmd = commands.add_parser("history", help="show task history, timing medians, or wipe history")
+    history_cmd.add_argument("--timing", action="store_true", help="print median ms per clock for the last N tasks")
+    history_cmd.add_argument("--wipe", action="store_true", help="delete all task logs and history pictures")
+    history_cmd.add_argument("--last", type=int, default=20, metavar="N", help="how many recent tasks to include")
+    history_cmd.add_argument("--search", default="", help="filter tasks by request or step text")
+    history_cmd.add_argument("--lang", choices=("en", "fr"), default="en", help="language for readable steps")
+    update_cmd = commands.add_parser("update", help="check manually for a newer OpenSkyDive release")
+    update_cmd.add_argument("--check", action="store_true", help="ask GitHub releases once for the latest version")
+    experience_cmd = commands.add_parser("experience", help="list or delete the ways learnt from tasks that worked")
+    shown = experience_cmd.add_mutually_exclusive_group()
+    shown.add_argument("--list", action="store_true", help="list the kept ways (the default)")
+    shown.add_argument("--clear", action="store_true", help="delete every kept way")
+    mcp_cmd = commands.add_parser("mcp", help="let a coding agent use the running app (MCP over stdin and stdout)")
+
+    mcp_main.add_arguments(mcp_cmd)
+    commands.add_parser("agents", help="list coding agent projects, write modes, and installed agent CLIs (CR26)")
+    return built
+
+
+def _agents(
+    config: Config, find_exe: Callable[[agents_voice.AgentId], Path | None] = agents_voice.find_agent_exe
+) -> int:
+    """List configured coding-agent projects and installed agent CLIs (CR26).
+
+    CLI availability uses native discovery only: nothing is run, asked, or sent to the network.
+    """
+    if not config.agent_projects:
+        print("No coding agent projects listed. Add them under [agent_projects] in Settings.")
+    else:
+        print(f"Coding agent projects (timeout {config.agent_timeout_s} s):")
+        for name, proj in config.agent_projects.items():
+            mode = "write allowed (headless: writes happen only where the agent's own configuration allows)"
+            if not proj.agent_write:
+                mode = "read-only"
+            try:
+                resolved = str(agents_voice.resolve_project_path(proj.path))
+                state = "ok"
+            except agents_voice.AgentPathError as exc:
+                resolved = proj.path
+                state = f"invalid: {exc}"
+            print(f"  - {name} [{mode}] ({state}): {resolved}")
+    print("Installed coding agent CLIs (native discovery, nothing is run):")
+    for agent_id in agents_voice.SUPPORTED_AGENTS:
+        title = agents_voice.AGENT_TITLES[agent_id]
+        exe = find_exe(agent_id)
+        print(f"  - {title}: {exe}" if exe is not None else f"  - {title}: not installed")
+    return 0
+
+
+def _experience(store: ExperienceStore, clear: bool) -> int:
+    """List the ways learnt from tasks that worked and from some that did not, or delete them all (CR18)."""
+    if clear:
+        print(f"Deleted {store.clear()} kept way(s).")
+        return 0
+    ways = store.ways()
+    if not ways:
+        print("No ways are kept yet.")
+        return 0
+    for worked, heading in ((True, "Ways that worked"), (False, "Ways that did not work")):
+        group = [way for way in ways if way.worked is worked]
+        if not group:
+            continue
+        print(f"{heading} ({len(group)}):")
+        for way in group:
+            program = "any program" if way.program == ANY_PROGRAM else way.program
+            print(f'  - "{way.request}" in {program}, last used {way.used.isoformat()}')
+            print(f"      {way.listing()}")
+    return 0
+
+
+def _history(store: HistoryStore, timing: bool, wipe: bool, last: int, search: str, lang: str) -> int:
+    """List task history, print five-clock medians, or wipe logs and pictures."""
+    if wipe:
+        print(store.wipe().summary())
+        return 0
+    tasks = store.load_tasks(search=search, lang=lang)
+    if timing:
+        print(format_timing(timing_medians(tasks, limit=max(20, last))))
+        return 0
+    shown = tasks[: max(1, last)]
+    if not shown:
+        print("No tasks in history yet.")
+        return 0
+    for heading, items in group_tasks(shown):
+        print(f"{heading}:")
+        for task in items:
+            label = (task.request or ("[redacted]" if task.redacted else "(unnamed task)")) + task.by_note
+            print(f"  - {label} [{task.end or 'incomplete'}, {task.seconds:.1f} s]")
+            for step in task.steps:
+                print(f"      {step.number}. {step.describe(lang)}  ({step.timing_text()})")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command line and return the exit code."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    args = parser().parse_args(argv)
     DATA_DIR.mkdir(exist_ok=True)
-    logging.basicConfig(
-        filename=DATA_DIR / "openskydive.log",
-        filemode="w",
-        encoding="utf-8",
-        level=logging.INFO,
-        format="%(asctime)s %(name)s %(levelname)s %(message)s",
-    )
+    if args.command == "mcp":
+        # Before the app's log is set up: that would start the running app's log afresh.
+        return _mcp(args.print_config)
+    logging.basicConfig(level=logging.INFO, handlers=[log_handler(DATA_DIR / "openskydive.log")])
     # Request lines would only repeat local addresses several times per second.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     try:
@@ -146,8 +318,30 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "macros":
             return _macros(args.name)
+        if args.command == "agents":
+            return _agents(config)
+        if args.command == "history":
+            return _history(HISTORY_STORE, args.timing, args.wipe, args.last, args.search, args.lang)
+        if args.command == "experience":
+            return _experience(ExperienceStore(EXPERIENCE_PATH, config.experience_days), args.clear)
+        if args.command == "update":
+            if not args.check:
+                print(
+                    "Pass --check to check manually for a newer release (nothing is downloaded or installed).",
+                    file=sys.stderr,
+                )
+                return 2
+            try:
+                info = updates.check_for_updates()
+            except updates.UpdateError as exc:
+                print(f"openskydive update: {exc}", file=sys.stderr)
+                return 1
+            print(info.summary)
+            if info.notes_url:
+                print(f"Release notes: {info.notes_url}")
+            return 0
         if args.command == "do":
-            return _do(config, args.goal, args.no_questions)
+            return _do(config, args.goal, args.no_questions, args.preview, args.only[:100], args.background)
         if args.command == "sandbox":
             from openskydive.sandbox import build
 

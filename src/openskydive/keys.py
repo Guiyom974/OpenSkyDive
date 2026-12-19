@@ -49,6 +49,29 @@ class Chord:
         return [*held, MODIFIERS[self.key] if self.key in MODIFIERS else KEYS[self.key]]
 
 
+def parse_hold(text: str) -> Chord:
+    """Read a key, modifier or chord that may be held down, such as ``w``, ``shift`` or ``ctrl+shift``.
+
+    Unlike :func:`parse`, standalone modifiers (``ctrl``, ``shift``, ``alt``, ``win``) and modifier-only chords are
+    accepted for ``hold``. Duplicates and unknown names are still refused.
+
+    Raises:
+        UnknownKeyError: if any part is unknown, duplicated, or not a holdable key or modifier chord.
+    """
+    squeezed = re.sub(r"\s+", "", text.casefold())
+    if not squeezed:
+        raise UnknownKeyError(f"{text[:40]!r} is not a key or modifier I can hold")
+    squeezed = re.sub(r"(^|\+)\+$", r"\1plus", squeezed)
+    parts = [_ALIASES.get(p, p) for p in squeezed.split("+")]
+    if "" in parts or len(set(parts)) != len(parts):
+        raise UnknownKeyError(f"{text[:40]!r} is not a key or modifier I can hold")
+    key = parts[-1]
+    modifiers = frozenset(parts[:-1])
+    if not modifiers <= set(MODIFIERS) or (key not in KEYS and key not in MODIFIERS):
+        raise UnknownKeyError(f"{text[:40]!r} is not a key or modifier I can hold")
+    return Chord(modifiers, key)
+
+
 def parse(text: str) -> Chord:
     """Read a shortcut such as ``ctrl+shift+n``, ``Page Down`` or ``Ctrl + +``.
 
