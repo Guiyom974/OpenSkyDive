@@ -12,6 +12,8 @@ CONFIG_PATH = APP_DIR / "config.toml"
 SETUP_DONE_PATH = DATA_DIR / "setup-done"
 INSTRUCTIONS_PATH = APP_DIR / "instructions.md"
 MEMORY_PATH = DATA_DIR / "memory.md"
+# Notes the owner taught for one program, kept apart from the global notes (CR32).
+APP_MEMORY_PATH = DATA_DIR / "app_memory.json"
 ROUTINES_PATH = DATA_DIR / "routines.json"
 MACROS_DIR = DATA_DIR / "macros"
 LOG_DIR = DATA_DIR / "log"

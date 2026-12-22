@@ -23,7 +23,6 @@ from __future__ import annotations
 import concurrent.futures
 import contextlib
 import datetime as dt
-import json
 import logging
 import queue
 import re
@@ -585,9 +584,11 @@ def parse_and_validate(op: str, raw_args: str | Mapping[str, Any]) -> tuple[str,
         if len(raw_args) > MAX_ARG_JSON:
             raise OfficeValidationError("office arguments are too long")
         try:
-            parsed = json.loads(raw_args, parse_constant=_reject_constant)
-        except json.JSONDecodeError as exc:
-            raise OfficeValidationError(f"office arguments must be valid JSON: {exc.msg}") from exc
+            from openskydive.tools import InvalidCallError, strict_json  # tools imports this module at load time
+
+            parsed = strict_json(raw_args)
+        except InvalidCallError as exc:
+            raise OfficeValidationError(f"office arguments must be valid JSON: {exc}") from exc
     elif isinstance(raw_args, Mapping):
         parsed = dict(raw_args)
     else:

@@ -6,7 +6,7 @@ import pytest
 
 from conftest import element, window
 from openskydive.keys import parse
-from openskydive.policy import Policy, Tier
+from openskydive.policy import Policy, Tier, is_safe_watch_target
 from openskydive.state import Element
 
 CHROME = window("Shop - Google Chrome", "chrome.exe")
@@ -220,3 +220,47 @@ def test_spoken_numbers_name_numbered_controls() -> None:
     assert not Policy("click button number three").user_named("Button 4")
     # "That one" must not name everything with a 1 in it.
     assert not Policy("delete that one").user_named("Delete 1")
+
+
+# --- prices on controls (CR36) ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["¥49", "￥ 49", "$9.99 / month", "49 €", "€49,99", "CNY 99", "49元", "1 299 ₽", "£10", "Price: USD 12"],
+)
+def test_a_control_labelled_with_a_price_asks_strictly(name: str) -> None:
+    verdict = Policy("do it").click(element("Button", name), UNKNOWN_APP)
+    assert verdict.tier is Tier.ASK_STRICT
+    assert "price" in verdict.why
+    assert not verdict.lasting, "a payment is not a destroying action"
+
+
+@pytest.mark.parametrize("name", ["2026", "Model 3", "Version 2.1", "Level 5", "USD"])
+def test_a_number_without_a_currency_is_not_a_price(name: str) -> None:
+    verdict = Policy("do it").click(element("Button", name), UNKNOWN_APP)
+    assert verdict.tier is Tier.ASK and "price" not in verdict.why
+
+
+def test_an_ocr_target_labelled_with_a_price_asks_strictly_but_a_price_nearby_does_not() -> None:
+    assert Policy("do it").click(element("Text", "¥49", ocr=True), UNKNOWN_APP).tier is Tier.ASK_STRICT
+    nearby = element("Text", "Frobnicate", ocr=True, ocr_line="Pro plan $49.99 Frobnicate")
+    verdict = Policy("do it").click(nearby, UNKNOWN_APP)
+    assert verdict.tier is Tier.ASK and "price" not in verdict.why
+
+
+def test_a_price_control_is_refused_when_the_owner_said_not_to_buy() -> None:
+    verdict = Policy("open the shop, don't buy anything").click(element("Button", "¥49"), CHROME)
+    assert verdict.tier is Tier.REFUSE
+    assert "buy" in verdict.why or "pay" in verdict.why
+
+
+def test_a_price_in_the_planners_description_asks_strictly() -> None:
+    verdict = Policy("do it").click_by_sight("the ¥49 plan", CANVAS, window("Some test", "chrome.exe"))
+    assert verdict.tier is Tier.ASK_STRICT
+    assert "price" in verdict.why
+
+
+def test_a_price_is_not_an_unattended_watch_target() -> None:
+    allowed, why = is_safe_watch_target("¥49")
+    assert not allowed and "ordinary controls" in why

@@ -10,13 +10,13 @@ import logging
 import re
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
-from openskydive.agent import Result, Step, Watch
+from openskydive.agent import Result, Step, Watch, review_result
 from openskydive.coder import Coder, CoderError
-from openskydive.desktop import NeedsFreshLookError, Outcome
+from openskydive.desktop import EffectStatus, NeedsFreshLookError, Outcome, no_effect, verified
 from openskydive.documents import DocumentError
 from openskydive.errands import Errand, ErrandError, Mail, Note, Writer, in_user_words, may_have_parts
 from openskydive.guard import GuardDead, Interrupted, Stopped
@@ -186,8 +186,8 @@ class Workflow:
                     # Its own steps are reported by the agent.
                     result = agent(errand.args["goal"], "\n\n".join(note.prompt() for note in work.notes))
                     steps += result.steps
-                    if result.end != "done":
-                        if result.end == "ask":
+                    if result.requires_review or result.end != "done":
+                        if result.end == "ask" and not result.requires_review:
                             self._paused = work
                         raise _Ended(result)
                     work.messages.append(result.message)
@@ -196,7 +196,7 @@ class Workflow:
                     assert self._run_macro is not None  # noqa: S101 - the kind is offered only together with it
                     result = self._run_macro(errand.args["name"], errand.args["inputs"])
                     steps += result.steps
-                    if result.end != "done":
+                    if result.requires_review or result.end != "done":
                         raise _Ended(result)
                     work.messages.append(result.message)
                     title = errand.args["name"].replace("_", " ")
@@ -208,6 +208,8 @@ class Workflow:
                     step = Step(len(steps) + 1, call, outcome, 0.0, (time.perf_counter() - started) * 1000)
                     steps.append(step)
                     on_step(step)
+                    if outcome.requires_review:
+                        raise _Ended(review_result(steps))
                     if outcome.status == "declined":
                         raise _Ended(Result("fail", "Okay, I left it."))
                     if outcome.status == "failed":
@@ -218,7 +220,11 @@ class Workflow:
             return Result("done", self._closing(work), steps)
         except _Ended as ended:
             done = " ".join(work.messages)
-            return Result(ended.result.end, f"{done} {ended.result.message}".strip(), steps)
+            return replace(
+                ended.result,
+                message=f"{done} {ended.result.message}".strip(),
+                steps=steps,
+            )
         except Stopped:
             return Result("stopped", "Stopped.", steps)
         except Interrupted:
@@ -239,7 +245,10 @@ class Workflow:
             plan("Writing the text")
             text = self._writer.text(work.goal, args["about"], work.notes)
             outcome = desk.write_note(text)
-            return Outcome(outcome.status, outcome.text, "The text is in Notepad, not saved yet.")
+            # Only a write that was really verified is claimed whole; the note of an unproven one stays as it is.
+            if outcome.effect is EffectStatus.VERIFIED:
+                return replace(outcome, note="The text is in Notepad, not saved yet.")
+            return outcome
         if errand.do == "code":
             return self._code(args["task"], work, desk, plan)
         return self._ask(args, work, desk, plan)
@@ -251,10 +260,10 @@ class Workflow:
             try:
                 notes = self._read_document(desk, work.goal, plan)
             except DocumentError as exc:
-                return Outcome("failed", str(exc))
+                return Outcome("failed", str(exc), effect=EffectStatus.NOT_DISPATCHED)
             if notes:
                 work.notes.extend(notes)
-                return Outcome("ok", "read the document")
+                return verified("read the document")
         if site is None:
             plan("Reading the page")
             outcome, page = desk.read_front()
@@ -266,7 +275,7 @@ class Workflow:
             return outcome
         found = headlines(page.pieces) if args["site"] == "google news" else ()
         if args["site"] == "google news" and not found:
-            return Outcome("failed", "I found no news on that page")
+            return no_effect("I found no news on that page")
         work.notes.append(Note(site.name if site else page.title, page.gist(f"{work.goal} {args['about']}"), found))
         return outcome
 
@@ -287,9 +296,9 @@ class Workflow:
         task = work.goal if work.total == 1 else task
         helper = self._named(work.said) or self._helpers[self._coder]
         if self._make_coder is None:
-            return Outcome("failed", "writing programs is not set up")
+            return Outcome("failed", "writing programs is not set up", effect=EffectStatus.NOT_DISPATCHED)
         if problem := helper.problem():
-            return Outcome("failed", problem)
+            return Outcome("failed", problem, effect=EffectStatus.NOT_DISPATCHED)
         extra = "\n\n".join(note.prompt() for note in work.notes)
         if stop := desk.may_send(TITLES[helper.name], helper.place, task, extra):
             return stop
@@ -299,13 +308,14 @@ class Workflow:
             self._show_folder(program.folder)
         where = f'The files are in the folder "{program.folder.name}".' if program.folder else ""
         if not program.works:
-            return Outcome("failed", f"{program.message} {where}")
-        return Outcome("ok", "the program works in the sandbox", f"{_sentence(program.message)} {where}")
+            # The sandbox ran the program and it did not work: that result is established (round 3, R09).
+            return no_effect(f"{program.message} {where}")
+        return verified("the program works in the sandbox", f"{_sentence(program.message)} {where}")
 
     def _ask(self, args: dict[str, str], work: _Progress, desk: Desk, plan: Callable[[str], None]) -> Outcome:
         helper = self._helpers[args["helper"]]
         if problem := helper.problem():
-            return Outcome("failed", problem)
+            return Outcome("failed", problem, effect=EffectStatus.NOT_DISPATCHED)
         extra = "\n\n".join(note.prompt() for note in work.notes)
         if stop := desk.may_send(TITLES[helper.name], helper.place, args["question"], extra):
             return stop
@@ -313,7 +323,7 @@ class Workflow:
         question = f"{args['question']}\n\nAnswer in plain text without formatting, as briefly as the question allows."
         reply = helper.ask(f"{question}\n\nMaterial:\n{extra}" if extra else question, self._watch.check_running)
         work.notes.append(Note(TITLES[helper.name], reply))
-        return Outcome("ok", f"{TITLES[helper.name]} answered")
+        return verified(f"{TITLES[helper.name]} answered")
 
     def _named(self, said: str) -> Helper | None:
         """Return the helper that the user asked for by name."""

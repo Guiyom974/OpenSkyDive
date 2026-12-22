@@ -22,7 +22,7 @@ from openskydive import cli, doctor, experience, history, language, paths
 from openskydive.agent import Agent, Step
 from openskydive.audit import Audit
 from openskydive.config import Config
-from openskydive.desktop import Outcome, Question
+from openskydive.desktop import EffectStatus, Outcome, Question
 from openskydive.experience import (
     ANY_PROGRAM,
     FORGOT,
@@ -51,7 +51,7 @@ TODAY = dt.date(2026, 12, 18)
 SETTINGS = window("Settings", "systemsettings.exe", hwnd=200, class_name="ApplicationFrameWindow")
 NOTEPAD = window("Untitled - Notepad", "notepad.exe", hwnd=300, class_name="Notepad")
 FIREFOX = window("News - Mozilla Firefox", "firefox.exe", hwnd=400, class_name="MozillaWindowClass")
-OK = Outcome("ok", "it worked")
+OK = Outcome("ok", "it worked", effect=EffectStatus.OBSERVED)
 GOAL = "Turn on dark mode in Settings"
 
 PERSONALIZATION = element("ListItem", "Personalization", id=1, hwnd=200)
@@ -196,11 +196,17 @@ class Desk:
     def is_app(self, name: str) -> bool:
         return False
 
+    def interruption(self, _seen: Snapshot, _since: float):
+        """The fake desktop's owner only moved the mouse: incidental, so the task waits and looks again (R12)."""
+        from openskydive.takeover import Interruption
+
+        return Interruption()
+
     def perform(self, call: Call, seen: Snapshot, _goal: str) -> Outcome:
         target = seen.element(call.args["element"]) if "element" in call.args else None
         name = target.name if target else call.tool
         if name in self.strict and not self.ui.confirm(Question(f'Click "{name}"?', "this can send something", True)):
-            return Outcome("declined", "the user said no")
+            return Outcome("declined", "the user said no", effect=EffectStatus.NOT_DISPATCHED)
         self.performed.append(call)
         outcome = self.outcomes.get(name, OK)
         if isinstance(outcome, Exception):
@@ -460,9 +466,12 @@ def test_the_gate_raises_only_for_strict_questions_during_a_replay() -> None:
 @pytest.mark.parametrize(
     ("outcome", "message"),
     [
-        (Outcome("failed", "it is greyed out"), "did not work"),
-        (Outcome("failed", "not allowed: it can send", refused=True), "did not work"),
-        (Outcome("declined", "the user said no"), "did not work"),
+        (Outcome("failed", "it is greyed out", effect=EffectStatus.NOT_DISPATCHED), "did not work"),
+        (
+            Outcome("failed", "not allowed: it can send", refused=True, effect=EffectStatus.NOT_DISPATCHED),
+            "did not work",
+        ),
+        (Outcome("declined", "the user said no", effect=EffectStatus.NOT_DISPATCHED), "did not work"),
     ],
 )
 def test_a_step_that_fails_or_is_refused_during_a_replay_hands_over(
@@ -479,7 +488,9 @@ def test_a_step_that_fails_or_is_refused_during_a_replay_hands_over(
 
 def test_a_scope_limit_during_a_replay_ends_the_task(store: ExperienceStore) -> None:
     learn_dark_mode(store)
-    limit = Outcome("failed", "not allowed", refused=True, limit="I am limited to Excel")
+    limit = Outcome(
+        "failed", "not allowed", refused=True, limit="I am limited to Excel", effect=EffectStatus.NOT_DISPATCHED
+    )
     result = agent(NoPlanner(), Desk(FULL, outcomes={"Colors": limit}), store).run(GOAL)
     assert (result.end, result.message) == ("fail", "I am limited to Excel.")
 
@@ -842,14 +853,14 @@ def test_forget_reaches_a_way_that_was_tried_or_kept_as_failed(store: Experience
     assert keys == [("turn on dark mode in settings", "systemsettings.exe")]
     assert store.forget(keys[0]) == 1 and store.ways() == []
     # A request that failed keeps a way that did not work, which "forget" removes as well.
-    desk = Desk(FULL, outcomes={"Colors": Outcome("failed", "it is greyed out")})
+    desk = Desk(FULL, outcomes={"Colors": Outcome("failed", "it is greyed out", effect=EffectStatus.NOT_DISPATCHED)})
     agent(ScriptedPlanner(click(1), click(2), Call("fail", {"message": "No."})), desk, store,
           on_way=keys.append).run(GOAL)  # fmt: skip
     assert keys[-1] is not None and store.forget(keys[-1]) == 1
 
 
 def test_failed_ways_are_kept_as_examples_with_the_failed_step_marked(store: ExperienceStore) -> None:
-    desk = Desk(FULL, outcomes={"Colors": Outcome("failed", "it is greyed out")})
+    desk = Desk(FULL, outcomes={"Colors": Outcome("failed", "it is greyed out", effect=EffectStatus.NOT_DISPATCHED)})
     agent(ScriptedPlanner(click(1), click(2), Call("fail", {"message": "No."})), desk, store).run(GOAL)
     (failed,) = store.ways()
     assert not failed.worked and [s.failed for s in failed.steps] == [False, True]
@@ -1072,7 +1083,7 @@ def test_a_replay_never_sends_a_click_again_whose_effect_is_unknown_on_the_same_
     two = screen(after, element("Text", "Step 2 of 3", id=2, hwnd=200))
     agent(ScriptedPlanner(click(1), click(1), DONE), Desk(one, two, two), store, goal=goal).run(goal)
     assert [s.name for s in store.ways()[0].steps] == ["Next", "Next"]
-    slow = Outcome("unverified", "the app did not answer in time")
+    slow = Outcome("unverified", "the app did not answer in time", effect=EffectStatus.OBSERVED)
     desk = Desk(one, outcomes={"Next": slow})
     planner = ScriptedPlanner(click(1), Call("fail", {"message": "It is still loading."}))
     agent(planner, desk, store, goal=goal).run(goal)
@@ -1091,7 +1102,9 @@ def test_a_failed_task_that_asked_a_strict_question_is_not_kept_either(store: Ex
 def test_a_scope_limit_during_a_replay_leaves_the_way_to_forget(store: ExperienceStore) -> None:
     learn_dark_mode(store)
     keys: list[tuple[str, str] | None] = []
-    limit = Outcome("failed", "not allowed", refused=True, limit="I am limited to Excel")
+    limit = Outcome(
+        "failed", "not allowed", refused=True, limit="I am limited to Excel", effect=EffectStatus.NOT_DISPATCHED
+    )
     agent(NoPlanner(), Desk(FULL, outcomes={"Colors": limit}), store, on_way=keys.append).run(GOAL)
     assert keys == [("turn on dark mode in settings", "systemsettings.exe")]
     assert store.ways()[0].failures == 0

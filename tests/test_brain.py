@@ -1,6 +1,7 @@
-"""Tests for the bigger local model ("brain", CR1): which model serves a job, falling back to Holo, and the settings.
+"""Tests for the bigger local model ("brain"): which model serves a job, falling back to Holo, and the settings.
 
-No model server is needed: ``openskydive.chat.chat`` is replaced by a fake that answers per client.
+The brain runs on Magnitude (``brain = "magnitude"``; ``brain = "strata"`` is a deprecated alias). No model server is
+needed: ``openskydive.chat.chat`` is replaced by a fake that answers per client.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from openskydive.chat import BIG, FAILURES_TO_DOWN, RETRY_AFTER_S, SMALL, ChatEr
 from openskydive.config import Config
 from openskydive.errands import Note, Writer
 from openskydive.helpers import LocalHelper
+from openskydive.loopback import brain_base_url
 from openskydive.macro_maker import Maker
 from openskydive.session import Session
 
@@ -50,20 +52,32 @@ def replies(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     return state
 
 
-def routes(clock: Clock, served: list[tuple[str, str]], told: list[str], brain_up: bool = True) -> Route:
-    small = Server(HOLO, "Holo")
-    big = Server(
+def brain_server(clock: Clock, told: list[str], brain_up: bool = True) -> Server:
+    """The brain server as the app builds it: one reasoning control, Magnitude body shaping."""
+    return Server(
         BRAIN,
-        "Qwen4",
+        "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/UD-IQ4_XS.gguf",
         BIG,
         {"reasoning_effort": "none"},
         up=brain_up,
-        probe=lambda: "Qwen4",
+        probe=lambda: "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/UD-IQ4_XS.gguf",
         clock=clock,
         on_down=told.append,
+        drop=("chat_template_kwargs",),
+        send_model=True,
     )
+
+
+def routes(clock: Clock, served: list[tuple[str, str]], told: list[str], brain_up: bool = True) -> Route:
+    small = Server(HOLO, "Holo")
     holo = Route(small, 1, "write", on_served=lambda job, name: served.append((job, name)))
-    return Route(big, -1, "write", fallback=holo, on_served=lambda job, name: served.append((job, name)))
+    return Route(
+        brain_server(clock, told, brain_up),
+        -1,
+        "write",
+        fallback=holo,
+        on_served=lambda job, name: served.append((job, name)),
+    )
 
 
 def test_the_brain_serves_and_gets_its_own_fields(replies: dict[str, Any]) -> None:
@@ -72,8 +86,26 @@ def test_the_brain_serves_and_gets_its_own_fields(replies: dict[str, Any]) -> No
     assert route.chat({"messages": []}) == "{}"
     who, body = replies["sent"][0]
     assert who == "brain" and body["reasoning_effort"] == "none" and body["id_slot"] == -1
-    assert served == [("write", "Qwen4")]
+    assert served == [("write", "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/UD-IQ4_XS.gguf")]
     assert route.budget == BIG
+
+
+def test_the_brain_body_is_shaped_for_magnitude_and_holo_keeps_its_fields(replies: dict[str, Any]) -> None:
+    # Magnitude rejects reasoning_effort beside chat_template_kwargs (verified live), and needs the model id.
+    route = routes(Clock(), [], [])
+    route.chat({"messages": [], "chat_template_kwargs": {"enable_thinking": False}})
+    body = replies["sent"][0][1]
+    assert "chat_template_kwargs" not in body and body["reasoning_effort"] == "none"
+    assert body["model"] == "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/UD-IQ4_XS.gguf"
+    replies["holo"] = "{}"
+    Route(Server(HOLO, "Holo"), 1, "write").chat({"messages": [], "chat_template_kwargs": {"enable_thinking": False}})
+    holo_body = replies["sent"][-1][1]
+    assert holo_body["chat_template_kwargs"] == {"enable_thinking": False} and "model" not in holo_body
+
+
+def test_the_brain_api_root_is_magnitude_inference() -> None:
+    assert brain_base_url("http://127.0.0.1:10100") == "http://127.0.0.1:10100/inference"
+    assert brain_base_url("http://[::1]:9000/") == "http://[::1]:9000/inference"
 
 
 def test_a_failing_brain_hands_the_job_to_holo_and_says_so_once(replies: dict[str, Any]) -> None:
@@ -87,7 +119,7 @@ def test_a_failing_brain_hands_the_job_to_holo_and_says_so_once(replies: dict[st
     assert asked.count("brain") == FAILURES_TO_DOWN
     assert asked.count("holo") == FAILURES_TO_DOWN + 2
     assert replies["sent"][1][1]["id_slot"] == 1 and "reasoning_effort" not in replies["sent"][1][1]
-    assert len(told) == 1 and "Qwen4" in told[0]
+    assert len(told) == 1 and "Swift-Qwen4" in told[0]
     assert route.budget == SMALL
 
 
@@ -101,7 +133,7 @@ def test_the_brain_is_tried_again_after_a_while(replies: dict[str, Any]) -> None
     clock.now += RETRY_AFTER_S + 1
     route.chat({"messages": []})
     assert replies["sent"][-1][0] == "brain"
-    assert served[-1] == ("write", "Qwen4")
+    assert served[-1][0] == "write"
 
 
 def test_a_brain_that_was_down_at_the_start_is_probed_later(replies: dict[str, Any]) -> None:
@@ -157,9 +189,21 @@ def test_the_local_coder_gets_a_bigger_prompt_and_answer_from_the_brain(replies:
     assert len(body["messages"][0]["content"]) == SMALL.prompt and body["max_tokens"] == SMALL.answer
 
 
+def test_the_magnitude_defaults_are_this_computer_and_the_right_port() -> None:
+    config = Config(brain="magnitude")
+    assert config.brain_url == "http://127.0.0.1:10100"
+    assert config.brain_model == "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS"
+    assert config.brain_drafter == "auto"
+
+
+def test_strata_is_a_deprecated_alias_that_still_loads() -> None:
+    config = Config(brain="strata", brain_url="http://127.0.0.1:8080", brain_config="x.json", strata_control="y")
+    assert config.brain == "strata" and config.brain_config == "x.json"
+
+
 @pytest.mark.parametrize("url", ["http://127.0.0.1:8080", "http://[::1]:9000/"])
 def test_the_brain_address_must_be_this_computer(url: str) -> None:
-    assert Config(brain="strata", brain_url=url).brain_url == url.rstrip("/")
+    assert Config(brain="magnitude", brain_url=url).brain_url == url.rstrip("/")
 
 
 @pytest.mark.parametrize(
@@ -167,12 +211,19 @@ def test_the_brain_address_must_be_this_computer(url: str) -> None:
 )
 def test_other_addresses_are_refused(url: str) -> None:
     with pytest.raises(ValueError):
-        Config(brain="strata", brain_url=url)
+        Config(brain="magnitude", brain_url=url)
 
 
 def test_unknown_brain_jobs_are_refused() -> None:
     with pytest.raises(ValueError):
         Config(brain_jobs=("click",))  # type: ignore[arg-type]
+
+
+def test_model_and_drafter_names_carry_no_shell_or_url_shapes() -> None:
+    with pytest.raises(ValueError):
+        Config(brain_model="x && calc.exe")
+    with pytest.raises(ValueError):
+        Config(brain_drafter="auto; rm -rf")
 
 
 def session_with(config: Config, monkeypatch: pytest.MonkeyPatch, answers: str) -> Session:
@@ -191,15 +242,27 @@ def session_with(config: Config, monkeypatch: pytest.MonkeyPatch, answers: str) 
 def test_jobs_go_to_the_brain_only_when_switched_on(monkeypatch: pytest.MonkeyPatch) -> None:
     route = session_with(Config(), monkeypatch, "Qwen4")._routes(HOLO)
     assert route("write").fallback is None and route("write").server.client is HOLO
-    config = Config(brain="strata", brain_jobs=("draft",))
+    config = Config(brain="magnitude", brain_jobs=("draft",))
     route = session_with(config, monkeypatch, "Qwen4")._routes(HOLO)
     assert route("draft").server.name == "Qwen4" and route("draft").fallback is not None
     assert route("write").fallback is None
 
 
 def test_a_brain_that_is_not_running_leaves_everything_to_holo_for_now(monkeypatch: pytest.MonkeyPatch) -> None:
-    route = session_with(Config(brain="strata"), monkeypatch, "")._routes(HOLO)("split")
+    route = session_with(Config(brain="magnitude"), monkeypatch, "")._routes(HOLO)("split")
     assert route.budget == SMALL
+
+
+def test_the_strata_alias_says_once_that_it_is_magnitude_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    told: list[str] = []
+    session = session_with(Config(brain="strata", brain_url="http://127.0.0.1:8080"), monkeypatch, "Qwen4")
+    session.on_news = told.append
+    session._brain()
+    assert len(told) == 1 and "magnitude" in told[0].lower() and "10100" in told[0]
+    session2 = session_with(Config(brain="magnitude"), monkeypatch, "Qwen4")
+    session2.on_news = told.append
+    session2._brain()
+    assert len(told) == 1
 
 
 def test_probe_reads_the_model_name() -> None:
@@ -214,7 +277,26 @@ def test_probe_reads_the_model_name() -> None:
 def test_doctor_reports_the_brain(monkeypatch: pytest.MonkeyPatch) -> None:
     assert next(doctor.check_brain(Config())).level == "ok"
     monkeypatch.setattr(doctor, "probe", lambda _client: "")
-    finding = next(doctor.check_brain(Config(brain="strata")))
-    assert finding.level == "note" and "Holo writes" in finding.text
-    monkeypatch.setattr(doctor, "probe", lambda _client: "Qwen4")
-    assert "Qwen4" in next(doctor.check_brain(Config(brain="strata"))).text
+    finding = next(doctor.check_brain(Config(brain="magnitude")))
+    assert finding.level == "note" and "Holo writes" in finding.text and "Magnitude" in finding.text
+    monkeypatch.setattr(
+        doctor, "probe", lambda _client: "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/x.gguf"
+    )
+    findings = list(doctor.check_brain(Config(brain="magnitude")))
+    assert "Swift-Qwen4" in findings[0].text and "UD-IQ4_XS" in findings[0].text
+    assert all("pull" not in finding.text for finding in findings)
+
+
+def test_doctor_names_the_pull_command_when_another_model_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor, "probe", lambda _client: "hf:other/model.gguf")
+    findings = list(doctor.check_brain(Config(brain="magnitude")))
+    assert any(
+        "magnitude models pull OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS" in f.text
+        for f in findings
+    )
+
+
+def test_doctor_says_strata_is_deprecated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor, "probe", lambda _client: "")
+    findings = list(doctor.check_brain(Config(brain="strata")))
+    assert any("deprecated" in f.text for f in findings)

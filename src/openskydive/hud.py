@@ -33,13 +33,15 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 
-from openskydive import theme
+from openskydive import marks, theme
 from openskydive.geometry import Monitor, Point, Rect
 from openskydive.recent import NUMBERS_S
 from openskydive.theme import Palette, Tone
 from openskydive.win32 import user32
 
-Mode = Literal["loading", "ready", "listening", "thinking", "acting", "confirm", "waiting", "done", "failed", "stopped"]
+Mode = Literal[
+    "loading", "ready", "listening", "thinking", "acting", "confirm", "waiting", "paused", "done", "failed", "stopped"
+]
 
 # Dial ticks: one for every step a task may take (openskydive.agent.MAX_STEPS).
 TICKS = 20
@@ -49,11 +51,13 @@ ANNOTATION_TTL_MS = 20_000
 # Icons of "Segoe Fluent Icons", part of Windows 11.
 _ICONS: dict[Mode, str] = {
     "loading": "\ue916", "ready": "\ue720", "listening": "\ue720", "thinking": "\ue9f5", "acting": "\ue8b0",
-    "confirm": "\ue897", "waiting": "\ue769", "done": "\ue73e", "failed": "\ue711", "stopped": "\ue71a",
+    "confirm": "\ue897", "waiting": "\ue769", "paused": "\ue769", "done": "\ue73e", "failed": "\ue711",
+    "stopped": "\ue71a",
 }  # fmt: skip
 _TONES: dict[Mode, Tone] = {
     "loading": "calm", "ready": "calm", "listening": "active", "thinking": "active", "acting": "active",
-    "confirm": "decide", "waiting": "calm", "done": "good", "failed": "bad", "stopped": "bad",
+    "confirm": "decide", "waiting": "calm", "paused": "decide", "done": "good", "failed": "bad",
+    "stopped": "bad",
 }  # fmt: skip
 
 
@@ -213,6 +217,9 @@ class Bar(Strap):
 
     # The user's click on Yes (True) or No (False).
     answered = Signal(bool)
+    # Pause controls (round 3, R12): Continue resumes the pause shown; Stop ends the task. Neither is an answer.
+    resumed = Signal()
+    stop_wanted = Signal()
     # A right click on the bar, at this point of the desktop; the app shows its menu there.
     menu_wanted = Signal(QPoint)
 
@@ -232,6 +239,9 @@ class Bar(Strap):
         self.no, self.yes = self._button("No", filled=False), self._button("Yes", filled=True)
         self.no.clicked.connect(lambda: self.answered.emit(False))
         self.yes.clicked.connect(lambda: self.answered.emit(True))
+        self.continue_, self.stop = self._button("Continue", filled=True), self._button("Stop", filled=False)
+        self.continue_.clicked.connect(lambda: self.resumed.emit())
+        self.stop.clicked.connect(lambda: self.stop_wanted.emit())
         # The mode and the scope (CR12), such as "Preview · Only Excel"; hidden in Act mode without a scope.
         self.badge = QLabel()
         self.badge.setTextFormat(Qt.TextFormat.PlainText)
@@ -260,6 +270,8 @@ class Bar(Strap):
         buttons.setSpacing(theme.SPACE_M)
         buttons.addWidget(self.no)
         buttons.addWidget(self.yes)
+        buttons.addWidget(self.continue_)
+        buttons.addWidget(self.stop)
         buttons.addStretch()
         column = QVBoxLayout()
         column.setContentsMargins(0, theme.SPACE_M, 0, theme.SPACE_M)
@@ -292,7 +304,7 @@ class Bar(Strap):
         self.setMinimumHeight(dial_px)
         btn_w = self._scaled(theme.BUTTON_WIDTH_PX, 64)
         btn_h = self._scaled(theme.BUTTON_HEIGHT_PX, 24)
-        for button in (self.no, self.yes):
+        for button in (self.no, self.yes, self.continue_, self.stop):
             button.setFixedSize(btn_w, btn_h)
             button.setFont(_font(theme.STATUS_FONT, self._scaled(theme.STATUS_PX), QFont.Weight.DemiBold))
         for label in (self.detail, self.hint):
@@ -307,7 +319,7 @@ class Bar(Strap):
         self._style(self.title, palette.quiet if self.dial.display.partial else palette.ink)
         for label in (self.detail, self.hint, self.queued):
             self._style(label, palette.quiet)
-        for button, filled in ((self.no, False), (self.yes, True)):
+        for button, filled in ((self.no, False), (self.yes, True), (self.continue_, True), (self.stop, False)):
             back, ink = (palette.button, palette.button_ink) if filled else (palette.strap, palette.ink)
             button.setStyleSheet(
                 f"QPushButton {{ background: {back}; color: {ink}; "
@@ -372,6 +384,8 @@ class Bar(Strap):
             self.picture.setPixmap(_pixmap(display.picture))
         for button in (self.no, self.yes):
             button.setVisible(asking)
+        for button in (self.continue_, self.stop):
+            button.setVisible(display.mode == "paused")
         self._deadline = time.monotonic() + display.seconds
         self._layout_labels(asking)
         badge = self.badge.text()
@@ -605,7 +619,17 @@ class Outline(QWidget):
             painter.drawRoundedRect(box, 6, 6)
 
 
-AnnotationStyle = Literal["circle", "box", "arrow"]
+AnnotationStyle = Literal["circle", "box", "arrow", "underline", "line"]
+
+#: The six mark colours (round 3, R17); they read on light and dark because every stroke carries a dark rim.
+_MARK_COLOURS: dict[str, str] = {
+    "red": "#E05548",
+    "yellow": "#E8B33A",
+    "green": "#3FA96A",
+    "blue": "#4A8FD4",
+    "purple": "#9B6FD0",
+    "pink": "#D96FA8",
+}
 
 
 @dataclass(frozen=True)
@@ -635,51 +659,96 @@ class AnnotationOverlay(QWidget):
         self._palette = palette
         self._monitor: Monitor | None = None
         self._ratio = 1.0
-        self._items: list[Annotation] = []
         self._numbers: list[tuple[int, Rect]] = []
+        self._board: marks.Board | None = None
         self._timer = QTimer(self, singleShot=True)
         self._timer.timeout.connect(self.clear)
+        # Every mark expires alone: one repeating 100 ms tick, running only while marks exist (round 3, R17).
+        self._tick = QTimer(self)
+        self._tick.setInterval(100)
+        self._tick.timeout.connect(self._expire)
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
         """Exclude the annotation layer from captures so vision models see the real screen underneath."""
         super().showEvent(event)
         user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
 
+    def set_board(self, board: marks.Board) -> None:
+        """Use the application's shared mark board (round 3, R17)."""
+        self._board = board
+
+    def _own_board(self) -> marks.Board:
+        """The board of this overlay; one built on its own keeps its own board (round 3, R17)."""
+        if self._board is None:
+            self._board = marks.Board()
+        return self._board
+
     def add_annotation(
         self, rect: Rect, style: AnnotationStyle, label: str, monitor: Monitor, milliseconds: int = ANNOTATION_TTL_MS
     ) -> None:
-        """Add ``label`` callout on ``monitor`` and let everything shown stay ``milliseconds`` from now."""
+        """Add ``label`` callout on ``monitor``; this mark alone stays ``milliseconds`` from now (round 3, R17)."""
+        try:
+            self._own_board().add(rect, style, label, ttl=max(0, milliseconds) / 1000.0)
+        except ValueError:
+            return
         self._numbers.clear()
-        self._items.append(Annotation(rect, style, label))
-        if len(self._items) > MAX_ANNOTATIONS:
-            self._items = self._items[-MAX_ANNOTATIONS:]
-        self._appear(monitor, milliseconds)
+        self._appear(monitor)
+        if not self._tick.isActive():
+            self._tick.start()
 
     def show_numbers(self, numbered: Sequence[tuple[int, Rect]], monitor: Monitor) -> None:
         """Put each number at the corner of its control on ``monitor``, in place of everything shown before."""
-        self._items.clear()
+        if self._board is not None:
+            self._board.clear()
         self._numbers = list(numbered)
-        self._appear(monitor, round(NUMBERS_S * 1000))
+        self._appear(monitor)
+        self._timer.start(round(NUMBERS_S * 1000))
 
-    def _appear(self, monitor: Monitor, milliseconds: int) -> None:
+    def _appear(self, monitor: Monitor) -> None:
         screen = _screen_of(monitor)
         self._monitor = monitor
         self._ratio = screen.devicePixelRatio()
         self.setGeometry(screen.geometry())
         self.show()
         self.update()
-        self._timer.start(milliseconds)
 
     def clear(self) -> None:
-        """Remove all annotations and hide the overlay."""
+        """Remove all marks and numbers and hide the overlay."""
         self._timer.stop()
-        self._items.clear()
+        self._tick.stop()
+        if self._board is not None:
+            self._board.clear()
+        self._numbers.clear()
+        self.hide()
+
+    def _expire(self) -> None:
+        """One 100 ms tick: drop what is due, hide when nothing is left (round 3, R17)."""
+        board = self._board
+        if board is None:
+            self._tick.stop()
+            return
+        board.expire()
+        if board.items():
+            self.update()
+            return
+        self._tick.stop()
         self._numbers.clear()
         self.hide()
 
     def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802 - Qt name
-        """Render all active callouts with high-contrast double strokes."""
-        if self._monitor is None or not (self._items or self._numbers):
+        """Render every live mark of this monitor with high-contrast double strokes (round 3, R17)."""
+        items: tuple[marks.Mark, ...] = ()
+        if self._monitor is not None and self._board is not None:
+            mon = self._monitor.rect
+            items = tuple(
+                mark
+                for mark in self._board.items()
+                if mark.rect.left < mon.left + mon.width
+                and mark.rect.left + mark.rect.width > mon.left
+                and mark.rect.top < mon.top + mon.height
+                and mark.rect.top + mark.rect.height > mon.top
+            )
+        if self._monitor is None or not (items or self._numbers):
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -687,11 +756,11 @@ class AnnotationOverlay(QWidget):
         painter.setFont(font)
         metrics = QFontMetrics(font)
 
-        for item in self._items:
-            box = self._local_rect(item.rect)
-            self._draw_shape(painter, item.style, box)
-            if item.label.strip():
-                self._draw_label(painter, metrics, item.label.strip(), box)
+        for mark in items:
+            box = self._local_rect(mark.rect)
+            self._draw_shape(painter, mark.style, box, _MARK_COLOURS.get(mark.color, self._palette.decide))
+            if mark.label.strip():
+                self._draw_label(painter, metrics, mark.label.strip(), box)
         self._draw_numbers(painter)
 
     def _draw_numbers(self, painter: QPainter) -> None:
@@ -723,10 +792,12 @@ class AnnotationOverlay(QWidget):
         lh = max(18.0, rect.height / ratio + 12.0)
         return QRectF(lx, ly, lw, lh)
 
-    def _draw_shape(self, painter: QPainter, style: AnnotationStyle, box: QRectF) -> None:
+    def _draw_shape(self, painter: QPainter, style: str, box: QRectF, colour: str | None = None) -> None:
+        """Draw the shape with a dark rim first, so it reads on light and dark (round 3, R17)."""
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        for colour, width in ((theme.NIGHT.face, 6.0), (self._palette.decide, 3.0)):
-            pen = QPen(QColor(colour), width)
+        stroke = colour if colour else self._palette.decide
+        for ink, width in ((theme.NIGHT.face, 6.0), (stroke, 3.0)):
+            pen = QPen(QColor(ink), width)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
@@ -741,6 +812,11 @@ class AnnotationOverlay(QWidget):
                 for delta in (2.5, -2.5):
                     wing = QPointF(tip.x() + head * math.cos(angle + delta), tip.y() + head * math.sin(angle + delta))
                     painter.drawLine(tip, wing)
+            elif style == "underline":
+                y = box.bottom() - 4.0
+                painter.drawLine(QPointF(box.left(), y), QPointF(box.right(), y))
+            elif style == "line":
+                painter.drawLine(QPointF(box.left(), box.bottom()), QPointF(box.right(), box.top()))
             else:
                 painter.drawRoundedRect(box, 8, 8)
 

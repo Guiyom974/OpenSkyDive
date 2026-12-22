@@ -11,9 +11,10 @@ import re
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
+from openskydive.limits import Constraints
 from openskydive.ocr import OcrError, text_contains
 from openskydive.state import Element, Window, clean, word_list
 
@@ -213,6 +214,9 @@ class _ActionWatch:
     hwnd: int
     user_words: str
     until: float
+    # What the owner ruled out when the watch was set up: every trigger is judged under the same restrictions
+    # (round 3, R10, its 5.2).
+    constraints: Constraints = field(default_factory=Constraints)
     acted: int = 0
     last_acted: float = 0.0
 
@@ -229,8 +233,8 @@ class Lookout:
         longest: float = LONGEST_S,
         read_ocr: Callable[[int], str | None] | None = None,
         find_control: Callable[[int, str], Element | None] | None = None,
-        act_on_control: Callable[[int, Element, str], Outcome] | None = None,
-        check_ordinary: Callable[[Element, Window, str], tuple[bool, str]] | None = None,
+        act_on_control: Callable[[int, Element, str, Constraints], Outcome] | None = None,
+        check_ordinary: Callable[[Element, Window, str, Constraints], tuple[bool, str]] | None = None,
         describe_window: Callable[[int], Window | None] | None = None,
         action_cooldown_s: float = ACTION_COOLDOWN_S,
         blocked_windows: tuple[str, ...] | None = None,
@@ -296,11 +300,13 @@ class Lookout:
         user_words: str,
         *,
         window: Window | None = None,
+        constraints: Constraints | None = None,
     ) -> tuple[bool, str]:
         """Begin watching ``hwnd`` to click an ordinary named control whenever it appears (CR23).
 
         Only ordinary clicks qualify (no sending, deleting or typing). Refuses risky control names and sensitive
-        windows immediately, and re-checks the live control with ``check_ordinary`` before every trigger.
+        windows immediately, and re-checks the live control with ``check_ordinary`` before every trigger. The
+        restrictions the owner set when the watch was made judge every trigger of it (round 3, R10).
         """
         if (
             self._find_control is None
@@ -311,8 +317,13 @@ class Lookout:
             return False, "Watch-and-act is not available right now."
         from openskydive.policy import OUTWARD, Policy, is_safe_watch_target
 
+        held = constraints if constraints is not None else Constraints()
         live_win = window or self._describe_window(hwnd)
-        policy = Policy(user_words, self._blocked_windows) if self._blocked_windows is not None else Policy(user_words)
+        policy = (
+            Policy(user_words, self._blocked_windows, constraints=held)
+            if self._blocked_windows is not None
+            else Policy(user_words, constraints=held)
+        )
         if live_win is not None and policy.is_sensitive(live_win):
             return False, "I cannot watch or click inside a sensitive or elevated window."
         outward = live_win is not None and live_win.exe.casefold() in OUTWARD
@@ -324,7 +335,7 @@ class Lookout:
         with self._lock:
             if len(self._watches) + len(self._action_watches) >= MAX_WATCHES:
                 return False, f"I am watching {MAX_WATCHES} things already. Say: stop watching."
-            self._action_watches.append(_ActionWatch(bounded, hwnd, user_words, time.monotonic() + duration))
+            self._action_watches.append(_ActionWatch(bounded, hwnd, user_words, time.monotonic() + duration, held))
             self._ensure_thread()
         minutes = max(1, round(duration / 60.0))
         return True, f'I will click "{clean(wish.target, 60)}" whenever it appears for {minutes} min.'
@@ -411,14 +422,17 @@ class Lookout:
         live_win = self._describe_window(watch.hwnd) if self._describe_window else None
         if live_win is None:
             return None
-        allowed, why = self._check_ordinary(element, live_win, watch.user_words)
+        allowed, why = self._check_ordinary(element, live_win, watch.user_words, watch.constraints)
         if not allowed:
             return f'Stopped watching "{clean(watch.wish.target, 60)}": {why}.'
         try:
-            outcome = self._act_on_control(watch.hwnd, element, watch.user_words)
+            outcome = self._act_on_control(watch.hwnd, element, watch.user_words, watch.constraints)
         except (OSError, RuntimeError) as exc:
             log.info("watch-and-act click failed: %s", exc)
             return None
+        if outcome.requires_review:
+            # The effect of the click is unknown: the watch stops and the owner checks before anything else (R09).
+            return "I stopped this watch because its last operation could not be verified."
         if outcome.status in {"ok", "unverified"}:
             watch.acted += 1
             watch.last_acted = time.monotonic()

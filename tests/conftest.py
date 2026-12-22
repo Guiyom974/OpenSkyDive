@@ -40,8 +40,12 @@ def window(title: str = "Untitled - Notepad", exe: str = "notepad.exe", **kwargs
 
 
 def element(type: str = "Button", name: str = "Save", **kwargs) -> Element:
-    """Build an element with sensible defaults."""
-    defaults = {"id": 1, "rect": Rect(120, 120, 220, 150), "hwnd": 100}
+    """Build an element with sensible defaults.
+
+    The fakes stand for providers that hand out whole values, so ``value_complete`` starts true; a test of a cut or
+    otherwise incomplete read passes ``value_complete=False`` itself (round 3, R09).
+    """
+    defaults = {"id": 1, "rect": Rect(120, 120, 220, 150), "hwnd": 100, "value_complete": True}
     return Element(type=type, name=name, **{**defaults, **kwargs})
 
 
@@ -55,3 +59,13 @@ def snapshot(*elements: Element, active: Window | None = None, others: tuple[Win
 def two_screens() -> Layout:
     """The layout of the development laptop."""
     return TWO_SCREENS
+
+
+def work_request(goal: str, said: str | None = None, *, origin: str = "", stops_before: int = 0):
+    """Build the envelope that the app gives to its task worker."""
+    from openskydive.app import WorkRequest
+    from openskydive.inbox import TaskControl
+    from openskydive.limits import Constraints
+
+    words = goal if said is None else said
+    return WorkRequest(goal, words, goal, "", origin, 0.0, stops_before, TaskControl(), Constraints().update(words))

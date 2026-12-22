@@ -14,9 +14,11 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -42,7 +44,9 @@ from openskydive import (
     windows,
 )
 from openskydive import background as bg
-from openskydive.agent import Agent, Hands, Result, Step, describe_call, progress, target_of
+from openskydive.agent import UNANSWERED, Agent, Hands, Result, Step, describe_call, progress, review_result, target_of
+from openskydive.app_notes import AppMemoryStore
+from openskydive.approval import QuestionExpired, Resolution
 from openskydive.audit import Audit
 from openskydive.browser_bridge import BROWSER_NAMES, Bridge, BridgeError, bridge_profile, resolve_browser
 from openskydive.chat import BIG, Route, Server, probe
@@ -50,26 +54,29 @@ from openskydive.coder import Coder
 from openskydive.composer import Composer
 from openskydive.config import SPEED_PROFILES, BrainJob, Config, instructions
 from openskydive.decider import Decider, DeciderError
-from openskydive.desktop import Desktop, Interface, Outcome, Question
+from openskydive.desktop import Desktop, EffectStatus, Interface, Outcome, Question
 from openskydive.downloads import default_roots
 from openskydive.engine import ALL_MODELS, HOLO, PLANNER_SLOT, VISION_SLOT, Engine, ModelSpec, free_vram_mib
 from openskydive.errands import Mail, Note, Writer
+from openskydive.execution import WAIT_S, DesktopBusy, ExecutionLease, ReviewRequired
 from openskydive.extract import ModelChooser
 from openskydive.geometry import Layout, Rect
 from openskydive.grounder import Grounder
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
 from openskydive.helpers import ClaudeHelper, Helper, LocalHelper, MimoHelper, PoeHelper
+from openskydive.inbox import PlanSuperseded, TaskControl
+from openskydive.limits import Constraints
 from openskydive.lineup import (
     BrainDecider,
     BrainProcess,
     Lineup,
     MemoryWatch,
-    find_control,
+    find_magnitude,
     memory_mib,
     plan_lineup,
     port_of,
 )
-from openskydive.loopback import local_client
+from openskydive.loopback import brain_base_url, local_client
 from openskydive.macro_maker import Maker
 from openskydive.macro_mode import MacroMode
 from openskydive.macro_run import MacroRunner, MacroTools, Pause, Turn
@@ -86,6 +93,7 @@ from openskydive.scope import Wish as ScopeWish
 from openskydive.sheets import SheetRef, Table, find_sheet
 from openskydive.skills import find_skills
 from openskydive.state import SecretRequest, Snapshot, Window, clean
+from openskydive.timing import Timings
 from openskydive.tools import Call, Choices
 from openskydive.uia import Uia, UiaError
 from openskydive.waiver import Waiver
@@ -101,7 +109,7 @@ REMEMBERED = 10
 MAX_QUEUED = 3
 # A whole web page from the brain takes under a minute at about 150 tokens per second.
 BRAIN_TIMEOUT_S = 120.0
-# Output of a Strata server that the app started; its run log, not content.
+# Output of a Magnitude server that the app started; its run log, not content.
 BRAIN_LOG = DATA_DIR / "log" / "brain-server.log"
 
 _CANCEL_NEXT = re.compile(
@@ -210,7 +218,8 @@ class _Recorded:
 
     def __init__(self, interface: Interface, audit: Audit, waiver: Waiver | None = None) -> None:
         self._interface, self._audit, self._waiver = interface, audit, waiver
-        self._accepts_question = "question" in inspect.signature(audit.confirmation).parameters
+        accepted = inspect.signature(audit.confirmation).parameters
+        self._accepts_question, self._accepts_ended = "question" in accepted, "ended" in accepted
         self.highlight = interface.highlight
         self.waiting = interface.waiting
         self.resumed = interface.resumed
@@ -220,11 +229,26 @@ class _Recorded:
         self.point = interface.point
 
     def confirm(self, question: Question) -> bool:
+        """Ask, or let the pause answer, and record how it ended; what is no answer is recorded and passed on."""
+        if question.check is not None:
+            # The pause must not approve a step of a request that the owner has changed or stopped (round 3, R05).
+            question.check()
         if self._waiver is not None and self._waiver.covers(question):
             log.info("confirmation skipped by the pause: %s", question.why)
             self._record(question.strict, True, waived=True, question=question.text)
             return True
-        approved = self._interface.confirm(question)
+        try:
+            approved = self._interface.confirm(question)
+        except (QuestionExpired, PlanSuperseded, Stopped) as exc:
+            ended = (
+                Resolution.EXPIRED
+                if isinstance(exc, QuestionExpired)
+                else Resolution.STOPPED
+                if isinstance(exc, Stopped)
+                else Resolution.WITHDRAWN
+            )
+            self._record(question.strict, False, question=question.text, ended=ended)
+            raise
         self._record(question.strict, approved, question=question.text)
         return approved
 
@@ -234,8 +258,12 @@ class _Recorded:
         value = ask(request) if callable(ask) else None
         return value if isinstance(value, bytearray) else None
 
-    def _record(self, strict: bool, approved: bool, *, waived: bool = False, question: str = "") -> None:
-        if self._accepts_question:
+    def _record(
+        self, strict: bool, approved: bool, *, waived: bool = False, question: str = "", ended: str = ""
+    ) -> None:
+        if self._accepts_ended:
+            self._audit.confirmation(strict, approved, waived=waived, question=question, ended=str(ended))
+        elif self._accepts_question:
             self._audit.confirmation(strict, approved, waived=waived, question=question)
         elif waived:
             self._audit.confirmation(strict, approved, waived=True)
@@ -264,10 +292,11 @@ class _MacroHands:
         return self._session.hands(WebDesk, Policy(self._request), self._interface).read_sheet(ref)
 
     def run_macro(self, macro: Macro, values: dict[str, str], dry: bool) -> Result:
-        # The user has read and approved these steps, so their words count as the user's own. What the rows of a sheet
-        # or a page say is never among them.
+        # The user has read and approved these steps, so their words count as the user's own — and so do the inputs
+        # they named in the invocation ("run x for Anna"). What the rows of a sheet or a page say is never among them:
+        # those reach the policy only through the one-time agreements of ``fill_many``/``open_many`` (round 3, R10).
         approved = [step_text(step) for _, step in outline(macro)]
-        policy = Policy(" ".join([self._request, *approved, *values.values()]), self._session.config.blocked_windows)
+        policy = self._session.policy(self._request, " ".join([*approved, *values.values()]))
         desk = self._session.hands(WebDesk, policy, self._interface)
         if not dry and self._session.config.browser_bridge != "off":
             desk.use_bridge(lambda: self._session.browser_bridge(self._interface, self._tell), self._tell)
@@ -276,7 +305,7 @@ class _MacroHands:
             self._session.audit.turn(turn.index, turn.row, turn.state, seconds)
 
         def by_agent(request: str) -> Result:
-            return self._session.agent(desk, self._on_step, self._tell).run(request)
+            return self._session.agent(desk, self._on_step, self._tell, steerable=False).run(request)
 
         runner = MacroRunner(
             desk, by_agent, self._session.guard, self._tell, self._session.pause, noted, self._session.macro_tools()
@@ -307,12 +336,22 @@ class Session:
     last_mode: Mode = "act"
     # Who asked for the request being carried out: "" for the person, "mcp:<client>" for another agent (CR26 review).
     _request_origin: str = ""
+    # The owner's words of that request and what they restrict: every policy made for it or for a part of it starts
+    # from these restrictions (round 3, R04).
+    _request_said: str = ""
+    _request_constraints: Constraints | None = None
     # The language of the request being carried out ("" for English), for the fixed spoken pieces (CR26 review 2).
     _request_lang: str = ""
+    # How a step whose effect is unknown asks the owner to look before anything else starts (round 3, R09); set while
+    # this session holds the desktop lease and ``None`` again when it hands it back.
+    _review_ask: Callable[[str], None] | None = None
+    # Told when the owner's takeover pauses the running task (round 3, R12); taken from the interface per request.
+    _task_paused: Callable[[Any], None] | None = None
 
     def __init__(self, config: Config, guard: Guard, on_status: Callable[[str], None] | None = None) -> None:
         """Keep the settings; nothing starts until :meth:`start`."""
         self.config, self.guard = config, guard
+        self.execution = ExecutionLease()
         self.engine = Engine()
         self.audit = Audit(
             LOG_DIR,
@@ -323,6 +362,7 @@ class Session:
         )
         self.bar_rect: Callable[[], Rect | None] = lambda: None
         self.memory = MemoryStore()
+        self.app_memory = AppMemoryStore()
         self.routines = routines.Routines(is_secret=holds_secret)
         # Ways that worked before (CR18); the file is read at start() and when a request asks, not here.
         self.experience = experience.ExperienceStore(EXPERIENCE_PATH, config.experience_days)
@@ -395,6 +435,11 @@ class Session:
         # Set when the user says "I'm stuck" while Guide points at something; Guide then plans again (CR12).
         self.stuck = threading.Event()
         self.queue = RequestQueue()
+
+    @cached_property
+    def execution(self) -> ExecutionLease:
+        """Who may change the desktop now (round 3, R06). The constructor sets it; tests build sessions without one."""
+        return ExecutionLease()
 
     def start(self) -> Session:
         """Load the models and the app list, and warm the models up.
@@ -482,7 +527,7 @@ class Session:
         wanted = ALL_MODELS if self.config.use_decision_model else (HOLO,)
         if not (self.config.brain and self.config.brain_start == "auto"):
             return wanted, None
-        if probe(local_client(self.config.brain_url)):
+        if probe(local_client(brain_base_url(self.config.brain_url))):
             log.info("a brain already answers at %s; it is used, not started", self.config.brain_url)
             return wanted, None
         lineup = plan_lineup(
@@ -494,19 +539,22 @@ class Session:
         return tuple(spec for spec in ALL_MODELS if spec.name in lineup.start), lineup
 
     def _start_brain(self, reserve_mib: int) -> None:
-        """Start the Strata server that the settings name, after Holo, and wait until it answers."""
-        control = Path(self.config.strata_control) if self.config.strata_control else find_control()
-        if control is None:
-            self._status("Strata was not found, so Holo writes")
+        """Start the Magnitude server that the settings name, after Holo, and wait until it answers."""
+        exe = find_magnitude()
+        if exe is None:
+            self._status("Magnitude was not found, so Holo writes")
             return
         process = BrainProcess(
-            control, Path(self.config.brain_config).expanduser(), port_of(self.config.brain_url), BRAIN_LOG
+            exe,
+            port_of(self.config.brain_url),
+            BRAIN_LOG,
+            adopt=self.engine.adopt,
         )
         if problem := process.problem():
             self._status(f"The brain cannot start: {problem}")
             return
         self._status("Starting the brain")
-        client = local_client(self.config.brain_url)
+        client = local_client(brain_base_url(self.config.brain_url))
         if process.start(reserve_mib, ready=lambda: bool(probe(client))):
             self._brain_process = process
         else:
@@ -533,7 +581,12 @@ class Session:
         """Connect to the bigger local model if the settings name one. It may be down now and come up later."""
         if not self.config.brain:
             return None
-        client = local_client(self.config.brain_url, timeout=BRAIN_TIMEOUT_S)
+        if self.config.brain == "strata":
+            self.on_news(
+                "brain = 'strata' now means Magnitude: set brain = 'magnitude' and "
+                "brain_url = 'http://127.0.0.1:10100' in config.toml"
+            )
+        client = local_client(brain_base_url(self.config.brain_url), timeout=BRAIN_TIMEOUT_S)
         name = probe(client)
         if name:
             self._status(f"Writing with {name}")
@@ -547,6 +600,8 @@ class Session:
             up=bool(name),
             probe=lambda: probe(client),
             on_down=lambda text: self.on_news(text),
+            drop=("chat_template_kwargs",),
+            send_model=True,
         )
 
     def _make_workflow(self, writer: Writer, local: Route) -> Workflow:
@@ -595,6 +650,8 @@ class Session:
         background: bool | None = None,
         origin: str = "",
         lang: str = "",
+        control: TaskControl | None = None,
+        constraints: Constraints | None = None,
     ) -> Result:
         """Carry out one request and return how it ended. Call from one worker thread only.
 
@@ -611,10 +668,90 @@ class Session:
             origin: Who asked for this task: ``""`` for the person, ``"mcp:<client>"`` for another agent. A coding
                 agent started by voice refuses requests that did not come from the person (CR26).
             lang: The language of the request (``""`` for English), so fixed spoken pieces are translated (CR10).
+            control: Hands corrections said while the task runs to its loop, which keeps its history (CR29).
+            constraints: What the owner restricted, as a correction or an answer left it; read from the words when
+                omitted (round 3, R04).
         """
         self.guard.clear_stop(stops_before)
+        self._request_said = goal if said is None else said
+        self._request_constraints = constraints if constraints is not None else Constraints().update(self._request_said)
         self._request_origin = origin
         self._request_lang = lang
+        self._control = control
+        try:
+            # The one root of every request, also of a schedule or a phone: its routines, macros and plans run under it.
+            with self.execution.enter(origin or "owner", wait_s=WAIT_S, check=self.guard.check_running) as driver:
+                # A step whose effect is unknown stops everything until the owner has looked (round 3, R09).
+
+                def ask(what: str) -> None:
+                    self.execution.ask_for_review(driver, what)
+
+                self._review_ask = ask
+                self._task_paused = getattr(interface, "task_paused", None)
+                try:
+                    return self._run_task_body(
+                        goal, interface, on_step, on_plan, said, shown, hear_ms, background, origin
+                    )
+                finally:
+                    self._review_ask = None
+                    self._task_paused = None
+        except DesktopBusy:
+            return Result("fail", "Something else is working on the desktop, so I did not start.")
+        except ReviewRequired as exc:
+            return Result("fail", f"{exc}.")
+        except Stopped:
+            # From a question outside the loops that handle a stop themselves, such as "Start the browser?".
+            return Result("stopped", "Stopped.")
+        except QuestionExpired:
+            return Result("fail", UNANSWERED)
+        finally:
+            # Every way out, also the short answers at the start, leaves no request-scoped state behind.
+            self._control = None
+            self._current_background = False
+            self.background_active = False
+            self.background_app = ""
+            self._request_origin = ""
+            self._request_lang = ""
+            self._request_said = ""
+            self._request_constraints = None
+
+    def policy(self, said: str, approved: str = "") -> Policy:
+        """Make the rules for ``said``, which is the request being carried out or a part of it (round 3, R04).
+
+        The restrictions of the request, as the last correction left them, hold for every part: a step of a routine or
+        a macro may add one but never lift one.
+
+        Args:
+            said: The owner's own words.
+            approved: More words that the owner has read and approved, such as the steps of a macro.
+        """
+        words = f"{said} {approved}".strip()
+        root, spoken = self._request_constraints, {self._request_said}
+        control = getattr(self, "_control", None)
+        if control is not None and (change := control.latest_change()) is not None:
+            spoken.add(change.said)
+            root = change.constraints if change.constraints is not None else root
+        if root is None:
+            return Policy(words, self.config.blocked_windows)
+        # The words of the request itself are not read again: a correction may have lifted what they ruled out.
+        added = approved if said in spoken else words
+        if added:
+            root = root.combined(Constraints().update(added))
+        return Policy(words, self.config.blocked_windows, constraints=root)
+
+    def _run_task_body(
+        self,
+        goal: str,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        on_plan: Callable[[str], None] | None,
+        said: str | None,
+        shown: str | None,
+        hear_ms: float,
+        background: bool | None,
+        origin: str,
+    ) -> Result:
+        """Carry out one request for :meth:`run_task`, which owns the request-scoped state around it."""
         started = time.perf_counter()
         tell = on_plan or (lambda _text: None)
         alone = said is None or said == goal
@@ -664,59 +801,60 @@ class Session:
         def carry_out(request: str, words: str) -> Result:
             return self._carry_out(request, words, interface, on_step, tell)
 
-        try:
-            # An answer or a correction belongs to an earlier request; it can be neither a routine nor the name of one.
-            if self.preview is not None and not (alone and self.answers_preview(goal)):
-                # Anything but "go ahead" or "no" leaves the preview behind; its marks would only mislead.
-                self.drop_preview(interface)
-            by_mode = self._mode_command(goal, interface, on_step, tell) if alone else None
-            if by_mode is not None:
-                result = by_mode
-                self.audit.result(result, time.perf_counter() - started)
-                return result
-            about_notifications = self._notification(goal) if alone else None
-            if about_notifications is not None:
-                result = about_notifications
-                self.audit.result(result, time.perf_counter() - started)
-                return result
-            about_coding_agent = self._coding_agent(goal, interface, tell) if alone else None
-            if about_coding_agent is not None:
-                result = about_coding_agent
-                self.audit.result(result, time.perf_counter() - started)
-                return result
-            # An answer or a correction runs in the mode of the request it belongs to (CR12).
-            if mode != "act":
-                result = self._shown(mode, goal, goal if said is None else said, interface, on_step, tell)
-                self.audit.result(result, time.perf_counter() - started)
-                return result
-            self.last_mode = "act"
-            about_schedules = (self._schedule(goal) or self._open_file(goal, interface)) if alone else None
-            about_macros = self._macro(goal, interface, on_step, tell) if alone and not about_schedules else None
-            command = (
-                routines.understand(goal, list(self.routines.load()))
-                if alone and not about_macros and not about_schedules
-                else None
-            )
-            if about_schedules:
-                result = about_schedules
-            elif about_macros:
-                result = about_macros
-            elif command:
-                result = self._routine(command, carry_out, tell)
-            else:
-                result = carry_out(goal, goal if said is None else said)
-                if result.end == "done":
-                    self._finished.append(goal if alone else None)
-                if self.macros and alone:
-                    self.macros.did(goal, result)
+        def nested_carry_out(request: str, words: str) -> Result:
+            # A routine part is nested in the task that runs the routine: its agent leaves the task's control open.
+            self._nested_agents = getattr(self, "_nested_agents", 0) + 1
+            try:
+                return self._carry_out(request, words, interface, on_step, tell)
+            finally:
+                self._nested_agents -= 1
+
+        # An answer or a correction belongs to an earlier request; it can be neither a routine nor the name of one.
+        if self.preview is not None and not (alone and self.answers_preview(goal)):
+            # Anything but "go ahead" or "no" leaves the preview behind; its marks would only mislead.
+            self.drop_preview(interface)
+        by_mode = self._mode_command(goal, interface, on_step, tell) if alone else None
+        if by_mode is not None:
+            result = by_mode
             self.audit.result(result, time.perf_counter() - started)
             return result
-        finally:
-            self._current_background = False
-            self.background_active = False
-            self.background_app = ""
-            self._request_origin = ""
-            self._request_lang = ""
+        about_notifications = self._notification(goal) if alone else None
+        if about_notifications is not None:
+            result = about_notifications
+            self.audit.result(result, time.perf_counter() - started)
+            return result
+        about_coding_agent = self._coding_agent(goal, interface, tell) if alone else None
+        if about_coding_agent is not None:
+            result = about_coding_agent
+            self.audit.result(result, time.perf_counter() - started)
+            return result
+        # An answer or a correction runs in the mode of the request it belongs to (CR12).
+        if mode != "act":
+            result = self._shown(mode, goal, goal if said is None else said, interface, on_step, tell)
+            self.audit.result(result, time.perf_counter() - started)
+            return result
+        self.last_mode = "act"
+        about_schedules = (self._schedule(goal) or self._open_file(goal, interface)) if alone else None
+        about_macros = self._macro(goal, interface, on_step, tell) if alone and not about_schedules else None
+        command = (
+            routines.understand(goal, list(self.routines.load()))
+            if alone and not about_macros and not about_schedules
+            else None
+        )
+        if about_schedules:
+            result = about_schedules
+        elif about_macros:
+            result = about_macros
+        elif command:
+            result = self._routine(command, nested_carry_out, tell)
+        else:
+            result = carry_out(goal, goal if said is None else said)
+            if result.end == "done":
+                self._finished.append(goal if alone else None)
+            if self.macros and alone:
+                self.macros.did(goal, result)
+        self.audit.result(result, time.perf_counter() - started)
+        return result
 
     # --- modes, scope and previews (CR12) ----------------------------------------------------------------------------
 
@@ -856,7 +994,7 @@ class Session:
         if self._runs_saved(goal):
             # A macro or routine has steps of its own that a preview cannot show; it runs only when asked to act.
             return Result("fail", "Macros and routines run only in Act mode. Say act mode first.")
-        desk = self.hands(Desktop, Policy(said, self.config.blocked_windows), interface)
+        desk = self.hands(Desktop, self.policy(said), interface)
         record = self._recorder(on_step)
         if mode == "preview":
             return self._preview(goal, said, desk, interface, record, tell)
@@ -876,7 +1014,9 @@ class Session:
         result = self.agent(marker, record, tell, mode="preview").run(goal)
         planned: tuple[Planned, ...] = tuple(marker.planned)
         if result.end == "done" and planned:
-            self.preview = Preview(goal, said, planned, modes.then_part(result.message), time.monotonic())
+            restricted = self.policy(said).constraints
+            then = modes.then_part(result.message)
+            self.preview = Preview(goal, said, planned, then, time.monotonic(), restricted)
             return Result("done", modes.PREVIEW_READY, result.steps, detail=self.preview.listing(), stays=True)
         if planned:
             interface.clear_annotations()
@@ -917,7 +1057,14 @@ class Session:
         self.last_mode = "act"
         if preview.expired(time.monotonic()):
             return Result("fail", modes.PREVIEW_OLD)
-        desk = self.hands(Desktop, Policy(preview.said, self.config.blocked_windows), interface)
+        restricted = preview.constraints
+        if restricted is None:
+            restricted = Constraints().update(preview.said)
+        if self._request_constraints is not None:
+            # "Go ahead, but don't send it" may add to what the previewed request ruled out.
+            restricted = restricted.combined(self._request_constraints)
+        rules = Policy(preview.said, self.config.blocked_windows, constraints=restricted)
+        desk = self.hands(Desktop, rules, interface)
         record = self._recorder(on_step)
         steps: list[Step] = []
         history: list[str] = []
@@ -930,6 +1077,9 @@ class Session:
 
         try:
             halt = modes.replay(preview, desk, done, tell, self.guard.check_running)
+        except ReviewRequired:
+            # A step of the preview has an unknown effect: nothing goes on until the owner has checked (R09).
+            return review_result(steps)
         except Stopped:
             return Result("stopped", "Stopped.", steps)
         except Interrupted:
@@ -942,7 +1092,7 @@ class Session:
             return Result("done", f"Done: {len(steps)} step{'s' if len(steps) != 1 else ''}.", steps)
         tell(f"Then: {preview.then}")
         rest = self.agent(desk, record, tell).run(preview.goal, already=history)
-        return Result(rest.end, rest.message, steps + rest.steps, rest.detail, rest.stays)
+        return replace(rest, steps=steps + rest.steps)
 
     def _notification(self, request: str) -> Result | None:
         """Handle CR24 notification reading and watching locally; text never reaches the planner or logs."""
@@ -999,11 +1149,14 @@ class Session:
                 write=write,
             )
             if verdict.tier == Tier.REFUSE:
-                return Outcome("failed", verdict.why)
+                return Outcome("failed", verdict.why, effect=EffectStatus.NOT_DISPATCHED)
             if verdict.tier == Tier.RUN:
                 return None
-            allowed = interface.confirm(Question(verdict.question, verdict.why, strict=True))
-            return None if allowed else Outcome("declined", "cancelled")
+            try:
+                allowed = interface.confirm(Question(verdict.question, verdict.why, strict=True))
+            except QuestionExpired:
+                return Outcome("failed", UNANSWERED, effect=EffectStatus.NOT_DISPATCHED)
+            return None if allowed else Outcome("declined", "cancelled", effect=EffectStatus.NOT_DISPATCHED)
 
         def front_file() -> Path | None:
             # The app's own windows are excluded by the real process id, exactly as App and Desktop do (CR26 review).
@@ -1121,7 +1274,7 @@ class Session:
                 and interface is not None
                 and (getattr(self, "_uia", None) is not None or "hands" in self.__dict__)
             ):
-                desk = self.hands(Desktop, Policy(request, self.config.blocked_windows), interface)
+                desk = self.hands(Desktop, self.policy(request), interface)
                 try:
                     outcome = desk.open_file(path, self._folders())
                 except Stopped:
@@ -1244,7 +1397,18 @@ class Session:
             background=getattr(self, "_current_background", False),
             learned_foreground=getattr(self, "learned_foreground", None),
             secret_box=self.config.secret_box,
+            search_model=self.config.poe_search_model,
+            search_deep_model=self.config.poe_search_deep_model,
+            search_points=self.config.poe_points,
         )
+
+    def _merge_timings(self, source: Timings) -> None:
+        """Absorb a completed thread-local timing record into this session record (round 3, R15)."""
+        own = getattr(self, "timings", None)
+        if own is None:
+            own = Timings()
+            self.timings = own
+        own.merge(source)
 
     def agent(
         self,
@@ -1258,6 +1422,7 @@ class Session:
         *,
         memory: bool = True,
         hidden: Callable[[Window], bool] | None = None,
+        steerable: bool = True,
     ) -> Agent:
         """Make the agent for one request; in Preview and Guide, ``hands`` is a :class:`openskydive.modes.Marker`.
 
@@ -1285,6 +1450,11 @@ class Session:
             on_target=lambda name: setattr(self, "background_app", name),
             learner=learner,
             hidden=hidden,
+            app_notes=notes.prompt_text if memory and (notes := getattr(self, "app_memory", None)) else None,
+            control=getattr(self, "_control", None) if hidden is None else None,
+            on_review=getattr(self, "_review_ask", None),
+            on_pause=getattr(self, "_task_paused", None),
+            steerable=steerable,
         )
 
     def _routine(
@@ -1331,10 +1501,14 @@ class Session:
             result = carry_out(english, english)
             steps += result.steps
             messages.append(result.message)
-            if result.end != "done":
-                if result.end == "fail" and number < len(requests):
+            if result.requires_review or result.end != "done":
+                if result.end == "fail" and not result.requires_review and number < len(requests):
                     messages.append("I left out the rest of the routine.")
-                return Result(result.end, messages[-1] if result.end == "ask" else " ".join(messages), steps)
+                return replace(
+                    result,
+                    message=messages[-1] if result.end == "ask" else " ".join(messages),
+                    steps=steps,
+                )
         return Result("done", messages[-1] if len(messages) == 1 else f'"{name}" is done.', steps)
 
     def _watch(self, condition: lookout.Condition, hands: Desktop, policy: Policy) -> Result:
@@ -1385,7 +1559,9 @@ class Session:
         safe, why = is_safe_watch_target(wish.target, outward=live_win.exe.casefold() in OUTWARD, window=live_win)
         if not safe:
             return Result("fail", f"{why}.")
-        worked, message = self.lookout.add_action(wish, live_win.hwnd, policy._said_text, window=live_win)
+        worked, message = self.lookout.add_action(
+            wish, live_win.hwnd, policy._said_text, window=live_win, constraints=policy.constraints
+        )
         return Result("done" if worked else "fail", message)
 
     def _describe_watch_window(self, hwnd: int) -> Window | None:
@@ -1406,24 +1582,53 @@ class Session:
         snap = Snapshot(screens.read_layout(), (win,), win, uia_elements, len(uia_elements))
         return repeat.find_target(name, snap)
 
-    def _check_watch_ordinary(self, element: Any, win: Window, user_words: str) -> tuple[bool, str]:
+    def _check_watch_ordinary(
+        self, element: Any, win: Window, user_words: str, constraints: Constraints
+    ) -> tuple[bool, str]:
         safe, why = is_safe_watch_target(element.name, outward=win.exe.casefold() in OUTWARD, window=win)
         if not safe:
             return False, why
-        verdict = Policy(user_words, self.config.blocked_windows).click(element, win)
+        # The restrictions the owner set when the watch was made judge the trigger; they are never re-read from the
+        # watch's words alone (round 3, R10, its 5.2).
+        verdict = Policy(user_words, self.config.blocked_windows, constraints=constraints).click(element, win)
         return is_ordinary_action(verdict, "click", element=element, window=win)
 
-    def _act_watch_control(self, hwnd: int, element: Any, user_words: str) -> Outcome:
+    def _act_watch_control(self, hwnd: int, element: Any, user_words: str, constraints: Constraints) -> Outcome:
+        """Click a watched control, unless a task has the desktop now: then this turn is skipped (round 3, R06).
+
+        It never waits: the lookout's thread must not act late, on a screen that a task has changed meanwhile.
+        """
+        try:
+            with self.execution.enter("watch") as driver:
+                outcome = self._click_watched(hwnd, element, user_words, constraints)
+                if outcome.requires_review:
+                    self.execution.ask_for_review(driver, outcome.text)
+                return outcome
+        except (DesktopBusy, ReviewRequired) as exc:
+            # Not ``refused``, which would end the watch: the lookout looks again at its next turn.
+            return Outcome("failed", str(exc), effect=EffectStatus.NOT_DISPATCHED)
+
+    def _click_watched(self, hwnd: int, element: Any, user_words: str, constraints: Constraints) -> Outcome:
         win = windows.describe(hwnd)
         if not win.hwnd or win.minimized or win.elevated or Policy("", self.config.blocked_windows).is_sensitive(win):
-            return Outcome("failed", "window is no longer eligible for watch-and-act", refused=True)
+            return Outcome(
+                "failed",
+                "window is no longer eligible for watch-and-act",
+                refused=True,
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
         if self.scope is not None and not self.scope.holds(win, screens.read_layout()):
-            return Outcome("failed", self.scope.refusal(), refused=True)
+            return Outcome("failed", self.scope.refusal(), refused=True, effect=EffectStatus.NOT_DISPATCHED)
         if getattr(element, "ocr", False):
-            return Outcome("failed", "OCR controls cannot be clicked in the background", refused=True)
-        allowed, why = self._check_watch_ordinary(element, win, user_words)
+            return Outcome(
+                "failed",
+                "OCR controls cannot be clicked in the background",
+                refused=True,
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
+        allowed, why = self._check_watch_ordinary(element, win, user_words, constraints)
         if not allowed:
-            return Outcome("failed", f"not allowed: {why}", refused=True)
+            return Outcome("failed", f"not allowed: {why}", refused=True, effect=EffectStatus.NOT_DISPATCHED)
         if self._watching_uia is None:
             self._watching_uia = Uia()
         expected_name = repeat.normalise_control_name(element.name)
@@ -1431,13 +1636,19 @@ class Session:
             started = time.perf_counter()
             live = self._watching_uia.live(element)
             if repeat.normalise_control_name(live.name) != expected_name:
-                return Outcome("failed", "the control changed name before I could click it", refused=True)
-            allowed, why = self._check_watch_ordinary(live, win, user_words)
+                return Outcome(
+                    "failed",
+                    "the control changed name before I could click it",
+                    refused=True,
+                    effect=EffectStatus.NOT_DISPATCHED,
+                )
+            allowed, why = self._check_watch_ordinary(live, win, user_words, constraints)
             if not allowed:
-                return Outcome("failed", f"not allowed: {why}", refused=True)
+                return Outcome("failed", f"not allowed: {why}", refused=True, effect=EffectStatus.NOT_DISPATCHED)
             used = self._watching_uia.activate(live, background=True)
             if used:
-                outcome = Outcome("ok", f'clicked "{clean(live.name, 60)}"')
+                # The Invoke pattern accepted the activation; what the button did is not looked at here (R09).
+                outcome = Outcome("ok", f'clicked "{clean(live.name, 60)}"', effect=EffectStatus.VERIFIED)
                 if hasattr(self.audit, "step"):
                     self.audit.step(
                         Step(
@@ -1454,9 +1665,9 @@ class Session:
                         origin="watch",
                     )
                 return outcome
-            return Outcome("failed", "control does not support background click")
+            return Outcome("failed", "control does not support background click", effect=EffectStatus.NOT_DISPATCHED)
         except UiaError as exc:
-            return Outcome("failed", str(exc))
+            return Outcome("failed", str(exc), effect=EffectStatus.NOT_DISPATCHED)
 
     def _window_text(self, hwnd: int) -> str | None:
         """Read a window for the lookout. A minimized or blocked one counts as unreadable; empty falls back to OCR."""
@@ -1507,7 +1718,11 @@ class Session:
         on_step: Callable[[Step], None] | None,
         on_plan: Callable[[str], None],
     ) -> Result:
-        """Carry out one request that is not about routines."""
+        """Carry out one request that is not about routines.
+
+        The task's own agent may take corrections until the task ends (round 3, R11); the agents of a workflow
+        errand, a routine part (``_nested_agents``) or a macro step are nested and leave the control open.
+        """
         assert self._workflow is not None and self.macros is not None  # noqa: S101 - start() came first
         if goal == said and lookout.wants_stop(goal):
             count = self.lookout.stop()
@@ -1515,7 +1730,7 @@ class Session:
             if notif_center is not None:
                 count += notif_center.stop_watches()
             return Result("done", "I stopped watching." if count else "I was not watching anything.")
-        policy = Policy(said, self.config.blocked_windows)
+        policy = self.policy(said)
         # Passes every question on; during a replay a strict one stops the step instead (CR18).
         gate = experience.ReplayGate(interface)
         hands = self.hands(Desktop, policy, gate)
@@ -1544,6 +1759,8 @@ class Session:
                     return Result("fail", f"I had to stop: {exc}.")
                 step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, mode="act", hear_ms=hear_ms)
                 record(step)
+                if outcome.requires_review:
+                    return review_result([step])
                 return Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
             if repeat_spec := repeat.understand_repeat(goal):
                 until = repeat_spec.stop.kind
@@ -1576,21 +1793,32 @@ class Session:
                     return Result("fail", f"I had to stop: {exc}.")
                 step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, mode="act", hear_ms=hear_ms)
                 record(step)
+                if outcome.requires_review:
+                    return review_result([step])
                 return Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
 
         mode = self.macros
 
-        def work_on_screen(request: str, found: str = "") -> Result:
+        def work_on_screen(request: str, found: str = "", *, root_agent: bool = False) -> Result:
             learner = self._learner(request, said, found, gate)
-            return self.agent(hands, record, on_plan, found, hear_ms=hear_ms, learner=learner).run(request)
+            agent = self.agent(hands, record, on_plan, found, hear_ms=hear_ms, learner=learner, steerable=root_agent)
+            result = agent.run(request)
+            # Completed records merge here, on this thread, instead of sharing counters across threads (R15).
+            self._merge_timings(agent.timings)
+            if hasattr(hands, "timings"):
+                self._merge_timings(hands.timings)
+            return result
+
+        def errand_on_screen(request: str, found: str = "") -> Result:
+            return work_on_screen(request, found)
 
         def run_macro(name: str, inputs: str) -> Result:
             return mode.run_part(name, inputs, _MacroHands(self, interface, record, on_plan, said))
 
         saved = mode.store.load()
         named = {name: saved[name].description for name in macro_words.mentioned(said, saved)}
-        result = self._workflow.run(goal, said, hands, work_on_screen, record, on_plan, named, run_macro)
-        return result or work_on_screen(goal)
+        result = self._workflow.run(goal, said, hands, errand_on_screen, record, on_plan, named, run_macro)
+        return result or work_on_screen(goal, root_agent=not getattr(self, "_nested_agents", 0))
 
     def _learner(self, request: str, said: str, found: str, gate: experience.ReplayGate) -> experience.Learner | None:
         """Return what learns from ``request``, or ``None`` when it may not be learnt from (CR18).
@@ -1624,6 +1852,30 @@ class Session:
                 f"OpenSkyDive is in {modes.MODE_NAMES[self.mode]} mode, where it only shows steps; the person can "
                 "switch back to Act mode"
             )
+
+    @contextmanager
+    def _agent_drives(self, client: str) -> Iterator[None]:
+        """Hold the desktop for one call of ``client`` that may change it (round 3, R06).
+
+        Raises:
+            AgentError: if something else works on the desktop, or the person has a step to check first.
+            Stopped: when the person stopped it while it waited.
+        """
+        try:
+            with self.execution.enter(f"mcp:{client}", wait_s=WAIT_S, check=self.guard.check_running) as driver:
+
+                def ask(what: str) -> None:
+                    self.execution.ask_for_review(driver, what)
+
+                self._review_ask = ask
+                try:
+                    yield
+                finally:
+                    self._review_ask = None
+        except DesktopBusy:
+            raise mcp_host.AgentError("busy: something else is working on the desktop") from None
+        except ReviewRequired:
+            raise mcp_host.AgentError(mcp_host.REVIEW_OPEN) from None
 
     def agent_observe(
         self, client: str, window: str, picture: bool, interface: Interface, on_place: Callable[[str], None]
@@ -1670,6 +1922,19 @@ class Session:
         """
         self._only_in_act_mode()
         self.guard.clear_stop(stops_before)
+        with self._agent_drives(client):
+            return self._agent_act(client, action, args, interface, on_plan, on_place)
+
+    def _agent_act(
+        self,
+        client: str,
+        action: str,
+        args: dict[str, Any],
+        interface: Interface,
+        on_plan: Callable[[str], None],
+        on_place: Callable[[str], None],
+    ) -> str:
+        """Carry out the action for :meth:`agent_act`, which holds the desktop meanwhile."""
         desk, policy = self._agent_hands(client, interface)
         seen = desk.observe("", beyond=False)
         view = mcp_host.view_of(seen, policy)
@@ -1683,7 +1948,11 @@ class Session:
             try:
                 outcome = desk.perform(call, seen, "")
             except Interrupted:
-                outcome = Outcome("unverified", "the person used the mouse or keyboard, so it may be unfinished")
+                outcome = Outcome(
+                    "unverified",
+                    "the person used the mouse or keyboard, so it may be unfinished",
+                    effect=EffectStatus.OBSERVED,
+                )
             except GuardDead as exc:
                 result = Result("fail", str(exc))
                 raise mcp_host.AgentError(f"OpenSkyDive had to stop: {exc}") from None
@@ -1692,11 +1961,15 @@ class Session:
             password = element is not None and element.password
             step = Step(1, call, outcome, 0.0, act_ms, target_of(call, seen), password=password)
             self.audit.step(step)
-            # A stop while the agent's question was open answers it no, or may arrive right after the action completed:
-            # keep the step in the log and still tell the agent the person stopped it.
+            # A stop may arrive right after the action completed: keep the step in the log and still tell the agent
+            # that the person stopped it.
             result = Result("stopped", "Stopped.", [step])
             self.guard.check_running()
-            result = Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
+            if outcome.requires_review:
+                # Unknown effect: the owner checks before this client may act again (round 3, R09).
+                result = review_result([step])
+            else:
+                result = Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
         finally:
             self.audit.result(result, time.perf_counter() - started)
         after = desk.observe("", beyond=False)
@@ -1725,6 +1998,18 @@ class Session:
         """
         self._only_in_act_mode()
         self.guard.clear_stop(stops_before)
+        with self._agent_drives(client):
+            return self._agent_task(client, goal, interface, on_plan, on_place)
+
+    def _agent_task(
+        self,
+        client: str,
+        goal: str,
+        interface: Interface,
+        on_plan: Callable[[str], None],
+        on_place: Callable[[str], None],
+    ) -> Result:
+        """Carry out the goal for :meth:`agent_task`, which holds the desktop meanwhile."""
         desk, policy = self._agent_hands(client, interface)
         seen = desk.observe("", beyond=False)
         view = mcp_host.view_of(seen, policy)
@@ -1827,7 +2112,11 @@ class Session:
             f"it is {label} with a profile of its own that OpenSkyDive controls; sign in there once to your sites",
             False,
         )
-        if not _Recorded(interface, self.audit, self.waiver).confirm(question):
+        try:
+            agreed = _Recorded(interface, self.audit, self.waiver).confirm(question)
+        except QuestionExpired:
+            return None  # no answer is no "no": the next web request may ask again
+        if not agreed:
             self._bridge_declined = True
             return None
         tell("Starting the OpenSkyDive browser")

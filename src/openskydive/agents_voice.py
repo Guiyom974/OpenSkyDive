@@ -34,7 +34,7 @@ import psutil
 
 from openskydive import language
 from openskydive.config import AgentProject
-from openskydive.desktop import Outcome
+from openskydive.desktop import EffectStatus, Outcome
 from openskydive.helpers import holds_secret
 from openskydive.redact import mask
 from openskydive.state import clean
@@ -639,7 +639,11 @@ class AgentVoiceService:
         piece by piece with it, while the dynamic summary stays as the brain produced it.
         """
         if not self._lock.acquire(blocking=False):
-            return Outcome("failed", "A coding agent is already running; wait for it to finish."), None
+            return Outcome(
+                "failed",
+                "A coding agent is already running; wait for it to finish.",
+                effect=EffectStatus.NOT_DISPATCHED,
+            ), None
         try:
             return self._ask_locked(cmd, front_file=front_file, on_progress=on_progress, check=check, lang=lang)
         finally:
@@ -669,6 +673,7 @@ class AgentVoiceService:
                 Outcome(
                     "failed",
                     f'Project "{clean(cmd.project, 60)}" is not listed. Add it under [agent_projects] in Settings.',
+                    effect=EffectStatus.NOT_DISPATCHED,
                 ),
                 None,
             )
@@ -677,29 +682,43 @@ class AgentVoiceService:
         try:
             root = resolve_project_path(project.path)
         except AgentPathError as exc:
-            return Outcome("failed", f'Project "{display_project}" cannot be used: {exc}.'), None
+            return Outcome(
+                "failed", f'Project "{display_project}" cannot be used: {exc}.', effect=EffectStatus.NOT_DISPATCHED
+            ), None
 
         prompt = cmd.question.strip()
         if cmd.wants_this_file and front_file is not None:
             current = front_file()
             if current is None:
-                return Outcome("failed", "I could not tell which file is open in front."), None
+                return Outcome(
+                    "failed", "I could not tell which file is open in front.", effect=EffectStatus.NOT_DISPATCHED
+                ), None
             try:
                 safe_file = check_path_inside(current, root)
             except AgentPathError as exc:
-                return Outcome("failed", f"That file cannot be shared with {title}: {exc}."), None
+                return Outcome(
+                    "failed", f"That file cannot be shared with {title}: {exc}.", effect=EffectStatus.NOT_DISPATCHED
+                ), None
             prompt = f"{prompt}\n\nFile: {safe_file}"
 
         if len(prompt) > MAX_PROMPT_CHARS:
-            return Outcome("failed", "The prompt is too long to send to the coding agent."), None
+            return Outcome(
+                "failed", "The prompt is too long to send to the coding agent.", effect=EffectStatus.NOT_DISPATCHED
+            ), None
         # The redaction rewrite catches bearer/JWT tokens and Authorization/scheme credentials that holds_secret misses;
         # anything the prompt would ship masked is not sent at all.
         if holds_secret(prompt) or mask(prompt) != prompt:
-            return Outcome("failed", "The prompt looks like it contains a key, so I did not send it."), None
+            return Outcome(
+                "failed",
+                "The prompt looks like it contains a key, so I did not send it.",
+                effect=EffectStatus.NOT_DISPATCHED,
+            ), None
 
         exe = self._find_exe(cmd.agent)
         if exe is None:
-            return Outcome("failed", f"{title} is not installed as a native executable."), None
+            return Outcome(
+                "failed", f"{title} is not installed as a native executable.", effect=EffectStatus.NOT_DISPATCHED
+            ), None
 
         needs_ask = cmd.agent not in self._consented or cmd.has_web_text or project.agent_write
         if needs_ask and self._may_send is not None:
@@ -722,6 +741,7 @@ class AgentVoiceService:
                 Outcome(
                     "failed",
                     f"{title} does not advertise required flag(s): {missing}. Check its version instead of guessing.",
+                    effect=EffectStatus.NOT_DISPATCHED,
                 ),
                 None,
             )
@@ -749,8 +769,13 @@ class AgentVoiceService:
             # answer — even when the stderr flood was drained and marked truncated. Stderr detail is masked and cut,
             # and never reaches a stored answer.
             if not full_text:
-                return Outcome("failed", f"{title} failed without returning an answer."), None
-            return Outcome("failed", f"{title} failed: {clean(full_text, 300)}."), None
+                # Nothing was sent to the desktop either way: this answers about an external run (round 3, R09).
+                return Outcome(
+                    "failed", f"{title} failed without returning an answer.", effect=EffectStatus.NOT_DISPATCHED
+                ), None
+            return Outcome(
+                "failed", f"{title} failed: {clean(full_text, 300)}.", effect=EffectStatus.NOT_DISPATCHED
+            ), None
 
         summary = self._summarize(full_text, cmd.question)
         answer = AgentAnswer(
@@ -783,7 +808,7 @@ class AgentVoiceService:
             run_res.truncated,
             len(answer.full_text),
         )
-        return Outcome("ok", spoken), answer
+        return Outcome("ok", spoken, effect=EffectStatus.NOT_DISPATCHED), answer
 
     def _infer_project(self, cmd: AskAgentCommand, front_file: Callable[[], Path | None] | None) -> Outcome | str:
         """Return the listed project to use when none was said, a failure :class:`Outcome`, or the project key.
@@ -793,14 +818,22 @@ class AgentVoiceService:
         """
         title = AGENT_TITLES[cmd.agent]
         if not (cmd.wants_this_file and front_file is not None):
-            return Outcome("failed", f"Say which project to use with {title}, or add one in Settings.")
+            return Outcome(
+                "failed",
+                f"Say which project to use with {title}, or add one in Settings.",
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
         current = front_file()
         if current is None:
-            return Outcome("failed", "I could not tell which file is open in front.")
+            return Outcome(
+                "failed", "I could not tell which file is open in front.", effect=EffectStatus.NOT_DISPATCHED
+            )
         try:
             active = current.resolve()
         except OSError:
-            return Outcome("failed", "I could not tell which file is open in front.")
+            return Outcome(
+                "failed", "I could not tell which file is open in front.", effect=EffectStatus.NOT_DISPATCHED
+            )
         matches: list[str] = []
         for key, candidate in self._projects.items():
             try:
@@ -810,7 +843,11 @@ class AgentVoiceService:
             if _path_inside_root(root, active):
                 matches.append(key)
         if len(matches) != 1:
-            return Outcome("failed", "I could not tell which listed project contains the open file; say its name.")
+            return Outcome(
+                "failed",
+                "I could not tell which listed project contains the open file; say its name.",
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
         return matches[0]
 
     def _summarize(self, full_text: str, question: str) -> str:

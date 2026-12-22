@@ -28,7 +28,7 @@ from openskydive.agent import Agent
 from openskydive.app import App, _Pending
 from openskydive.audit import Audit
 from openskydive.cli import ConsoleInterface
-from openskydive.desktop import WINDOWS_ASKS, Desktop, NeedsFreshLookError, Outcome, Question
+from openskydive.desktop import WINDOWS_ASKS, Desktop, EffectStatus, NeedsFreshLookError, Outcome, Question
 from openskydive.geometry import Point, Rect
 from openskydive.guard import Stopped
 from openskydive.keys import parse
@@ -398,7 +398,7 @@ def test_a_manifest_that_cannot_be_read_does_not_stop_the_start(monkeypatch, cap
     monkeypatch.setattr(desktop.apps, "needs_admin", broken)
     monkeypatch.setattr(desktop.windows, "windows_is_asking", lambda own: False)
     hands = fake_desktop(Policy("open notepad"), Asker(answer=False), [apps.App("Notepad", "x!App")])
-    monkeypatch.setattr(hands, "_start", lambda launch, name: Outcome("ok", "opened"))
+    monkeypatch.setattr(hands, "_start", lambda launch, name: Outcome("ok", "opened", effect=EffectStatus.OBSERVED))
     caplog.set_level(logging.INFO)
     assert hands.perform(Call("open_app", {"name": "Notepad"}), snapshot(), "").status == "ok"
     assert "manifest" in caplog.text
@@ -947,7 +947,12 @@ def test_a_synthetic_click_on_the_bars_yes_cannot_approve() -> None:
 
 # --- 9. Endless refusals ----------------------------------------------------------------------------------------------
 
-REFUSED = Outcome("failed", "not allowed: I do not operate banking and payment windows", refused=True)
+REFUSED = Outcome(
+    "failed",
+    "not allowed: I do not operate banking and payment windows",
+    refused=True,
+    effect=EffectStatus.NOT_DISPATCHED,
+)
 
 
 def test_three_refusals_in_a_row_end_the_task() -> None:
@@ -958,7 +963,7 @@ def test_three_refusals_in_a_row_end_the_task() -> None:
 
 
 def test_refusals_with_something_else_between_do_not_end_the_task() -> None:
-    hands = PretendHands(REFUSED, REFUSED, Outcome("ok", "it worked"), REFUSED)
+    hands = PretendHands(REFUSED, REFUSED, Outcome("ok", "it worked", effect=EffectStatus.OBSERVED), REFUSED)
     planner = ScriptedPlanner(click(1), click(2), click(3), click(1), DONE)
     result = Agent(planner, hands, CalmWatch()).run("pay the bill")
     assert result.message != "I keep being refused; I stopped."
@@ -1246,7 +1251,7 @@ def fake_desktop(
     hands._visible_region = lambda _seen: region  # type: ignore[method-assign]
     hands._pixels = lambda _window: (region, picture())  # type: ignore[method-assign]
     hands._require_hit = lambda _point, _window: None  # type: ignore[method-assign]
-    hands._verify = lambda *_args: Outcome("ok", "the picture in the window changed")  # type: ignore[method-assign]
+    hands._verify = lambda *_args: Outcome("ok", "the picture in the window changed", effect=EffectStatus.OBSERVED)  # type: ignore[method-assign]
     return hands
 
 

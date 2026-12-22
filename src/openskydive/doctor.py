@@ -31,8 +31,8 @@ from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, fr
 from openskydive.experience import ExperienceStore
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
-from openskydive.lineup import memory_mib, plan_lineup, strata_reserve
-from openskydive.loopback import local_client
+from openskydive.lineup import brain_reserve, memory_mib, plan_lineup
+from openskydive.loopback import brain_base_url, local_client
 from openskydive.mcp_server import NOT_RUNNING, ask_app
 from openskydive.paths import EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
 from openskydive.skills import find_skills
@@ -239,16 +239,37 @@ def check_brain(config: Config) -> Iterator[Finding]:
     if not config.brain:
         yield Finding("ok", "Brain", "none; Holo writes texts, drafts and programs")
         return
-    name = probe(local_client(config.brain_url))
+    if config.brain == "strata":
+        yield Finding(
+            "note",
+            "Brain",
+            "brain = 'strata' is a deprecated name for Magnitude; set brain = 'magnitude' and "
+            "brain_url = 'http://127.0.0.1:10100'",
+        )
+    name = probe(local_client(brain_base_url(config.brain_url)))
+    repo = config.brain_model.split(":", 1)[0]
     if name:
         jobs = ", ".join(config.brain_jobs) or "no jobs"
-        yield Finding("ok", "Brain", f"{name} at {config.brain_url} for {jobs}")
+        yield Finding(
+            "ok",
+            "Brain",
+            f"{name} at {config.brain_url} for {jobs}; target {config.brain_model} (drafter: {config.brain_drafter})",
+        )
+        if repo and repo not in name:
+            yield Finding(
+                "note",
+                "Brain",
+                f"the answering model is not the configured one; install it with: "
+                f"magnitude models pull {config.brain_model} --drafter {config.brain_drafter}",
+            )
     else:
-        yield Finding("note", "Brain", f"nothing answers at {config.brain_url}; start Strata, Holo writes until then")
+        yield Finding(
+            "note", "Brain", f"nothing answers at {config.brain_url}; start Magnitude, Holo writes until then"
+        )
 
 
 def check_lineup(config: Config) -> Iterator[Finding]:
-    """Say which models fit now: GPU and RAM free, what would start, and the reserve for a hand-started Strata."""
+    """Say which models fit now: GPU and RAM free, what would start, and the reserve for a hand-started Magnitude."""
     gpu, (ram, commit) = free_vram_mib(), memory_mib()
     yield Finding(
         "ok", "Memory", f"{gpu / 1024:.1f} GB GPU, {ram / 1024:.1f} GB RAM, {commit / 1024:.1f} GB commit free"
@@ -267,8 +288,13 @@ def check_lineup(config: Config) -> Iterator[Finding]:
         text = f"would start {', '.join(plan.start)}; requests sorted by {sorter}"
         yield Finding("note" if plan.off else "ok", "Line-up", "; ".join([text, *plan.notes]))
     else:
-        reserve = strata_reserve(config.use_decision_model)
-        yield Finding("ok", "Line-up", f"start Strata with --vram-reserve-mib {reserve} or more so that Holo fits")
+        reserve = brain_reserve(config.use_decision_model)
+        yield Finding(
+            "ok",
+            "Line-up",
+            f"start Magnitude, then set its reserve with: magnitude memory set --vram-reserve {reserve}MiB "
+            f"--ram-reserve 8G (so that Holo fits)",
+        )
 
 
 def _infer_browser_kind(path: Path) -> ConcreteBrowser:

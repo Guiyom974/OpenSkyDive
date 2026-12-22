@@ -1,11 +1,11 @@
-"""Tests for the model line-up (CR2): who fits, the brain as request sorter, the memory watch, and Strata start/stop."""
+"""Tests for the model line-up: who fits, the brain as request sorter, the memory watch, and Magnitude start/stop."""
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -22,11 +22,10 @@ from openskydive.lineup import (
     BrainDecider,
     BrainProcess,
     MemoryWatch,
-    config_with_reserve,
-    find_control,
+    brain_reserve,
+    find_magnitude,
     plan_lineup,
     port_of,
-    strata_reserve,
 )
 
 GB = 1024
@@ -62,9 +61,9 @@ def test_the_reason_for_a_missing_brain_is_named() -> None:
     assert "GPU" in plan_lineup(9000, 60_000, want_brain=True, want_decider=False).notes[0]
 
 
-def test_a_hand_started_strata_leaves_room_for_holo_and_d1() -> None:
-    assert strata_reserve(False) == 4749 + 600 + 2100
-    assert strata_reserve(True) == strata_reserve(False) + 3400
+def test_a_hand_started_brain_leaves_room_for_holo_and_d1() -> None:
+    assert brain_reserve(False) == 4749 + 600 + 2100
+    assert brain_reserve(True) == brain_reserve(False) + 3400
 
 
 @pytest.fixture
@@ -129,28 +128,16 @@ def test_an_unknown_reading_is_not_a_warning() -> None:
     assert told == []
 
 
-def test_the_reserve_is_set_in_a_copy_of_the_run_config(tmp_path: Path) -> None:
-    source = tmp_path / "run-config.json"
-    source.write_text(
-        json.dumps(
-            {"args": ["--kv", "int8", "--vram-reserve-mib", "7000"], "args_written": ["--vram-reserve-mib", "7000"]}
-        ),
-        encoding="utf-8",
-    )
-    copy = config_with_reserve(source, 2700, tmp_path / "copy.json")
-    data = json.loads(copy.read_text(encoding="utf-8"))
-    assert data["args"][-1] == "2700" and data["args_written"][-1] == "2700"
-    assert "7000" in source.read_text(encoding="utf-8")
-    source.write_text(json.dumps({"args": ["--kv", "int8"]}), encoding="utf-8")
-    with pytest.raises(ValueError):
-        config_with_reserve(source, 2700, tmp_path / "copy.json")
-
-
-def test_the_newest_strata_control_is_found(tmp_path: Path) -> None:
-    for version in ("0.1.83", "0.1.100", "0.1.9", "notes"):
-        (tmp_path / version / "python").mkdir(parents=True)
-    assert find_control(tmp_path) == tmp_path / "0.1.100"
-    assert find_control(tmp_path / "missing") is None
+def test_the_magnitude_command_is_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cli = tmp_path / "Programs" / "Magnitude CLI" / "magnitude.exe"
+    cli.parent.mkdir(parents=True)
+    cli.write_bytes(b"")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "nobody"))
+    monkeypatch.setattr("openskydive.lineup.shutil.which", lambda _name: None)
+    assert find_magnitude() == cli
+    cli.unlink()
+    assert find_magnitude() is None
 
 
 def test_ports_are_read_from_loopback_addresses() -> None:
@@ -160,16 +147,69 @@ def test_ports_are_read_from_loopback_addresses() -> None:
 
 
 def test_a_brain_that_cannot_start_says_why(tmp_path: Path) -> None:
-    process = BrainProcess(tmp_path, tmp_path / "run-config.json", 8080, tmp_path / "brain.log")
-    assert "Strata Control" in process.problem()
-    (tmp_path / "python").mkdir()
-    (tmp_path / "python" / "python.exe").write_bytes(b"")
-    assert "run config" in process.problem()
-    assert process.start(2700) is False
+    process = BrainProcess(tmp_path / "missing" / "magnitude.exe", 10100, tmp_path / "brain.log")
+    assert "Magnitude" in process.problem()
+    assert process.start(2700, ready=lambda: False) is False
+
+
+def test_an_already_running_brain_is_used_but_never_started_or_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_popen(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("a brain that already answers must not be spawned")
+
+    monkeypatch.setattr("openskydive.lineup.subprocess.Popen", no_popen)
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", no_popen)
+    process = BrainProcess(tmp_path / "magnitude.exe", 10100, tmp_path / "brain.log")
+    (tmp_path / "magnitude.exe").write_bytes(b"")
+    assert process.start(2700, ready=lambda: True) is True
+    process.stop()  # nothing of ours is running: nothing happens
+
+
+def test_start_serves_on_the_configured_port_sets_the_reserve_and_adopts_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[Any] = []
+    adopted: list[Any] = []
+
+    class FakeProcess:
+        def __init__(self) -> None:
+            self.pid = 1234
+            self.returncode = None
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> None:
+            return None
+
+    def fake_popen(command: Any, **kwargs: Any) -> FakeProcess:
+        calls.append(("popen", list(command), kwargs))
+        return FakeProcess()
+
+    def fake_run(command: Any, **kwargs: Any) -> Any:
+        calls.append(("run", list(command), kwargs))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("openskydive.lineup.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", fake_run)
+    monkeypatch.setattr("openskydive.lineup.time.sleep", lambda _seconds: None)
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    process = BrainProcess(exe, 10100, tmp_path / "brain.log", adopt=adopted.append)
+    ready_calls = iter([False, True])
+    assert process.start(2700, wait_s=5, ready=lambda: next(ready_calls)) is True
+    popen = calls[0]
+    assert popen[1] == [str(exe), "serve"]
+    assert popen[2]["env"]["MAGNITUDE_PORT"] == "10100"
+    assert adopted and adopted[0].pid == 1234
+    memory = calls[1]
+    assert memory[1] == [str(exe), "memory", "set", "--vram-reserve", "2700MiB"]
+    process.stop()
 
 
 def test_stop_ends_only_the_process_that_was_started(tmp_path: Path) -> None:
-    process = BrainProcess(tmp_path, tmp_path / "x.json", 8080, tmp_path / "brain.log")
+    process = BrainProcess(tmp_path / "magnitude.exe", 10100, tmp_path / "brain.log")
     process.stop()  # nothing started: nothing happens
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     mine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
@@ -187,10 +227,11 @@ def test_doctor_shows_the_lineup(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor, "free_vram_mib", lambda: 13_900)
     monkeypatch.setattr(doctor, "memory_mib", lambda: (37_000, 50_000))
     monkeypatch.setattr(doctor, "probe", lambda client: None)
-    findings = list(doctor.check_lineup(Config(brain="strata", brain_start="auto")))
+    findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
     assert "holo, brain" in findings[1].text and "the brain" in findings[1].text
-    findings = list(doctor.check_lineup(Config(brain="strata")))
-    assert str(strata_reserve(True)) in findings[1].text
+    findings = list(doctor.check_lineup(Config(brain="magnitude")))
+    assert "magnitude memory set --vram-reserve" in findings[1].text
+    assert str(brain_reserve(True)) in findings[1].text
     assert len(list(doctor.check_lineup(Config()))) == 1
 
 
@@ -199,7 +240,7 @@ def test_doctor_does_not_plan_a_start_for_a_brain_that_already_answers(monkeypat
     monkeypatch.setattr(doctor, "free_vram_mib", lambda: 5_500)
     monkeypatch.setattr(doctor, "memory_mib", lambda: (13_000, 17_000))
     monkeypatch.setattr(doctor, "probe", lambda client: "swift")
-    findings = list(doctor.check_lineup(Config(brain="strata", brain_start="auto")))
+    findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
     assert findings[1].level == "ok"
     assert "already answers" in findings[1].text and "stays off" not in findings[1].text
     assert "holo" in findings[1].text
@@ -212,7 +253,7 @@ def test_a_brain_that_already_runs_is_used_and_never_started_again(monkeypatch: 
 
     monkeypatch.setattr(module, "probe", lambda _client: "Qwen4")
     session = Session.__new__(Session)
-    session.config = Config(brain="strata", brain_start="auto")
+    session.config = Config(brain="magnitude", brain_start="auto")
     session._status = lambda _text: None
     assert session._lineup() == (ALL_MODELS, None)
     monkeypatch.setattr(module, "probe", lambda _client: "")
@@ -223,7 +264,7 @@ def test_a_brain_that_already_runs_is_used_and_never_started_again(monkeypatch: 
 
 
 def test_paths_given_to_the_server_are_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The server runs in Strata Control's folder; a relative path would point elsewhere (found in the live test)."""
+    """A relative log path would land wherever the server happens to run."""
     monkeypatch.chdir(tmp_path)
-    process = BrainProcess(Path("control"), Path("run.json"), 8080, Path("log/brain.log"))
-    assert all(p.is_absolute() for p in (process._control, process._config, process._log_file))
+    process = BrainProcess(Path("bin/magnitude.exe"), 10100, Path("log/brain.log"))
+    assert all(p.is_absolute() for p in (process._exe, process._log_file))

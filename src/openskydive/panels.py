@@ -417,7 +417,7 @@ class ChatWindow(_Private):
             self.status.setText("Stopped.")
         else:
             self._add_piece("(no reply)")
-            self.status.setText(f"{self.model} did not answer. Check that Strata runs, then send the message again.")
+            self.status.setText(f"{self.model} did not answer. Check that Magnitude runs, then send the message again.")
             if not self.field.toPlainText().strip():
                 self.field.setPlainText(text)
         self.field.setFocus()

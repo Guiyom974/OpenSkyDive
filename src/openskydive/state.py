@@ -92,6 +92,18 @@ class Element:
     ocr: bool = False
     # Containing phrase on the OCR line so multi-word labels ("Mot de passe", "Don't save") stay whole.
     ocr_line: str = ""
+    # The look at the screen that ``id`` belongs to; 0 if UI Automation cannot operate this element again. It says
+    # nothing about the control itself, so two looks at an unchanged control still compare equal.
+    observation_id: int = field(default=0, compare=False, repr=False)
+    # The provider's own id of the control. Neither this nor ``runtime_id`` is unique on its own (Microsoft says so);
+    # together with the window and the parent they identify a control well enough to rebind a plan to it (round 3, R09).
+    automation_id: str = ""
+    # Whether ``value`` is the whole supported value from the provider: unmodified and not cut at :data:`MAX_VALUE`.
+    # A cut or Text-pattern read is only what fit on screen, so it cannot prove that a field was filled exactly.
+    value_complete: bool = False
+    # The parent control in the UIA control view: one bounded lookup while preparing eligibility, empty when the
+    # provider gives none (round 3, R16).
+    parent_identity: tuple[int, ...] = ()
 
     def label(self) -> str:
         """Return type and name, for example ``Button "Save"``."""

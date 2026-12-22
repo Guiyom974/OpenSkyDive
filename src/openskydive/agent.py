@@ -10,10 +10,12 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 from openskydive import background as bg
+from openskydive import limits, takeover
 from openskydive.decider import Choice, Decider, DeciderError
-from openskydive.desktop import Outcome
+from openskydive.desktop import NO_ANSWER, EffectStatus, Outcome
 from openskydive.experience import REPLAYED, Learner, NeedsStrictQuestionError, Way, awaits_text, refind
 from openskydive.guard import GuardDead, Interrupted, Stopped
+from openskydive.inbox import Change, Pause, PlanSuperseded, TaskControl, Version
 from openskydive.modes import (
     ALREADY_SHOWN,
     GUIDE_IDLE,
@@ -26,9 +28,10 @@ from openskydive.modes import (
 from openskydive.ocr import is_password_label
 from openskydive.planner import Planner, PlannerError, Situation, clock
 from openskydive.policy import is_secret_field
-from openskydive.quick import quick_call
+from openskydive.quick import first_site, quick_call
 from openskydive.recent import Recent
 from openskydive.state import Snapshot, Window, clean
+from openskydive.timing import Timings
 from openskydive.tips import tip_for
 from openskydive.tools import FINAL_TOOLS, Call, Choices
 
@@ -39,6 +42,8 @@ HISTORY = 6
 MAX_FOUND = 3000
 # One "no" leaves room for another way; being asked a third time would only annoy.
 MAX_DECLINED = 2
+# Said when a task ends because a question stayed unanswered.
+UNANSWERED = "Nobody answered my question, so I left it."
 # A planner that keeps choosing what the rules refuse is not going to find an allowed way (CR22).
 MAX_REFUSED = 3
 # Clicks whose effect may stay unknown when the app does not answer in time (CR22).
@@ -122,6 +127,22 @@ class Result:
     detail: str = ""
     # Whether the bar stays until the user has reacted.
     stays: bool = False
+    # The last step's effect is unknown: nothing may start again until the owner has checked it (round 3, R09).
+    requires_review: bool = False
+
+
+def review_result(steps: list[Step], message: str = "") -> Result:
+    """End automatic execution without claiming that an uncertain effect failed (round 3, R09).
+
+    The step may or may not have worked; the owner looks and says so ("I checked it") before anything else starts.
+    """
+    return Result(
+        "fail",
+        message or "The last operation may have worked. Please check it before continuing.",
+        steps,
+        stays=True,
+        requires_review=True,
+    )
 
 
 _QUOTED = frozenset({"text", "what", "question", "name", "url", "shapes", "start", "end", "target", "label", "note"})
@@ -210,6 +231,40 @@ def progress(call: Call, seen: Snapshot) -> str:
     return texts[call.tool]() if call.tool in texts else call.tool
 
 
+@dataclass
+class RunState:
+    """Worker-owned state kept across the planning turns and corrections of one task (round 3, R11).
+
+    Only the worker thread that runs the task reads or writes it. The steps and their history outlive a correction;
+    the counters of one attempt start afresh when a task is tried again.
+    """
+
+    goal: str
+    steps: list[Step]
+    history: list[str]
+    seen: Snapshot
+    # The revision of the request that the current turn works on; None until the control is attached.
+    version: Version | None = None
+    achieved: set[str] = field(default_factory=set)
+    tried: Counter[tuple[int, str]] = field(default_factory=Counter)
+    opened: Counter[str] = field(default_factory=Counter)
+    skipped: Counter[str] = field(default_factory=Counter)
+    places: list[int] = field(default_factory=list)
+    finished: float = 0.0
+    doubted: bool = False
+    examples: str = ""
+    learner: Learner | None = None
+    # How many steps of this task were declined; a task refused twice stops.
+    declined: int = 0
+    refused_in_row: int = 0
+    # Clicks whose effect is unknown, with the screen they were made on. Never sent again automatically (CR22).
+    unknown_clicks: set[tuple[int, tuple[str, str]]] = field(default_factory=set)
+    # Steps that do no work towards the goal: a quick command that failed before planning.
+    before_planning: int = 0
+    # The way that worked before and is being replayed, if any.
+    way: Way | None = None
+
+
 class Agent:
     """Runs one task at a time."""
 
@@ -232,6 +287,11 @@ class Agent:
         on_target: Callable[[str], None] | None = None,
         learner: Learner | None = None,
         hidden: Callable[[Window], bool] | None = None,
+        app_notes: Callable[[str], str] | None = None,
+        control: TaskControl | None = None,
+        on_review: Callable[[str], None] | None = None,
+        on_pause: Callable[[Pause], None] | None = None,
+        steerable: bool = True,
     ) -> None:
         """Connect the parts.
 
@@ -254,6 +314,16 @@ class Agent:
             on_target: Optional callback receiving the current target app name for bar status updates (CR17).
             learner: Repeats a way that worked before for this request, shows similar ones to the planner, and keeps
                 the steps of this one if they may be kept (CR18); only for requests in the user's own words.
+            app_notes: Returns the notes the owner taught for a program, by its executable (CR32); none for the goal
+                of another agent, which never sees the owner's notes.
+            control: Hands corrections that the owner says while the task runs to this loop, which keeps its history
+                and plans again instead of starting over (CR29).
+            on_review: Called with what happened when a step's effect is unknown, so that nothing else starts on the
+                desktop until the owner has checked it (round 3, R09); ``None`` in tests that only look at the result.
+            on_pause: Called with the pause when the owner's takeover pauses the task, so the interface can show
+                its Continue and Stop controls (round 3, R12); ``None`` in tests that resume the pause themselves.
+            steerable: Whether this loop owns the task's control and may close it when it ends (round 3, R11). Only
+                the root agent of a request does; an agent nested in a macro, workflow or routine leaves it open.
             hidden: Set for the goal of another agent over MCP (CR11): the windows it is true for are left out of
                 what the planner and the decider see, and so are the controls of such a window in front, because the
                 planner's words go back to that agent. No quick command is tried either, so that the goal never
@@ -265,6 +335,14 @@ class Agent:
         self._on_plan = on_plan or (lambda _text: None)
         self._own_tips = own_tips or {}
         self._memory = memory or (lambda: "")
+        self._app_notes = app_notes or (lambda _exe: "")
+        self._control = control
+        self._on_review = on_review
+        self._on_pause = on_pause or (lambda _pause: None)
+        self._steerable = steerable
+        self._timings = Timings()
+        # The revision of the turn that the loop works on; ``try_finish`` ends the loop only while it is current.
+        self._turn: Version | None = None
         # The prompt must stay within the model's context together with a full list of elements.
         self._found = found[:MAX_FOUND]
         self._recent = recent or Recent()
@@ -279,6 +357,9 @@ class Agent:
         self._verified = False
         self._learning = False
         self._interrupted = False
+        # The owner asked for web options instead of questions: at most three searches per task, one per question.
+        self._search_left = 3
+        self._researched: set[str] = set()
 
     def run(self, goal: str, already: Sequence[str] = ()) -> Result:
         """Work on ``goal`` until it is done, needs the user, fails or is stopped.
@@ -287,11 +368,17 @@ class Agent:
         of a preview that the user let go ahead (CR12); planning then goes on from there.
         """
         steps: list[Step] = []
+        history = list(already)
         self._verified = self._learning = False
+        self._turn = None
         try:
-            result = self._run(goal, steps, list(already))
-        except Stopped:
-            result = Result("stopped", "Stopped.", steps)
+            result = self._run(goal, steps, history)
+        except Stopped as exc:
+            # A pause that nobody answered ends the task after ten minutes; say why, so the owner knows (round 3, R12).
+            waited = "waited too long" in str(exc)
+            result = Result(
+                "stopped", "Stopped: it waited too long for you, so I left it." if waited else "Stopped.", steps
+            )
         except (GuardDead, PlannerError) as exc:
             result = Result("fail", f"I had to stop: {exc}.", steps)
         except GuideIdleError:
@@ -300,152 +387,456 @@ class Agent:
             if self._learner is not None:
                 self._learner.finish(result.end, self._verified, planned=self._learning)
             return result
+        finally:
+            # Every way out, also an error that is passed on, stops corrections from reaching this ended loop.
+            if self._control is not None:
+                self._control.detach()
+                self._bind_hands(None)
         if self._learner is not None:
             # A stop or an error says nothing about the steps themselves, so nothing is kept of them.
             self._learner.finish(result.end, False, planned=False)
         return result
+
+    def _make_step(
+        self,
+        call: Call,
+        seen: Snapshot,
+        outcome: Outcome,
+        *,
+        number: int,
+        plan_ms: float,
+        total_act_ms: float,
+        ocr_pw_hwnd: int | None,
+        replayed: bool = False,
+        dispatched: bool = True,
+    ) -> Step:
+        """Build the record of one step, the same way for planned, replayed and quick steps.
+
+        ``dispatched`` is ``False`` for an outcome that was made up without touching the desktop ("already done",
+        "not sent again"): it must not inherit the reaction time or the background flags of the step before it.
+        """
+        reaction = float(getattr(self._hands, "last_react_ms", 0.0)) if dispatched else 0.0
+        react_ms = min(total_act_ms, max(0.0, reaction))
+        return Step(
+            number,
+            call,
+            outcome,
+            plan_ms,
+            max(0.0, total_act_ms - react_ms),
+            target_of(call, seen),
+            self._mode,
+            hear_ms=self._hear_ms if number == 1 else 0.0,
+            react_ms=react_ms,
+            password=_is_password_target(call, seen, ocr_pw_hwnd),
+            background=dispatched and bool(getattr(self._hands, "last_step_background", False)),
+            took_foreground=dispatched and bool(getattr(self._hands, "last_took_foreground", False)),
+            replayed=replayed,
+        )
+
+    def _apply_change(self, change: Change, history: list[str]) -> str:
+        """Take one correction into the task: tell the policy, note it in the history; return the new goal (CR29)."""
+        history.append(f'(the user said: "{clean(change.text, 200)}")')
+        if (hear := getattr(self._hands, "hear", None)) is not None:
+            if change.constraints is None:
+                hear(change.said)
+            else:
+                hear(change.said, change.constraints)
+        # A task that the owner corrected is not a way worth keeping for its first request.
+        self._learning = self._verified = False
+        return change.goal
+
+    def _settled(self, state: RunState, result: Result) -> Result | None:
+        """End the task with ``result``, or take a correction that arrived as it was ending (round 3, R11).
+
+        :meth:`TaskControl.try_finish` decides atomically: either nothing waits and the loop takes no correction any
+        more, or the worker takes another turn (round 3, R03). Only the root steerable agent closes the control; an
+        agent nested in a macro, workflow or routine leaves it open to its parent. ``None`` means that a correction
+        waits: its turn has been taken and applied, and the same :class:`RunState` goes on in another attempt.
+        """
+        control = self._control
+        if control is None or not self._steerable or state.version is None:
+            return result
+        while not result.requires_review and not control.try_finish(state.version):
+            if (turn := self._next_turn(control, state)) is None:
+                continue  # paused again between the wait and the turn
+            _version, changes = turn
+            for change in changes:
+                state.goal = self._apply_change(change, state.history)
+            return None
+        return result
+
+    def _next_turn(self, control: TaskControl, state: RunState) -> tuple[Version, tuple[Change, ...]] | None:
+        """Wait while the task is paused, then take the next revision and its corrections; ``None`` if paused again."""
+        control.wait_runnable(self._watch.check_running)
+        try:
+            version, changes = control.take_turn()
+        except PlanSuperseded:
+            return None
+        state.version = version
+        self._turn = version
+        self._bind_hands(version)
+        return version, changes
+
+    def _plan(self, situation: Situation, version: Version | None) -> Call:
+        """Ask the planner for the next action; the reply is cut short if the owner changes the request meanwhile."""
+        control = self._control
+        if control is None or version is None:
+            return self._planner.next_action(situation)
+
+        def check() -> None:
+            self._watch.check_running()
+            control.check(version)
+
+        return self._planner.next_action(situation, check=check)
+
+    def _turn_ok(self, version: Version | None) -> None:
+        """Raise :exc:`PlanSuperseded` if the owner changed the request since ``version``, or ``Stopped`` if stopped."""
+        if self._control is not None and version is not None:
+            self._control.check(version)
+
+    def _bind_hands(self, version: Version | None) -> None:
+        """Tie the steps and questions of the hands to ``version`` of the request; ``None`` unties them (R05)."""
+        bind = getattr(self._hands, "begin_turn", None)
+        if bind is not None:
+            bind(None if self._control is None or version is None else lambda: self._turn_ok(version))
 
     def _notify_target(self, seen: Snapshot) -> None:
         if self._background and (target_fn := getattr(self._hands, "background_app_name", None)):
             self._on_target(str(target_fn(seen) or ""))
 
     def _run(self, goal: str, steps: list[Step], history: list[str]) -> Result:
-        seen = self._hands.observe(goal)
-        self._notify_target(seen)
+        """Run the planning attempts of one task with one :class:`RunState` (round 3, R11)."""
+        state = RunState(goal, steps, history, self._hands.observe(goal))
+        fresh = True
+        while True:
+            result = self._attempt(state, fresh=fresh)
+            fresh = False
+            settled = self._settled(state, result)
+            if settled is not None:
+                return settled
+
+    def _attempt(self, state: RunState, *, fresh: bool) -> Result:
+        """Try the task once from the screen as it is now: quick command, replay, direct answer, then planning."""
+        steps, history = state.steps, state.history
+        # Until the loop takes corrections, nothing can make a step out of date.
+        self._bind_hands(None)
+        if not fresh:
+            state.seen = self._hands.observe(state.goal)
+        self._notify_target(state.seen)
         acting = self._mode == "act"
+        # The counters of one attempt start afresh; the finished steps and what they said stay.
+        state.achieved.clear()
+        state.tried.clear()
+        state.opened.clear()
+        state.skipped.clear()
+        state.places.clear()
+        state.unknown_clicks.clear()
+        state.finished = 0.0
+        state.doubted = False
+        state.before_planning = 0
+        state.examples = ""
+        state.learner = None
+        state.way = None
         # Only a fresh request can be a quick command or a question; one that is under way goes on with the planner.
-        if not history and self._hidden is None and (quick := self._quickly(goal, seen, steps)):
-            return quick
+        if not history and self._hidden is None:
+            tried_quickly = len(steps)
+            if (quick := self._quickly(state)) is not None:
+                return quick
+            state.before_planning = len(steps) - tried_quickly
+            if state.before_planning:
+                # A quick command that failed is kept as a step; the planner starts from the screen it left.
+                state.seen = self._hands.observe(state.goal)
+                self._notify_target(state.seen)
+        if self._control is not None:
+            self._control.attach()
+            # A replay takes no turns of its own, so its steps belong to the request as it is now.
+            self._bind_hands(self._control.version)
+            state.version = self._control.version
         # Only a fresh request in the user's own words, carried out for real, is learnt from (CR18); one that goes on
         # from a preview has steps that were never recorded here.
-        learner = self._learner if acting and not history else None
-        way: Way | None = None
-        if learner is not None:
-            learner.begin(seen)
-            way = learner.way()
+        if acting and not history and self._learner is not None:
+            state.learner = self._learner
             self._learning = True
-        achieved: set[str] = set()
-        finished = 0.0
-        # Clicks whose effect is unknown, with the screen they were made on. Never sent again automatically: only after
-        # a look at a changed screen may the planner click there again (CR22). A replay obeys this too, and the
-        # planner that takes over from it knows its clicks (CR18).
-        unknown_clicks: set[tuple[int, tuple[str, str]]] = set()
-        if way is not None and learner is not None:
+            state.learner.begin(state.seen)
+            state.way = state.learner.way()
+        if state.way is not None and state.learner is not None:
             # The request was routed and carried out before, so it goes straight to the replay.
-            seen, finished, replayed = self._replay(learner, way, goal, seen, steps, history, achieved, unknown_clicks)
+            state.seen, state.finished, replayed = self._replay(state)
             if replayed is not None:
                 return replayed
         # In Preview and Guide a question such as "where do I turn on dark mode?" is meant to be shown, not answered.
-        elif acting and not history and (direct := self._without_planning(goal, seen, steps)):
-            self._learning = False
-            return direct
-        examples = learner.examples() if learner is not None else ""
-        tried: Counter[tuple[int, str]] = Counter()
-        doubted = False
-        places: list[int] = []
+        elif acting and not history:
+            try:
+                direct = self._without_planning(state)
+            except PlanSuperseded:
+                direct = None
+            if direct is not None:
+                self._learning = False
+                return direct
+        if state.learner is not None:
+            state.examples = state.learner.examples()
         while len(steps) < MAX_STEPS:
             self._watch.check_running()
-            situation = self._situation(goal, history, seen, finished >= FINISHED_MIN, examples)
+            if self._control is not None:
+                # A paused task waits here, between steps, until the owner says how to go on (round 3, R03).
+                if (turn := self._next_turn(self._control, state)) is None:
+                    continue
+                _version, changes = turn
+                for change in changes:
+                    state.goal = self._apply_change(change, history)
+                    state.learner, state.examples, state.doubted, state.finished = None, "", False, 0.0
+                if changes:
+                    state.seen = self._hands.observe(state.goal)
+                    self._notify_target(state.seen)
+            goal = state.goal
+            situation = self._situation(goal, history, state.seen, state.finished >= FINISHED_MIN, state.examples)
             started = time.perf_counter()
-            call = self._planner.next_action(situation)
+            try:
+                if not steps and not history and self._hidden is None and (site := first_site(goal)) is not None:
+                    # A site the request names is opened before planning; a planner can otherwise search for it on
+                    # screen and then keep repeating that search instead of using the result (live report).
+                    call = Call("open_url", {"url": site})
+                else:
+                    call = self._plan(situation, state.version)
+                self._turn_ok(state.version)
+            except PlanSuperseded:
+                # The owner changed the request while this was being planned; nothing failed, plan again.
+                continue
             plan_ms = (time.perf_counter() - started) * 1000
-            if call.tool == "done" and acting and steps and not doubted and finished < UNFINISHED_MAX:
+            if (
+                call.tool == "done"
+                and acting
+                and len(steps) > state.before_planning
+                and not state.doubted
+                and state.finished < UNFINISHED_MAX
+            ):
                 # Ask once for a second look; if the planner insists, it is probably right.
-                doubted = True
+                state.doubted = True
                 history.append("done -> NOT ACCEPTED: a part of the goal still seems to be missing")
-                finished = 1.0
+                state.finished = 1.0
                 continue
             if call.tool in FINAL_TOOLS:
-                return self._finish(call, steps)
-            name = describe_call(call, seen)
-            signature = seen.signature()
-            tried[signature, str(call)] += 1
-            if tried[signature, str(call)] > 2 and self._mode == "preview":
+                if (
+                    acting
+                    and call.tool == "ask"
+                    and self._search_left > 0
+                    and (question := str(call.args.get("question", ""))) not in self._researched
+                ):
+                    # Look the question up before bringing it to the person; the answer is untrusted text.
+                    self._researched.add(question)
+                    self._search_left -= 1
+                    call = Call("search_web", {"query": question[:400], "how": "quick"})
+                else:
+                    return self._finish(call, steps)
+            name = describe_call(call, state.seen)
+            signature = state.seen.signature()
+            state.tried[signature, str(call)] += 1
+            if call.tool == "open_url":
+                # A new tab makes every try look like a new screen, so the same page counts across screens too.
+                page = str(call.args["url"]).rstrip("/").casefold()
+                state.opened[page] += 1
+                if state.opened[page] > 2:
+                    return Result(
+                        "fail",
+                        f"I already opened {page[:60]} twice and a third try would only do the same, so I stopped.",
+                        steps,
+                    )
+            if state.tried[signature, str(call)] > 2 and self._mode == "preview":
                 # A preview never changes the screen; choosing the same step again means nothing more is to come.
                 return self._finish(Call("done", {"message": ""}), steps)
-            if tried[signature, str(call)] > 2:
+            if state.tried[signature, str(call)] > 2:
                 return Result("fail", f"I got stuck: {name} does not help. What should I do instead?", steps)
-            self._on_plan(self._telling(call, seen, len(steps) + 1))
-            ocr_pw_hwnd = getattr(self._hands, "ocr_password_hwnd", None)
-            started = time.perf_counter()
-            if acting and name in achieved:
-                outcome = Outcome("ok", "already done before; if nothing else is missing, use done")
-            elif tried[signature, str(call)] == 2 and self._mode == "preview":
-                outcome = Outcome("ok", ALREADY_SHOWN)
-            elif tried[signature, str(call)] == 2 and steps[-1].outcome.status == "unverified":
-                outcome = Outcome(
-                    "unverified", "already done once; repeating it adds nothing. If nothing else is missing, use done"
+            self._on_plan(self._telling(call, state.seen, len(steps) + 1))
+            try:
+                self._turn_ok(state.version)
+            except PlanSuperseded:
+                continue
+            # A decision made here without touching the desktop; None means that the hands carry the call out.
+            decided: Outcome | None = None
+            if acting and name in state.achieved:
+                state.skipped[name] += 1
+                if state.skipped[name] >= 2:
+                    # A new tab makes every try look like a new screen: repeating an achieved step is still repeating.
+                    return Result(
+                        "fail", f"{name} is already done and repeating it changes nothing, so I stopped.", steps
+                    )
+                decided = Outcome(
+                    "ok",
+                    "already done before; if nothing else is missing, use done",
+                    effect=EffectStatus.NOT_DISPATCHED,
                 )
-            elif tried[signature, str(call)] == 2 and self._mode != "guide":
+            elif state.tried[signature, str(call)] == 2 and self._mode == "preview":
+                decided = Outcome("ok", ALREADY_SHOWN, effect=EffectStatus.NOT_DISPATCHED)
+            elif state.tried[signature, str(call)] == 2 and steps[-1].outcome.status == "unverified":
+                decided = Outcome(
+                    "unverified",
+                    "already done once; repeating it adds nothing. If nothing else is missing, use done",
+                    effect=EffectStatus.NOT_DISPATCHED,
+                )
+            elif state.tried[signature, str(call)] == 2 and self._mode != "guide":
                 # In Guide the person may simply have missed it, or said "I'm stuck": pointing again is the help.
-                outcome = Outcome("failed", "this was already tried on this screen and did not help")
-            elif call.tool in CLICKS and (signature, _clicked_where(call)) in unknown_clicks:
-                outcome = Outcome(
+                decided = Outcome(
+                    "failed",
+                    "this was already tried on this screen and did not help",
+                    effect=EffectStatus.NOT_DISPATCHED,
+                )
+            elif call.tool in CLICKS and (signature, _clicked_where(call)) in state.unknown_clicks:
+                decided = Outcome(
                     "unverified",
                     "the last click there may have worked even though the app did not show it; it is not sent again. "
                     "Look at what changed, or use done",
+                    effect=EffectStatus.NOT_DISPATCHED,
                 )
+            step = self._execute_one(state, call, plan_ms=plan_ms, outcome=decided, announce=False)
+            if result := self._record_outcome(state, step, dispatched=decided is None):
+                return result
+            if result := self._observe_after(state, step, check_goal=True):
+                return result
+        return Result("fail", f"I stopped after {MAX_STEPS} steps without finishing.", steps)
+
+    def _execute_one(
+        self,
+        state: RunState,
+        call: Call,
+        *,
+        plan_ms: float = 0.0,
+        replayed: bool = False,
+        outcome: Outcome | None = None,
+        announce: bool = True,
+    ) -> Step:
+        """Execute exactly one checked proposal and return its execution record (round 3, R11).
+
+        ``outcome`` is a decision made without touching the desktop ("already done before", "not sent again"); when it
+        is ``None`` the hands carry ``call`` out. A replayed step runs inside :meth:`Learner.replaying`, so a strict
+        question stops it instead of being asked. ``announce`` is false when the caller has already told the interface
+        what is about to happen.
+        """
+        if announce:
+            self._watch.check_running()
+            self._turn_ok(state.version)
+            self._on_plan(self._telling(call, state.seen, len(state.steps) + 1))
+            self._turn_ok(state.version)
+        ocr_pw_hwnd = getattr(self._hands, "ocr_password_hwnd", None)
+        started = time.perf_counter()
+        dispatched = outcome is None
+        if outcome is None:
+            learner = state.learner if replayed else None
+            if learner is not None:
+                with learner.replaying():
+                    outcome = self._act(call, state.seen, state.goal)
             else:
-                outcome = self._act(call, seen, goal)
-                if learner is not None:
-                    learner.saw(call, seen, outcome, interrupted=self._interrupted)
-                if call.tool in CLICKS and outcome.status == "unverified":
-                    unknown_clicks.add((signature, _clicked_where(call)))
-                if getattr(self._hands, "newly_learned_fg", False):
-                    # Just learned this control needs the foreground; allow one immediate foreground retry.
-                    tried[signature, str(call)] = 0
-            total_act_ms = (time.perf_counter() - started) * 1000
-            react_ms = min(total_act_ms, float(getattr(self._hands, "last_react_ms", 0.0)))
-            act_ms = max(0.0, total_act_ms - react_ms)
-            step = Step(
-                len(steps) + 1,
-                call,
-                outcome,
-                plan_ms,
-                act_ms,
-                target_of(call, seen),
-                self._mode,
-                hear_ms=self._hear_ms if not steps else 0.0,
-                react_ms=react_ms,
-                password=_is_password_target(call, seen, ocr_pw_hwnd),
-                background=bool(getattr(self._hands, "last_step_background", False)),
-                took_foreground=bool(getattr(self._hands, "last_took_foreground", False)),
-            )
-            steps.append(step)
-            history.append(f"{name} -> {outcome}")
-            if outcome.limit:
-                self._on_step(step)
-                return Result("fail", f"{outcome.limit}.", steps)
-            if sum(s.outcome.status == "declined" for s in steps) == MAX_DECLINED:
-                self._on_step(step)
-                return Result("fail", "Okay, I left it.", steps)
-            if len(steps) >= MAX_REFUSED and all(s.outcome.refused for s in steps[-MAX_REFUSED:]):
-                self._on_step(step)
-                return Result("fail", "I keep being refused; I stopped.", steps)
-            if acting and outcome.status == "ok" and call.tool in LASTING:
-                achieved.add(name)
-            check_started = time.perf_counter()
-            observed = False
-            try:
-                seen = self._hands.observe(goal)
-                self._notify_target(seen)
-                observed = True
+                outcome = self._act(call, state.seen, state.goal)
+        return self._make_step(
+            call,
+            state.seen,
+            outcome,
+            number=len(state.steps) + 1,
+            plan_ms=plan_ms,
+            total_act_ms=(time.perf_counter() - started) * 1000,
+            ocr_pw_hwnd=ocr_pw_hwnd,
+            replayed=replayed,
+            dispatched=dispatched,
+        )
+
+    def _record_outcome(
+        self, state: RunState, step: Step, *, replayed: bool = False, dispatched: bool = True
+    ) -> Result | None:
+        """Record an attempted operation and apply the task-level stopping rules (round 3, R11).
+
+        Returns the result that ends the task, or ``None`` to look at the screen and go on. ``replayed`` is a step of
+        a kept way, whose failures are handed back to the planner by :meth:`_replay`; ``dispatched`` is false for an
+        outcome made without touching the desktop.
+        """
+        state.steps.append(step)
+        outcome = step.outcome
+        call = step.call
+        description = describe_call(call, state.seen)
+        state.history.append(f"{description} -> {outcome}")
+        learner, way, number = state.learner, state.way, len(state.steps)
+        if self._interrupted and outcome.effect is EffectStatus.NOT_DISPATCHED:
+            # The owner's takeover ended the step before anything was sent, so the same call may be tried again
+            # once the task goes on (round 3, R12).
+            key = (state.seen.signature(), str(call))
+            state.tried[key] = max(0, state.tried[key] - 1)
+        if outcome.requires_review:
+            # The effect of this step is unknown: stop before anything can be built on it (round 3, R09).
+            self._learning = self._verified = False
+            if replayed and learner is not None and way is not None:
+                learner.handed_over(way, number, "the effect of the last step is not known")
+            return self._review_stop(step, state.steps)
+        if dispatched:
+            if learner is not None:
+                learner.saw(call, state.seen, outcome, interrupted=self._interrupted)
+            if call.tool in CLICKS and outcome.status == "unverified":
+                state.unknown_clicks.add((state.seen.signature(), _clicked_where(call)))
+            if not replayed and getattr(self._hands, "newly_learned_fg", False):
+                # Just learned this control needs the foreground; allow one immediate foreground retry.
+                state.tried[state.seen.signature(), str(call)] = 0
+        if outcome.limit:
+            if replayed and learner is not None and way is not None:
+                # The scope, not the way, stopped it; "forget how you did that" must still reach the way.
+                learner.handed_over(way, number, "outside the scope")
+            self._on_step(step)
+            return Result("fail", f"{outcome.limit}.", state.steps)
+        if replayed:
+            if outcome.status == "ok" and call.tool in LASTING:
+                state.achieved.add(description)
+            return None
+        state.declined = sum(s.outcome.status == "declined" for s in state.steps)
+        refused = len(state.steps) >= MAX_REFUSED and all(s.outcome.refused for s in state.steps[-MAX_REFUSED:])
+        state.refused_in_row = len(state.steps) if refused else 0
+        if state.declined >= MAX_DECLINED:
+            self._on_step(step)
+            return Result("fail", _left(outcome), state.steps)
+        if state.refused_in_row:
+            self._on_step(step)
+            return Result("fail", "I keep being refused; I stopped.", state.steps)
+        if self._mode == "act" and outcome.status == "ok" and call.tool in LASTING:
+            state.achieved.add(description)
+        return None
+
+    def _observe_after(self, state: RunState, step: Step, *, check_goal: bool) -> Result | None:
+        """Observe the screen after one operation, finishing its timing and audit record once (round 3, R11).
+
+        With ``check_goal`` the finish check runs and the screens are watched for going back and forth (planning);
+        a replayed step looks at the screen only. Returns the result that ends the task, or ``None`` to go on.
+        """
+        started = time.perf_counter()
+        observed = False
+        try:
+            state.seen = self._hands.observe(state.goal)
+            self._notify_target(state.seen)
+            observed = True
+            if check_goal:
                 # A preview leaves the screen as it was, so it cannot show progress; in Guide the planner sees the
                 # person's progress itself, and the next pointer must not wait for a second model.
-                finished = (
-                    self._finished(goal, history, seen) if acting and outcome.status in {"ok", "unverified"} else 0.5
+                acting = self._mode == "act"
+                state.finished = (
+                    self._finished(state.goal, state.history, state.seen)
+                    if acting and step.outcome.status in {"ok", "unverified"}
+                    else 0.5
                 )
                 # Only a real check counts; the planner insisting on done (``doubted``) is not one.
-                self._verified = finished >= FINISHED_MIN
-            finally:
-                step.check_ms = (time.perf_counter() - check_started) * 1000
-                if observed:
-                    self._capture_picture(step, seen)
-                self._on_step(step)
-            places.append(seen.signature())
-            if _going_in_circles(places):
-                return Result("fail", "I am going back and forth without getting further, so I stopped.", steps)
-        return Result("fail", f"I stopped after {MAX_STEPS} steps without finishing.", steps)
+                self._verified = state.finished >= FINISHED_MIN
+        finally:
+            step.check_ms = (time.perf_counter() - started) * 1000
+            if observed:
+                self._capture_picture(step, state.seen)
+            self._on_step(step)
+        if check_goal:
+            state.places.append(state.seen.signature())
+            if _going_in_circles(state.places):
+                return Result("fail", "I am going back and forth without getting further, so I stopped.", state.steps)
+        return None
+
+    @property
+    def timings(self) -> Timings:
+        """This agent record of measurements, created on first use for tests that build it directly (R15)."""
+        own = getattr(self, "_timings", None)
+        if own is None:
+            own = Timings()
+            self._timings = own
+        return own
 
     def _finished(self, goal: str, history: list[str], seen: Snapshot) -> float:
         """Ask the decision model whether the goal is reached; 0.5 means no opinion."""
@@ -453,144 +844,193 @@ class Agent:
             return 0.5
         try:
             window_lines, element_lines, _choices = self._shown(seen)
-            return self._decider.finished(goal, history[-HISTORY:], window_lines[:8], element_lines)
+            with self.timings.measure("goal_check"):
+                return self._decider.finished(
+                    goal, history[-HISTORY:], self._checked_lines(seen, window_lines), element_lines
+                )
         except DeciderError as exc:
             log.warning("no opinion on progress: %s", exc)
             return 0.5
 
+    def _checked_lines(self, seen: Snapshot, lines: list[str]) -> list[str]:
+        """Pick at most 8 window lines for the finish check, round-robin over the screens so none of them is missed.
+
+        A check that only saw one screen went on repeating a step that had already happened on another (live report).
+        """
+        if len(lines) <= 8:
+            return lines
+        by_screen: dict[str, list[str]] = {}
+        for window, line in zip(seen.windows, lines, strict=False):
+            monitor = seen.layout.monitor_of(window.rect)
+            by_screen.setdefault(monitor.device if monitor else "", []).append(line)
+        picked: list[str] = []
+        rows = list(by_screen.values())
+        while len(picked) < 8 and any(rows):
+            for row in rows:
+                if row and len(picked) < 8:
+                    picked.append(row.pop(0))
+        return picked
+
+    def _review_stop(self, step: Step, steps: list[Step]) -> Result:
+        """End the task because the effect of ``step`` is unknown: nothing may build on it until the owner checks.
+
+        The step itself is kept and told; a wrong "it failed" is never claimed (round 3, R09).
+        """
+        self._learning = self._verified = False
+        self._on_step(step)
+        if self._on_review is not None:
+            self._on_review(step.outcome.text)
+        return review_result(steps)
+
     def _act(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Carry out one call, classifying an interruption by what the owner actually did (round 3, R12).
+
+        Incidental movement (nothing typed or clicked in the target, the same window in front, under four seconds)
+        only waits for quiet and looks again. A real takeover (input in the target, a changed foreground, four seconds
+        or more, or incomplete facts) pauses the task and waits for the owner's "continue". When the prior effect is
+        unknown the outcome is ``UNKNOWN``, so the review stop runs instead: "continue" alone could build on something
+        that never happened.
+        """
         self._interrupted = False
+        started = time.perf_counter()
         try:
             return self._hands.perform(call, seen, goal)
         except Interrupted:
             self._interrupted = True
-            # The user took over. Wait until they pause, then plan again from what is on the screen now.
-            self._watch.wait_idle(RESUME_AFTER_S)
+            classify_input = getattr(self._hands, "interruption", None)
+            event = (
+                classify_input(seen, started)
+                if classify_input is not None
+                else takeover.Interruption(evidence_complete=False)
+            )
+            response = takeover.classify(event)
+            if response is takeover.Response.REVIEW:
+                # Nothing goes on until the owner has checked the screen; the effect is not ours to claim (R09).
+                return Outcome(
+                    "unverified",
+                    "you took over and it is not known whether the step took effect; check the screen",
+                    effect=EffectStatus.UNKNOWN,
+                )
+            if response is takeover.Response.CONTINUE:
+                control = self._control
+                if control is None:
+                    # No inbox to pause for the owner's answer: the owner has the machine, so this task ends here.
+                    raise Stopped("the owner took over") from None
+                pause = control.pause("You took over")
+                self._on_pause(pause)
+                control.wait_runnable(self._watch.check_running)
+            else:
+                # Incidental movement while waiting: let the hands rest, then plan again from the screen as it is now.
+                self._watch.wait_idle(RESUME_AFTER_S)
             if hasattr(self._hands, "reset_bg_since"):
                 self._hands.reset_bg_since()
-            return Outcome("unverified", "interrupted by the user; check the current state before going on")
+            # Nothing was sent to the app: the owner's own action is what is on the screen now, and a click that may
+            # have landed is never sent again (round 3, R09).
+            return Outcome(
+                "failed",
+                "the user intervened before the operation; observe again",
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
+        except PlanSuperseded:
+            # The owner changed the request before this step, or while its question was open: that is no "no" to it.
+            return Outcome(
+                "failed",
+                "the owner changed the request, so this step was not finished",
+                effect=EffectStatus.NOT_DISPATCHED,
+            )
 
-    def _replay(
-        self,
-        learner: Learner,
-        way: Way,
-        goal: str,
-        seen: Snapshot,
-        steps: list[Step],
-        history: list[str],
-        achieved: set[str],
-        unknown_clicks: set[tuple[int, tuple[str, str]]],
-    ) -> tuple[Snapshot, float, Result | None]:
-        """Repeat ``way`` step by step without the planner (CR18).
+    def _replay(self, state: RunState) -> tuple[Snapshot, float, Result | None]:
+        """Repeat ``state.way`` step by step without the planner (CR18).
 
         Every step goes through the hands as usual, so the policy judges it; a step that would need a strict question
         is not sent at all. At the first control that is missing, or a step that does not work, the planner takes over
-        from there, told in ``history`` what was done. So it does for a text to be chosen now (a slot), and before a
-        click on a spot whose last click had an unknown effect on the same screen (CR22), which ``unknown_clicks``
-        collects. The finish check runs after the last step.
+        from there, told in the history what was done (CR18, round 3, R11).
 
         Returns:
             The screen now, the finish check's opinion, and the result if the request ended here.
         """
+        learner, way = state.learner, state.way
+        assert learner is not None and way is not None  # noqa: S101 - only called with a kept way
         for number, stored in enumerate(way.steps, 1):
             self._watch.check_running()
+            seen = state.seen
+            if len(state.steps) >= MAX_STEPS:
+                # A stored way obeys the same step budget as planning; the planner loop ends the task from here.
+                self._hand_over(learner, way, number, "the step budget is used up", state.history, missed=False)
+                return state.seen, 0.0, None
+            if self._control is not None and self._control.has_changes():
+                self._hand_over(learner, way, number, "the user changed the request", state.history, missed=False)
+                return state.seen, 0.0, None
             call = refind(stored, seen)
             if call is None and awaits_text(stored, seen):
                 # The field is there; only the words were not the user's, so the planner chooses them now.
                 where = f'{stored.type} "{clean(stored.name, 48)}"'
                 self._hand_over(
-                    learner, way, number, f"the text to write in {where} is to be chosen now", history, missed=False
+                    learner,
+                    way,
+                    number,
+                    f"the text to write in {where} is to be chosen now",
+                    state.history,
+                    missed=False,
                 )
-                return seen, 0.0, None
+                return state.seen, 0.0, None
             if call is None:
-                self._hand_over(learner, way, number, f"{stored.describe()} is not on the screen any more", history)
-                return seen, 0.0, None
+                self._hand_over(
+                    learner, way, number, f"{stored.describe()} is not on the screen any more", state.history
+                )
+                return state.seen, 0.0, None
             signature = seen.signature()
-            if call.tool in CLICKS and (signature, _clicked_where(call)) in unknown_clicks:
+            if call.tool in CLICKS and (signature, _clicked_where(call)) in state.unknown_clicks:
                 self._hand_over(
                     learner,
                     way,
                     number,
                     "the last click there may have worked even though the app did not show it, so it is not sent again",
-                    history,
+                    state.history,
                     missed=False,
                 )
-                return seen, 0.0, None
-            name = describe_call(call, seen)
-            self._on_plan(progress(call, seen))
-            ocr_pw_hwnd = getattr(self._hands, "ocr_password_hwnd", None)
-            started = time.perf_counter()
+                return state.seen, 0.0, None
             try:
-                with learner.replaying():
-                    outcome = self._act(call, seen, goal)
+                step = self._execute_one(state, call, replayed=True)
             except NeedsStrictQuestionError:
                 # Nothing was sent and nothing was shown; the planner chooses this step live, and then it is asked.
-                self._hand_over(learner, way, number, "it needs the user's answer to a question", history)
-                return seen, 0.0, None
-            total_act_ms = (time.perf_counter() - started) * 1000
-            react_ms = min(total_act_ms, float(getattr(self._hands, "last_react_ms", 0.0)))
-            step = Step(
-                len(steps) + 1,
-                call,
-                outcome,
-                0.0,
-                max(0.0, total_act_ms - react_ms),
-                target_of(call, seen),
-                self._mode,
-                hear_ms=self._hear_ms if not steps else 0.0,
-                react_ms=react_ms,
-                password=_is_password_target(call, seen, ocr_pw_hwnd),
-                background=bool(getattr(self._hands, "last_step_background", False)),
-                took_foreground=bool(getattr(self._hands, "last_took_foreground", False)),
-                replayed=True,
-            )
-            steps.append(step)
-            history.append(f"{name} -> {outcome}")
+                self._hand_over(learner, way, number, "it needs the user's answer to a question", state.history)
+                return state.seen, 0.0, None
+            except PlanSuperseded:
+                self._hand_over(learner, way, number, "the user changed the request", state.history, missed=False)
+                return state.seen, 0.0, None
+            if result := self._record_outcome(state, step, replayed=True):
+                return state.seen, 0.0, result
             interrupted = self._interrupted
-            learner.saw(call, seen, outcome, interrupted=interrupted)
-            if call.tool in CLICKS and outcome.status == "unverified":
-                unknown_clicks.add((signature, _clicked_where(call)))
-            if outcome.limit:
-                # The scope, not the way, stopped it; "forget how you did that" must still reach the way.
-                learner.handed_over(way, number, "outside the scope")
-                self._on_step(step)
-                return seen, 0.0, Result("fail", f"{outcome.limit}.", steps)
-            if outcome.status == "ok" and call.tool in LASTING:
-                achieved.add(name)
-            check_started = time.perf_counter()
-            observed = False
-            try:
-                seen = self._hands.observe(goal)
-                self._notify_target(seen)
-                observed = True
-            finally:
-                step.check_ms = (time.perf_counter() - check_started) * 1000
-                if observed:
-                    self._capture_picture(step, seen)
-                self._on_step(step)
+            if result := self._observe_after(state, step, check_goal=False):
+                return state.seen, 0.0, result
             if interrupted:
                 # The person's own steps are not the way's fault, so the way is not counted as missed.
-                self._hand_over(learner, way, number, "the user took over", history, missed=False)
-                return seen, 0.0, None
-            if outcome.status not in {"ok", "unverified"}:
-                self._hand_over(learner, way, number, "it did not work this time", history)
-                return seen, 0.0, None
-        finished = self._finished(goal, history, seen)
+                self._hand_over(learner, way, number, "the user took over", state.history, missed=False)
+                return state.seen, 0.0, None
+            if step.outcome.status not in {"ok", "unverified"}:
+                changed = self._control is not None and self._control.has_changes()
+                why = "the user changed the request" if changed else "it did not work this time"
+                self._hand_over(learner, way, number, why, state.history, missed=not changed)
+                return state.seen, 0.0, None
+        finished = self._finished(state.goal, state.history, state.seen)
         self._verified = finished >= FINISHED_MIN
         if self._verified:
             learner.replayed(way)
-            notes = [s.outcome.note for s in steps if s.outcome.note]
-            return seen, finished, Result("done", " ".join([REPLAYED, *notes]), steps)
+            notes = [s.outcome.note for s in state.steps if s.outcome.note]
+            return state.seen, finished, Result("done", " ".join([REPLAYED, *notes]), state.steps)
         if finished < UNFINISHED_MAX:
             learner.check_failed(way)
-            history.append(
+            state.history.append(
                 "(the way that worked before was repeated but did not reach the goal this time; "
                 "look at the screen and go on)"
             )
         else:
             learner.missed(way, len(way.steps), "the finish check was not sure")
-            history.append("(the way that worked before was repeated; check whether the goal is reached, or go on)")
-        return seen, finished, None
+            state.history.append(
+                "(the way that worked before was repeated; check whether the goal is reached, or go on)"
+            )
+        return state.seen, finished, None
 
     @staticmethod
     def _hand_over(
@@ -631,6 +1071,10 @@ class Agent:
         note = {"preview": PREVIEW_NOTE, "guide": GUIDE_NOTE}.get(
             self._mode, bg.BACKGROUND_NOTE if self._background else ""
         )
+        # The planner is told the owner's restrictions in fixed words, so it does not plan what would be refused (R02).
+        constraints = getattr(self._hands, "constraints", None)
+        if isinstance(constraints, limits.Constraints) and (rules := constraints.prompt()):
+            note = "\n".join(part for part in (note, "Owner restrictions:", rules) if part)
         excluded = frozenset({"hold", "repeat"}) if self._hidden is not None else frozenset()
         return Situation(
             goal,
@@ -646,6 +1090,7 @@ class Agent:
             note,
             examples,
             excluded,
+            app_notes=self._app_notes(seen.active.exe) if seen.active else "",
         )
 
     def _shown(self, seen: Snapshot) -> tuple[list[str], list[str], Choices]:
@@ -687,58 +1132,51 @@ class Agent:
         if image is not None:
             step.picture = self._on_picture(step.number, image)
 
-    def _quickly(self, goal: str, seen: Snapshot, steps: list[Step]) -> Result | None:
+    def _quickly(self, state: RunState) -> Result | None:
         """Carry out a plain everyday command at once; ``None`` means that it is none, or that it did not work."""
-        found = quick_call(goal, seen, self._hands.is_app, self._recent)
+        found = quick_call(state.goal, state.seen, self._hands.is_app, self._recent)
         if found is None:
             return None
         call, message, plan_if_failed = found
         if call.tool in FINAL_TOOLS:
-            return self._finish(call, steps)
-        self._on_plan(self._telling(call, seen, 1))
-        ocr_pw_hwnd = getattr(self._hands, "ocr_password_hwnd", None)
-        started = time.perf_counter()
-        outcome = self._act(call, seen, goal)
-        total_act_ms = (time.perf_counter() - started) * 1000
-        react_ms = min(total_act_ms, float(getattr(self._hands, "last_react_ms", 0.0)))
-        act_ms = max(0.0, total_act_ms - react_ms)
-        step = Step(
-            1,
-            call,
-            outcome,
-            0.0,
-            act_ms,
-            target_of(call, seen),
-            self._mode,
-            hear_ms=self._hear_ms,
-            react_ms=react_ms,
-            password=_is_password_target(call, seen, ocr_pw_hwnd),
-            background=bool(getattr(self._hands, "last_step_background", False)),
-            took_foreground=bool(getattr(self._hands, "last_took_foreground", False)),
-        )
+            return self._finish(call, state.steps)
+        steps = state.steps
+        step = self._execute_one(state, call)
         if getattr(self._hands, "history_pictures_on", False):
             check_started = time.perf_counter()
-            after = self._hands.observe(goal)
+            after = self._hands.observe(state.goal)
             step.check_ms = (time.perf_counter() - check_started) * 1000
             self._capture_picture(step, after)
+        outcome = step.outcome
+        if outcome.requires_review:
+            # The effect of this step is unknown: stop before anything can be built on it (round 3, R09).
+            return self._review_stop(step, steps)
         self._on_step(step)
         if outcome.limit:
             # Another way would only run into the same limit, which only the user can lift.
             steps.append(step)
             return Result("fail", f"{outcome.limit}.", steps)
         if outcome.status == "failed" and plan_if_failed:
-            # The planner sees the whole screen and may know another way, so it starts afresh.
+            # The planner sees the whole screen and may know another way, so it starts afresh; the attempt stays in
+            # the task's steps, as the audit and the history already showed it.
+            steps.append(step)
             return None
-        if outcome.status in {"ok", "unverified"} and call.tool in REPEATABLE and self._mode == "act":
+        if (
+            outcome.status in {"ok", "unverified"}
+            and call.tool in REPEATABLE
+            and self._mode == "act"
+            and (not outcome.requires_review)
+        ):
             # "Again" must never carry out for real what a preview or a pointer only showed.
             self._recent.did(call)
         steps.append(step)
         return self._finish(Call("done", {"message": message}), steps)
 
-    def _without_planning(self, goal: str, seen: Snapshot, steps: list[Step]) -> Result | None:
+    def _without_planning(self, state: RunState) -> Result | None:
         """Answer questions that need no action on the computer; ``None`` means plan normally."""
         if self._decider is None:
             return None
+        seen, goal = state.seen, state.goal
         try:
             shown = [w for w in seen.windows if self._hidden is None or not self._hidden(w)]
             route: Choice = self._decider.route(goal, [clean(w.title) for w in shown[:8]])
@@ -747,23 +1185,14 @@ class Agent:
             return None
         log.info("route %s %.2f", route.option, route.probability)
         if route.option == "answer" and route.probability >= ANSWER_MIN:
-            return Result("done", self._planner.answer(goal), steps)
+            return Result("done", self._planner.answer(goal), state.steps)
         if route.option == "look" and route.probability >= LOOK_MIN:
             call = Call("look", {"question": goal})
-            started = time.perf_counter()
-            outcome = self._hands.perform(call, seen, goal)
-            step = Step(
-                1,
-                call,
-                outcome,
-                0.0,
-                (time.perf_counter() - started) * 1000,
-                hear_ms=self._hear_ms,
-            )
-            steps.append(step)
+            step = self._execute_one(state, call)
+            state.steps.append(step)
             self._on_step(step)
-            if outcome.status == "ok":
-                return Result("done", outcome.text.strip('"'), steps)
+            if step.outcome.status == "ok":
+                return Result("done", step.outcome.text.strip('"'), state.steps)
         return None
 
     @staticmethod
@@ -781,12 +1210,17 @@ class Agent:
             # The answer came from looking; whatever was tried before no longer matters.
             return Result("done", message, steps)
         if last is not None and last.outcome.status == "declined":
-            return Result("fail", "Okay, I left it.", steps)
+            return Result("fail", _left(last.outcome), steps)
         if last is not None and last.outcome.status == "failed":
             return Result("fail", f"The last step did not work: {last.outcome.text}.", steps)
         if last is not None and last.outcome.status == "unverified":
             return Result("done", f"{message.rstrip('. ')}. I could not check the last step.", steps)
         return Result("done", message, steps)
+
+
+def _left(outcome: Outcome) -> str:
+    """Say why a task ends after a declined step: the user said no, or did not answer."""
+    return UNANSWERED if outcome.text == NO_ANSWER else "Okay, I left it."
 
 
 def choices_for(seen: Snapshot, *, background: bool = False) -> Choices:

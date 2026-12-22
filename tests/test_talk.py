@@ -17,20 +17,25 @@ from openskydive import theme
 from openskydive.chat import ChatError, chat
 from openskydive.hud import Bar
 from openskydive.panels import ChatWindow, PauseDialog
-from openskydive.talk import MAX_MESSAGE_CHARS, SYSTEM, Conversation, Stopped
+from openskydive.talk import CONTINUE_PROMPT, MAX_CONTINUATIONS, MAX_MESSAGE_CHARS, SYSTEM, Conversation, Stopped
 
 
-def stream(*pieces: str) -> bytes:
-    """Return the server-sent events of a reply made of ``pieces``."""
+def stream(*pieces: str, finish_reason: str | None = None) -> bytes:
+    """Return the server-sent events of a reply made of ``pieces``, optionally ending with a ``finish_reason``."""
     events = [{"choices": [{"delta": {"content": piece}}]} for piece in pieces]
+    if finish_reason is not None:
+        events.append({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
     lines = [f"data: {json.dumps(event)}\n\n" for event in events]
     return ("".join(lines) + "data: [DONE]\n\n").encode()
 
 
 class Strata:
-    """A pretend brain server that answers each request with the next reply and keeps the requests."""
+    """A pretend brain server that answers each request with the next reply and keeps the requests.
 
-    def __init__(self, *replies: tuple[str, ...] | int) -> None:
+    A reply is a tuple of pieces, an HTTP status to fail with, or a dict with ``pieces`` and a ``finish`` reason.
+    """
+
+    def __init__(self, *replies: tuple[str, ...] | int | dict) -> None:
         self.replies = list(replies)
         self.requests: list[dict] = []
 
@@ -39,7 +44,11 @@ class Strata:
         reply = self.replies.pop(0)
         if isinstance(reply, int):
             return httpx.Response(reply)
-        return httpx.Response(200, content=stream(*reply), headers={"content-type": "text/event-stream"})
+        if isinstance(reply, dict):
+            content = stream(*reply["pieces"], finish_reason=reply.get("finish"))
+        else:
+            content = stream(*reply)
+        return httpx.Response(200, content=content, headers={"content-type": "text/event-stream"})
 
     def client(self) -> httpx.Client:
         return httpx.Client(base_url="http://127.0.0.1:8080", transport=httpx.MockTransport(self))
@@ -133,6 +142,83 @@ def test_chat_passes_each_piece_on_as_it_arrives() -> None:
         == "ab"
     )
     assert seen == ["a", "b"]
+
+
+# --- long answers (CR35) ---------------------------------------------------------------------------------------------
+
+
+def test_chat_hands_the_finish_reason_to_the_caller() -> None:
+    seen: list[str] = []
+    assert chat(Strata({"pieces": ("a",), "finish": "length"}).client(), {"messages": []}, on_finish=seen.append) == "a"
+    assert seen == ["length"]
+
+
+def test_a_cut_off_answer_is_continued_where_it_stopped() -> None:
+    server = Strata(
+        {"pieces": ("The first half ", "of the answer."), "finish": "length"},
+        {"pieces": (" The second half.",), "finish": "stop"},
+    )
+    talk = Conversation(server.client())
+    pieces: list[str] = []
+    reply = talk.send("explain", pieces.append, threading.Event())
+    assert reply == "The first half of the answer. The second half."
+    assert pieces == ["The first half ", "of the answer.", " The second half."]
+    first, second = server.requests
+    assert first["messages"] == [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "explain"},
+    ]
+    assert second["messages"] == [
+        {"role": "system", "content": SYSTEM},
+        {"role": "user", "content": "explain"},
+        {"role": "assistant", "content": "The first half of the answer."},
+        {"role": "user", "content": CONTINUE_PROMPT},
+    ]
+    assert talk.turns == (
+        {"role": "user", "content": "explain"},
+        {"role": "assistant", "content": "The first half of the answer. The second half."},
+    )
+
+
+def test_a_complete_answer_is_not_continued() -> None:
+    server = Strata({"pieces": ("Short.",), "finish": "stop"}, ("unused",))
+    talk = Conversation(server.client())
+    assert talk.send("hi", lambda _p: None, threading.Event()) == "Short."
+    assert len(server.requests) == 1
+
+
+def test_a_model_that_never_stops_is_continued_a_bounded_number_of_times() -> None:
+    server = Strata(*({"pieces": ("more ",), "finish": "length"} for _ in range(MAX_CONTINUATIONS + 5)))
+    talk = Conversation(server.client())
+    reply = talk.send("count", lambda _p: None, threading.Event())
+    assert len(server.requests) == 1 + MAX_CONTINUATIONS
+    assert reply == "more " * (1 + MAX_CONTINUATIONS)
+
+
+def test_a_stop_during_a_continuation_keeps_what_was_shown() -> None:
+    server = Strata(
+        {"pieces": ("First.",), "finish": "length"},
+        {"pieces": (" Second", " third."), "finish": "stop"},
+    )
+    talk = Conversation(server.client())
+    stop = threading.Event()
+
+    def piece(part: str) -> None:
+        if part == " Second":
+            stop.set()
+
+    assert talk.send("count", piece, stop) == "First. Second"
+    assert talk.turns[-1] == {"role": "assistant", "content": "First. Second"}
+
+
+def test_a_failed_continuation_keeps_the_part_already_shown() -> None:
+    server = Strata(
+        {"pieces": ("First part.",), "finish": "length"},
+        503,
+    )
+    talk = Conversation(server.client())
+    assert talk.send("explain", lambda _p: None, threading.Event()) == "First part."
+    assert talk.turns[-1] == {"role": "assistant", "content": "First part."}
 
 
 # --- the windows ---------------------------------------------------------------------------------------------------

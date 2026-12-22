@@ -244,6 +244,10 @@ def task_reply(result: Result) -> Reply:
 # --- the interface for an agent's run ---------------------------------------------------------------------------------
 
 
+# Told to an agent while the person has a step to check (round 3, R06); an agent can never confirm that itself.
+REVIEW_OPEN = "the person has to check the last step on the screen first; only they can confirm it, in OpenSkyDive"
+
+
 class AgentInterface:
     """Passes everything to the bar, but names the agent in every question, so the person knows who asks."""
 
@@ -255,9 +259,13 @@ class AgentInterface:
         self._inner, self._client, self._stopped = inner, client, stopped
 
     def confirm(self, question: Question) -> bool:
-        """Ask the person on the bar; the text stays as the rules wrote it, the reason names the agent."""
+        """Ask the person on the bar; the text stays as the rules wrote it, the reason names the agent.
+
+        Raises:
+            Stopped: if the person stopped the run; that is no "no" to this question.
+        """
         if self._stopped():
-            return False
+            raise Stopped("the agent was stopped before its question")
         return self._inner.confirm(replace(question, why=f"{self._client} asks: {question.why}"))
 
     def highlight(self, rect: Rect, *also: Rect) -> None:

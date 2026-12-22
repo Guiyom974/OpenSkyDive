@@ -11,7 +11,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
@@ -600,6 +600,10 @@ class MacroRunner:
     def _ask_agent(self, request: str, run: _Run) -> None:
         result = self._agent(request)
         run.result.steps += result.steps
+        if result.requires_review:
+            # A computer step whose effect is unknown stops the macro; the flag travels out with the result (R09).
+            run.result = replace(run.result, requires_review=True)
+            raise StepError(result.message.rstrip(". "))
         if result.end == "stopped":
             raise Stopped("stopped by the user")
         if result.end != "done":
@@ -615,7 +619,13 @@ class MacroRunner:
             turns = f" for {counts['planned']} of {len(run.turns)} turns" if run.turns else ""
             message = f'This is what "{title}" would do{turns}. Nothing was clicked or written.'
             lines = [f"{t.place().capitalize()}: {t.note}" for t in run.turns] or run.plan
-            return Result("done", " ".join([message, *run.messages]), run.result.steps, _short(lines))
+            return Result(
+                "done",
+                " ".join([message, *run.messages]),
+                run.result.steps,
+                _short(lines),
+                requires_review=run.result.requires_review,
+            )
         summary = f"{', '.join(parts)}." if parts else ""
         if end == "done":
             message = f'"{title}" is finished{": " + summary if summary else "."}'
@@ -624,7 +634,13 @@ class MacroRunner:
         # A run with failed rows has reached its end, but the user has to hear about them.
         lines = [f"{t.place().capitalize()}: {t.state}{f', {t.note}' if t.note else ''}" for t in run.turns]
         failed = [line for line, turn in zip(lines, run.turns, strict=True) if turn.state == "failed"]
-        return Result(end, " ".join([message, *run.messages]), run.result.steps, _short(failed or lines))
+        return Result(
+            end,
+            " ".join([message, *run.messages]),
+            run.result.steps,
+            _short(failed or lines),
+            requires_review=run.result.requires_review,
+        )
 
 
 _NO_SHEET = SheetRef("-")

@@ -95,7 +95,7 @@ class Driver:
         """Ask for a confirmation the way the agent does, from another thread; the answer is appended to the list."""
         answers: list[bool] = []
         question = Question('Delete "test.txt"?', "deleting cannot be undone", strict, target)
-        threading.Thread(target=lambda: answers.append(self.app.confirm(question)), daemon=True).start()
+        threading.Thread(target=lambda: answers.append(self.app._agreed(question)), daemon=True).start()
         self.until(lambda: self.app._pending is not None)
         return answers
 

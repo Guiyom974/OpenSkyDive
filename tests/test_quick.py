@@ -7,7 +7,7 @@ import pytest
 from conftest import element, snapshot, window
 from openskydive import apps
 from openskydive.agent import Agent
-from openskydive.desktop import Desktop, Outcome
+from openskydive.desktop import Desktop, EffectStatus, Outcome
 from openskydive.policy import Policy
 from openskydive.quick import quick_call
 from openskydive.tools import Call
@@ -137,16 +137,20 @@ def test_a_quick_command_needs_no_plan() -> None:
 
 def test_a_failed_quick_command_is_planned_and_a_no_is_accepted() -> None:
     planner = ScriptedPlanner(DONE)
-    Agent(planner, PretendHands(Outcome("failed", "nothing moved")), CalmWatch()).run("scroll down")
+    Agent(
+        planner, PretendHands(Outcome("failed", "nothing moved", effect=EffectStatus.NOT_DISPATCHED)), CalmWatch()
+    ).run("scroll down")
     assert len(planner.situations) == 1
     planner = ScriptedPlanner(DONE)
-    result = Agent(planner, PretendHands(Outcome("declined", "no")), CalmWatch()).run("scroll down")
+    result = Agent(
+        planner, PretendHands(Outcome("declined", "no", effect=EffectStatus.NOT_DISPATCHED)), CalmWatch()
+    ).run("scroll down")
     assert (result.end, planner.situations) == ("fail", [])
 
 
 def test_notes_of_a_step_reach_the_user() -> None:
     sketch = Call("sketch", {"what": "a dinosaur"})
-    hands = PretendHands(Outcome("ok", "drew dinosaur", "I improvised it."))
+    hands = PretendHands(Outcome("ok", "drew dinosaur", "I improvised it.", effect=EffectStatus.OBSERVED))
     result = Agent(ScriptedPlanner(sketch, DONE), hands, CalmWatch()).run("draw a dinosaur")
     assert result.message == "Saved. I improvised it."
 

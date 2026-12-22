@@ -22,10 +22,11 @@ from openskydive.app import App
 from openskydive.audit import Audit
 from openskydive.cli import parser
 from openskydive.config import Config, ConfigError
-from openskydive.desktop import Desktop, Outcome, Question
+from openskydive.desktop import Desktop, EffectStatus, Outcome, Question
 from openskydive.geometry import Point, Rect
 from openskydive.guard import Guard, Interrupted, Stopped, _Shared, _Watcher
 from openskydive.hud import Bar, Display
+from openskydive.inbox import TaskControl
 from openskydive.planner import Situation
 from openskydive.policy import Policy, Tier, Verdict
 from openskydive.session import Session
@@ -429,7 +430,7 @@ def test_foreground_step_asks_waits_2s_and_restores_focus(monkeypatch: pytest.Mo
     typed_keys: list[str] = []
     monkeypatch.setattr(desk._inputs, "press", lambda chord, _hwnd, _since: typed_keys.append(str(chord)))
     monkeypatch.setattr(desk, "_pixels", lambda _w: (SETTINGS.rect, None))
-    monkeypatch.setattr(desk, "_verify", lambda *_a: Outcome("ok", "pressed"))
+    monkeypatch.setattr(desk, "_verify", lambda *_a: Outcome("ok", "pressed", effect=EffectStatus.OBSERVED))
 
     seen = Snapshot(TWO_SCREENS, (NOTEPAD, SETTINGS), SETTINGS, (edt,), 1)
     outcome = desk.perform(Call("press", {"keys": "enter"}), seen, "press enter in Settings")
@@ -501,7 +502,7 @@ def test_focus_guard_restores_stolen_focus_logs_and_learns_control(
         background=True,
         learned_foreground=fg_store,
     )
-    monkeypatch.setattr(desk, "_verify", lambda *_a: Outcome("ok", "menu opened"))
+    monkeypatch.setattr(desk, "_verify", lambda *_a: Outcome("ok", "menu opened", effect=EffectStatus.OBSERVED))
 
     seen = Snapshot(TWO_SCREENS, (NOTEPAD, SETTINGS), SETTINGS, (menu_btn,), 1)
     outcome = desk.perform(Call("click", {"element": 1, "kind": "left"}), seen, "click File in Settings")
@@ -820,9 +821,12 @@ def test_uia_call_stops_within_200ms_on_check_callback() -> None:
             if job is None:
                 return
             fn, fut = job
-            fut.set_result(fn())
+            # As the real worker does: a job whose caller gave up (its future was cancelled) is not run.
+            if fut.set_running_or_notify_cancel():
+                fut.set_result(fn())
 
     fake_uia._worker = SlowWorker()  # type: ignore[assignment] - minimal worker stand-in
+    fake_uia._worker_lock, fake_uia._closed = threading.Lock(), False
     stop_flag = [False]
     fake_uia.check = lambda: (_ for _ in ()).throw(Stopped("stopped")) if stop_flag[0] else None
 
@@ -958,15 +962,23 @@ def test_target_window_interrupted_advances_bg_since_and_resumes(
                 )
             )
 
-        def next_action(self, _situation: Situation) -> Call:
+        def next_action(self, _situation: Situation, **_kwargs: object) -> Call:
             return next(self._calls, Call("done", {"message": "Done."}))
 
-    result = Agent(ScriptedPlanner(), desk, guard, background=True).run(  # type: ignore[arg-type]
-        "turn on night light and bluetooth in Settings"
-    )
+    # The click in the target is a real takeover (round 3, R12): the task pauses with "You took over" and goes on
+    # once the owner says continue. The pause is resumed at once here, as the owner's "continue" would.
+    control = TaskControl()
+    result = Agent(
+        ScriptedPlanner(),
+        desk,
+        guard,
+        background=True,
+        control=control,
+        on_pause=control.resume,  # type: ignore[arg-type]
+    ).run("turn on night light and bluetooth in Settings")
     assert result.end == "done"
-    assert result.steps[0].outcome.status == "unverified"
-    assert "interrupted" in result.steps[0].outcome.text.casefold()
+    assert result.steps[0].outcome.status == "failed"
+    assert "intervened before the operation" in result.steps[0].outcome.text.casefold()
     assert result.steps[1].outcome.status == "ok"
     assert uia.snapshots[SETTINGS.hwnd][1].on is True
 
@@ -1507,9 +1519,19 @@ def test_webdesk_foreground_handoff_for_open_sheet_write_and_bridge(
 
         def focused(self) -> Element | None:
             if self.in_bar:
-                return Element(1, "Edit", "Address", Rect(0, 0, 100, 30), CHROME.hwnd, value="https://docs.google.com")
+                return Element(
+                    1,
+                    "Edit",
+                    "Address",
+                    Rect(0, 0, 100, 30),
+                    CHROME.hwnd,
+                    value="https://docs.google.com",
+                    value_complete=True,
+                )
             value = "Alice" if self.current_cell == "A2" else self.editor_text
-            return Element(2, "Edit", self.current_cell, Rect(0, 0, 100, 30), CHROME.hwnd, value=value)
+            return Element(
+                2, "Edit", self.current_cell, Rect(0, 0, 100, 30), CHROME.hwnd, value=value, value_complete=True
+            )
 
         def set_value(self, _el: Element, text: str) -> bool:
             if "range=" in text:

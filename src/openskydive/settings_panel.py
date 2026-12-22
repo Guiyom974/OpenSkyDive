@@ -76,7 +76,7 @@ _FRIENDLY_NAMES: dict[str, str] = {
     "brain": "brain",
     "brain_url": "brain address",
     "brain_start": "brain start mode",
-    "brain_config": "brain run config",
+    "brain_config": "brain run config (deprecated)",
     "strata_control": "Strata Control folder",
     "browser_bridge": "browser bridge",
     "bridge_browser": "bridge browser",

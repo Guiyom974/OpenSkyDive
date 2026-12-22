@@ -24,6 +24,7 @@ from openskydive.audit import Audit
 from openskydive.chat import ChatError, chat
 from openskydive.config import MAX_INSTRUCTIONS, Config, ConfigError, instructions, load
 from openskydive.desktop import (
+    EffectStatus,
     Outcome,
     can_set_directly,
     describe_change,
@@ -135,10 +136,22 @@ def test_audit_redacts_secrets_and_prunes_old_logs(tmp_path: Path, monkeypatch, 
 
     secret = "hunter2-door-code-4711"
     audit.step(
-        Step(1, Call("write", {"element": 3, "text": secret, "mode": "replace"}), Outcome("ok", secret), 12.4, 3)
+        Step(
+            1,
+            Call("write", {"element": 3, "text": secret, "mode": "replace"}),
+            Outcome("ok", secret, effect=EffectStatus.OBSERVED),
+            12.4,
+            3,
+        )
     )
     audit.step(
-        Step(2, Call("open_url", {"url": f"https://example.com/?q={secret}"}), Outcome("ok", "opened"), 5.0, 2.0)
+        Step(
+            2,
+            Call("open_url", {"url": f"https://example.com/?q={secret}"}),
+            Outcome("ok", "opened", effect=EffectStatus.OBSERVED),
+            5.0,
+            2.0,
+        )
     )
     audit.confirmation(strict=True, approved=False)
     audit.result(Result("done", f"secret is {secret}", []), 1.26)

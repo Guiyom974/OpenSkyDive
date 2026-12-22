@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import logging
 import math
 import time
 from collections.abc import Callable, Sequence
 
 from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.geometry import Layout, Point
-from openskydive.guard import Guard
+from openskydive.guard import RELEASE_PAUSE_S, RELEASE_TRIES, VK_LBUTTON, Guard
 from openskydive.keys import EXTENDED, KEYS, Chord
 from openskydive.win32 import INPUT, OWN_TAG, user32
+
+log = logging.getLogger(__name__)
 
 # Measured in Windows 11 Notepad: it looks typed characters and the Shift key up late, so anything faster garbles text
 # whenever the app is busy for a moment ("from" became "mmmm", "#1" became "31"). 15 ms was right 4 times out of 4.
@@ -85,28 +88,41 @@ class Inputs:
         self._drag_step_px = profile.drag_step_px
 
     def _send(self, events: list[INPUT], since: float) -> None:
+        self._guard.confirm_seen(self._inject(events, since), len(events))
+
+    def _inject(self, events: list[INPUT], since: float) -> int:
+        """Send ``events`` if the guard allows it, and return what it had seen before, for ``confirm_seen``."""
         self._guard.check(since)
         before = self._guard.seen()
         array = (INPUT * len(events))(*events)
         if user32.SendInput(len(events), array, ctypes.sizeof(INPUT)) != len(events):
             raise InputError("Windows refused the input; the window may run as administrator")
-        self._guard.confirm_seen(before, len(events))
+        return before
 
-    @staticmethod
-    def _release_left_emergency() -> None:
-        """Release the left mouse button without consulting the guard so an abort never leaves it stuck."""
-        event = _mouse(_BUTTONS["left"][1])
-        array = (INPUT * 1)(event)
-        user32.SendInput(1, array, ctypes.sizeof(INPUT))
+    def _record_held(self, codes: Sequence[int]) -> None:
+        """Tell the guard process what is held down, so that it can let go of it if this process dies."""
+        set_held = getattr(self._guard, "set_held_keys", None)
+        if set_held is not None:
+            set_held(codes)
 
-    @staticmethod
-    def _release_keys_emergency(codes: Sequence[int]) -> None:
-        """Release held keys in reverse order without consulting the guard so an abort never leaves them stuck."""
-        if not codes:
-            return
-        events = [_key(vk, flags=_KEY_UP) for vk in reversed(codes)]
+    def _let_go(self, codes: Sequence[int]) -> bool:
+        """Release ``codes`` in reverse order without consulting the guard, so an abort never leaves them stuck.
+
+        The record is cleared only once Windows took every event. Otherwise it stays, and the guard tries again when
+        the next key is held or the app ends.
+        """
+        events = [
+            _mouse(_BUTTONS["left"][1]) if vk == VK_LBUTTON else _key(vk, flags=_KEY_UP) for vk in reversed(codes)
+        ]
         array = (INPUT * len(events))(*events)
-        user32.SendInput(len(events), array, ctypes.sizeof(INPUT))
+        for left in reversed(range(RELEASE_TRIES)):
+            if user32.SendInput(len(events), array, ctypes.sizeof(INPUT)) == len(events):
+                self._record_held(())
+                return True
+            if left:
+                time.sleep(RELEASE_PAUSE_S)
+        log.error("Windows did not take the release of %d held keys or buttons", len(events))
+        return False
 
     def move(self, point: Point, layout: Layout, since: float) -> None:
         """Move the pointer to an exact pixel on any monitor.
@@ -142,9 +158,13 @@ class Inputs:
             raise InputError("a drag or stroke needs at least two points")
         down, up = _BUTTONS["left"]
         self.move(points[0], layout, since)
-        self._send([_mouse(down)], since)
-        pressed = True
+        # Recorded before the button goes down, so the guard process can let go of it if this process dies mid-drag.
+        self._record_held((VK_LBUTTON,))
+        pressed = False
         try:
+            before = self._inject([_mouse(down)], since)
+            pressed = True
+            self._guard.confirm_seen(before, 1)
             for start, end in zip(points, points[1:], strict=False):
                 dist = math.hypot(end.x - start.x, end.y - start.y)
                 # A lone drag needs a few moves to be recognised as one; a curve already consists of many short pieces.
@@ -159,7 +179,10 @@ class Inputs:
             pressed = False
         finally:
             if pressed:
-                self._release_left_emergency()
+                self._let_go((VK_LBUTTON,))
+            else:
+                # It came up, or never went down; the user may be holding the button themselves then.
+                self._record_held(())
 
     def drag(self, start: Point, end: Point, layout: Layout, since: float) -> None:
         """Drag smoothly with the left mouse button held from ``start`` to ``end``."""
@@ -199,7 +222,8 @@ class Inputs:
         death without consulting the guard so a key can never stay stuck down.
 
         Raises:
-            InputError: if ``seconds`` is out of range, ``hwnd`` is not in front, or ``SendInput`` fails.
+            InputError: if ``seconds`` is out of range, ``hwnd`` is not in front, or ``SendInput`` fails, also when the
+                keys could not be released at the end.
         """
         if not math.isfinite(seconds) or not MIN_HOLD_S <= seconds <= MAX_HOLD_S:
             raise InputError(f"hold duration must be between {MIN_HOLD_S:g} and {MAX_HOLD_S:g} seconds")
@@ -209,18 +233,15 @@ class Inputs:
         before = self._guard.seen()
         down_events = [_key(vk) for vk in codes]
         array = (INPUT * len(down_events))(*down_events)
-        set_held = getattr(self._guard, "set_held_keys", None)
         # Register before SendInput so the guard process can still release the keys if this process dies mid-call.
-        if set_held is not None:
-            set_held(codes)
+        self._record_held(codes)
         sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
         if sent != len(down_events):
             if sent > 0:
-                self._release_keys_emergency(codes[:sent])
-            if set_held is not None:
-                set_held(())
+                self._let_go(codes[:sent])
+            else:
+                self._record_held(())
             raise InputError("Windows refused the input; the window may run as administrator")
-        held = True
         try:
             self._guard.confirm_seen(before, len(down_events))
             deadline = clock() + seconds
@@ -231,10 +252,9 @@ class Inputs:
                     break
                 sleep(min(HOLD_SLICE_S, remaining))
         finally:
-            if held:
-                self._release_keys_emergency(codes)
-                if set_held is not None:
-                    set_held(())
+            released = self._let_go(codes)
+        if not released:
+            raise InputError("Windows did not let me release the key; please press it once yourself")
 
     def type_text(self, text: str, hwnd: int, since: float) -> None:
         """Type ``text`` into window ``hwnd``, one character at a time, so it can stop at once.

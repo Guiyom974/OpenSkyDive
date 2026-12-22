@@ -182,9 +182,10 @@ function renderState(state) {
   if (question) {
     elements.questionText.textContent = question.text;
     elements.questionWhy.textContent = question.why;
-    const computerOnly = question.strict || question.lasting;
-    elements.computerOnly.hidden = !computerOnly;
-    elements.questionActions.hidden = computerOnly;
+    // A yes is only ever given at the computer; the phone can still say no to its own task's question.
+    elements.computerOnly.hidden = false;
+    elements.answerYes.hidden = true;
+    elements.questionActions.hidden = false;
   }
 }
 
@@ -224,7 +225,7 @@ async function submitRequest(event) {
   }
 }
 
-/** Answer an ordinary question; strict and lasting answers are disabled in the page and refused by the server. */
+/** Decline a question; a yes from the phone is hidden in the page and refused by the server. */
 async function answerQuestion(answer) {
   const questionId = elements.questionPanel.hidden ? "" : elements.questionText.dataset.questionId;
   if (answering) return;

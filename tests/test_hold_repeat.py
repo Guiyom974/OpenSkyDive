@@ -22,11 +22,12 @@ from openskydive.agent import Agent, Step, progress
 from openskydive.audit import Audit
 from openskydive.background import FOREGROUND_QUESTION
 from openskydive.config import Config
-from openskydive.desktop import Desktop, Interface, NeedsFreshLookError, Outcome, Question
+from openskydive.desktop import Desktop, EffectStatus, Interface, NeedsFreshLookError, Outcome, Question
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
 from openskydive.history import describe_entry
 from openskydive.inputs import MAX_HOLD_S, MIN_HOLD_S, InputError, Inputs
 from openskydive.keys import UnknownKeyError, parse, parse_hold
+from openskydive.limits import Constraints
 from openskydive.modes import instruction
 from openskydive.policy import Policy, Tier, is_ordinary_action, is_safe_watch_target
 from openskydive.scope import Scope
@@ -223,7 +224,6 @@ def test_killed_guard_process_releases_held_key_within_one_second(monkeypatch: p
         g._shared.last_user = 0.0
         g._shared.own_seen = 0
         g._shared.stops = 0
-        g._shared.held_count = 0
         g._process = proc  # type: ignore[assignment]  # substitute subprocess adapter for real daemon process
         g._stops_handled = 0
         g._local_stops = 0
@@ -266,9 +266,10 @@ def test_guard_release_held_keys_sends_key_ups_in_reverse_order() -> None:
     guard_mod.set_shared_held_keys(shared, (0x11, 0x25))  # ctrl + left (extended)
     assert guard_mod.get_shared_held_keys(shared) == (0x11, 0x25)
 
-    def fake_send(events: list[Any]) -> None:
+    def fake_send(events: list[Any]) -> int:
         for ev in events:
             sent.append((int(ev.ki.wVk), int(ev.ki.dwFlags)))
+        return len(events)
 
     released = guard_mod.release_held_keys(shared, send=fake_send)
     assert released == (0x25, 0x11)
@@ -524,26 +525,26 @@ class _FakeRepeatHands:
             el = seen.element(call.args["element"])
             verdict = pol.click(el, win, call.args.get("kind", "left"))
             if verdict.tier is Tier.REFUSE:
-                return Outcome("failed", verdict.why, refused=True)
+                return Outcome("failed", verdict.why, refused=True, effect=EffectStatus.NOT_DISPATCHED)
             if verdict.tier is not Tier.RUN:
                 q = Question(verdict.question, verdict.why, verdict.tier is Tier.ASK_STRICT, lasting=verdict.lasting)
                 if not self._ui.confirm(q):
-                    return Outcome("declined", "user said no")
+                    return Outcome("declined", "user said no", effect=EffectStatus.NOT_DISPATCHED)
             self.performed.append((call, el.name if el else ""))
         elif call.tool == "press":
             chord = parse(str(call.args["keys"]))
             verdict = pol.press(chord, None, win)
             if verdict.tier is Tier.REFUSE:
-                return Outcome("failed", verdict.why, refused=True)
+                return Outcome("failed", verdict.why, refused=True, effect=EffectStatus.NOT_DISPATCHED)
             if verdict.tier is not Tier.RUN:
                 q = Question(verdict.question, verdict.why, verdict.tier is Tier.ASK_STRICT, lasting=verdict.lasting)
                 if not self._ui.confirm(q):
-                    return Outcome("declined", "user said no")
+                    return Outcome("declined", "user said no", effect=EffectStatus.NOT_DISPATCHED)
             self.performed.append((call, str(call.args["keys"])))
         else:
             self.performed.append((call, str(call.args.get("direction", ""))))
         self._index += 1
-        return self._outcomes.pop(0) if self._outcomes else Outcome("ok", "done")
+        return self._outcomes.pop(0) if self._outcomes else Outcome("ok", "done", effect=EffectStatus.OBSERVED)
 
 
 def test_repeat_load_more_stops_when_gone_and_reports_rounds() -> None:
@@ -730,13 +731,13 @@ def test_lookout_action_clicks_ordinary_target_and_stops_on_limit_or_risk() -> N
     clicked: list[str] = []
     news: list[str] = []
 
-    def check_ordinary(el: Element, w: Window, said: str) -> tuple[bool, str]:
-        verdict = Policy(said).click(el, w)
+    def check_ordinary(el: Element, w: Window, said: str, constraints: Any) -> tuple[bool, str]:
+        verdict = Policy(said, constraints=constraints).click(el, w)
         return is_ordinary_action(verdict, "click")
 
-    def act(_hwnd: int, el: Element, _said: str) -> Outcome:
+    def act(_hwnd: int, el: Element, _said: str, _constraints: Any) -> Outcome:
         clicked.append(el.name)
-        return Outcome("ok", f"clicked {el.name}")
+        return Outcome("ok", f"clicked {el.name}", effect=EffectStatus.OBSERVED)
 
     watcher = lookout.Lookout(
         read=lambda _h: "",
@@ -1011,9 +1012,10 @@ def test_guard_watch_parent_death_releases_held_keys() -> None:
         def is_alive(self) -> bool:
             return self._alive
 
-    def fake_send(events: list[Any]) -> None:
+    def fake_send(events: list[Any]) -> int:
         for ev in events:
             sent.append((int(ev.ki.wVk), int(ev.ki.dwFlags)))
+        return len(events)
 
     assert guard_mod._release_if_parent_dead(_Parent(True), shared, send=fake_send) is False
     assert sent == []
@@ -1215,7 +1217,7 @@ def test_mcp_task_excludes_hold_and_repeat() -> None:
             return snap
 
         def perform(self, _call: Call, _seen: Snapshot, _goal: str) -> Outcome:
-            return Outcome("ok", "ok")
+            return Outcome("ok", "ok", effect=EffectStatus.OBSERVED)
 
         def is_app(self, _name: str) -> bool:
             return False
@@ -1231,8 +1233,8 @@ def test_lookout_requires_describe_window_and_custom_blocked_windows() -> None:
         exists=lambda _h: True,
         tell=lambda _t: None,
         find_control=lambda _h, _n: None,
-        act_on_control=lambda _h, _e, _s: Outcome("ok", "ok"),
-        check_ordinary=lambda _e, _w, _s: (True, ""),
+        act_on_control=lambda _h, _e, _s, _c: Outcome("ok", "ok", effect=EffectStatus.OBSERVED),
+        check_ordinary=lambda _e, _w, _s, _c: (True, ""),
         describe_window=None,
     )
     ok, _ = no_desc.add_action(lookout.ActionWish("Skip ad", 60.0), 1, "skip ad")
@@ -1244,8 +1246,8 @@ def test_lookout_requires_describe_window_and_custom_blocked_windows() -> None:
         exists=lambda _h: True,
         tell=lambda _t: None,
         find_control=lambda _h, _n: None,
-        act_on_control=lambda _h, _e, _s: Outcome("ok", "ok"),
-        check_ordinary=lambda _e, _w, _s: (True, ""),
+        act_on_control=lambda _h, _e, _s, _c: Outcome("ok", "ok", effect=EffectStatus.OBSERVED),
+        check_ordinary=lambda _e, _w, _s, _c: (True, ""),
         describe_window=lambda _h: vault,
         blocked_windows=("mysecretvault",),
     )
@@ -1313,7 +1315,7 @@ def test_watch_action_waiver_scope_drift_and_audit(monkeypatch: pytest.MonkeyPat
     assert res_scope.end == "fail"
     assert ui2.questions == []
     assert sess._find_watch_control(7, "Skip ad") is None
-    assert sess._act_watch_control(7, skip_btn, "skip ad").refused is True
+    assert sess._act_watch_control(7, skip_btn, "skip ad", Constraints()).refused is True
     sess.scope = None
 
     # _find_watch_control must skip OCR elements.
@@ -1336,12 +1338,12 @@ def test_watch_action_waiver_scope_drift_and_audit(monkeypatch: pytest.MonkeyPat
 
     # _act_watch_control must refuse drifted live.name ("Upgrade now").
     sess._watching_uia = _FakeWatchUia([skip_btn], drifted_btn)  # type: ignore[assignment]  # minimal fake Uia
-    drift_out = sess._act_watch_control(7, skip_btn, "skip ad")
+    drift_out = sess._act_watch_control(7, skip_btn, "skip ad", Constraints())
     assert drift_out.refused is True
 
     # Matching ordinary safe click succeeds and records an audit step with watch origin and no task id.
     sess._watching_uia = _FakeWatchUia([skip_btn], skip_btn)  # type: ignore[assignment]  # minimal fake Uia
-    ok_out = sess._act_watch_control(7, skip_btn, "skip ad")
+    ok_out = sess._act_watch_control(7, skip_btn, "skip ad", Constraints())
     assert ok_out.status == "ok"
     assert len(recorded_steps) == 1
     assert recorded_steps[0][1] == ""
@@ -1361,7 +1363,7 @@ def test_session_fast_paths_forward_repeat_options_and_record_steps(monkeypatch:
 
         def perform(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
             performed_calls.append(call)
-            return Outcome("ok", "ok")
+            return Outcome("ok", "ok", effect=EffectStatus.OBSERVED)
 
     class _FakeAudit:
         def step(self, step: Step) -> None:
@@ -1484,8 +1486,16 @@ def test_watch_target_blocks_french_consent_and_close_app_targets() -> None:
 def test_audit_watch_step_does_not_inherit_concurrent_mcp_task(tmp_path: Path) -> None:
     audit = Audit(folder=tmp_path)
     task_id = audit.begin("open notepad", origin="mcp:claude")
-    watch_step = Step(1, Call("click", {"element": 1, "kind": "left"}), Outcome("ok", "clicked"), 0.0, 5.0)
-    fg_step = Step(2, Call("press", {"keys": "enter"}), Outcome("ok", "pressed"), 0.0, 2.0)
+    watch_step = Step(
+        1,
+        Call("click", {"element": 1, "kind": "left"}),
+        Outcome("ok", "clicked", effect=EffectStatus.OBSERVED),
+        0.0,
+        5.0,
+    )
+    fg_step = Step(
+        2, Call("press", {"keys": "enter"}), Outcome("ok", "pressed", effect=EffectStatus.OBSERVED), 0.0, 2.0
+    )
     audit.step(watch_step, task="", origin="watch")
     audit.step(fg_step)
 

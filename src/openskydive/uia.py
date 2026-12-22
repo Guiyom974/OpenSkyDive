@@ -3,6 +3,9 @@
 All calls run in one worker thread with a deadline, because an app that opens a dialog inside a click handler, or that
 hangs, would otherwise block the assistant and its stop button. When a call misses its deadline the thread is left
 behind and a new one takes over; what the app did meanwhile is unknown, so callers must look again.
+
+An element carries the number of the look it came from. It is operated through the reference of that look, or not at
+all: "control 3" of an older look can never become control 3 of a newer one.
 """
 
 from __future__ import annotations
@@ -49,6 +52,9 @@ MAX_HIDDEN = 1500
 MAX_PIECES, MAX_PAGE = 2000, 60_000
 # A sheet of 500 rows and 20 columns.
 MAX_CELLS, TABLE_TIMEOUT_S = 12_000, 20.0
+# Looks whose controls can still be used. A step looks several times while it works (a dialog, a second reader), and
+# its own control must outlive that; anything older is refused and the caller looks again.
+KEPT_LOOKS = 8
 # What an address bar shows; its name depends on the language of the browser.
 _ADDRESS = re.compile(r"(?:https?://)?[\w-]+(?:\.[\w-]+)+(?::\d+)?/\S*")
 # Parts of a page that matter for finding its results, by their ARIA role.
@@ -81,6 +87,7 @@ _PROPERTIES = (
     UIA.UIA_NamePropertyId,
     UIA.UIA_BoundingRectanglePropertyId,
     UIA.UIA_RuntimeIdPropertyId,
+    UIA.UIA_AutomationIdPropertyId,
     UIA.UIA_HasKeyboardFocusPropertyId,
     UIA.UIA_IsPasswordPropertyId,
     UIA.UIA_IsEnabledPropertyId,
@@ -120,6 +127,10 @@ class _Worker(threading.Thread):
         comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         while not self.abandoned and (job := self.jobs.get()) is not None:
             function, future = job
+            # A caller that gave up (a stop, a correction, a deadline) cancelled its job: one that has not started
+            # must never run, because it could still change something after the owner said stop (CR29).
+            if not future.set_running_or_notify_cancel():
+                continue
             try:
                 result = function()
             except Exception as exc:  # noqa: BLE001 - handed to the caller, which raises it again
@@ -128,14 +139,62 @@ class _Worker(threading.Thread):
                 future.set_result(result)
 
 
+class _References:
+    """The UI Automation references of the last few looks, found by look and number.
+
+    Astra's design accepts controls of the newest look only. Keeping a few is as safe, because every element names
+    its look, and it lets two readers (a task and a coding agent) work without invalidating each other's controls.
+    """
+
+    def __init__(self) -> None:
+        # A worker that missed its deadline may still finish a read while its successor works.
+        self._lock = threading.Lock()
+        self._number = 0
+        self._looks: dict[int, dict[int, Any]] = {}
+        # Apart from the looks: the keyboard is asked for often, and that must not push a look out.
+        self._focus: dict[int, dict[int, Any]] = {}
+
+    def keep(self, refs: dict[int, Any], *, focus: bool = False) -> int:
+        """Keep the references of one finished look and return its number, which is never used again.
+
+        Runs on the worker, so that references which are dropped are also released there.
+        """
+        kept = self._focus if focus else self._looks
+        with self._lock:
+            self._number += 1
+            kept[self._number] = refs
+            # Released after the lock, when this goes out of scope: releasing can ask the other app.
+            dropped = [kept.pop(number) for number in list(kept)[:-KEPT_LOOKS]]
+            number = self._number
+        del dropped
+        return number
+
+    def of(self, element: Element) -> Any:
+        """Return the reference of exactly ``element``.
+
+        Raises:
+            UiaError: if its look is too long ago, or if it never had a reference.
+        """
+        with self._lock:
+            refs = self._looks.get(element.observation_id) or self._focus.get(element.observation_id) or {}
+            ref = refs.get(element.id)
+        if ref is None:
+            raise UiaError("that control is from an earlier look at the screen")
+        return ref
+
+
 class Uia:
     """UI Automation with deadlines."""
 
     def __init__(self) -> None:
         """Connect to UI Automation."""
         self._worker = _Worker()
-        self._refs: dict[int, Any] = {}
-        self._last_password_rects: tuple[Rect, ...] = ()
+        # Tasks and agents call from different threads: one of them may replace the worker while another submits.
+        self._worker_lock = threading.Lock()
+        self._closed = False
+        self._references = _References()
+        # Per calling thread, so that a picture is masked by the look it belongs to and not by another reader's.
+        self._mine = threading.local()
         # Windows whose tree has been read before.
         self._awake: set[int] = set()
         self._automation: Any = None
@@ -149,12 +208,19 @@ class Uia:
         self._call(self._connect, 10)
 
     def close(self) -> None:
-        """End the worker thread."""
-        self._worker.jobs.put(None)
+        """End the worker thread; later calls raise :class:`UiaError`. May be called twice."""
+        with self._worker_lock:
+            if not self._closed:
+                self._closed = True
+                self._worker.jobs.put(None)
 
     def _call(self, function: Callable[[], T], timeout: float = CALL_TIMEOUT_S) -> T:
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
-        self._worker.jobs.put((function, future))
+        with self._worker_lock:
+            if self._closed:
+                raise UiaError("UI Automation is closed")
+            worker = self._worker
+            worker.jobs.put((function, future))
         try:
             if self.check is None:
                 return future.result(timeout)
@@ -171,13 +237,20 @@ class Uia:
                         raise
         except concurrent.futures.TimeoutError:
             # Objects live in the multithreaded apartment, so the next worker can keep using them.
-            self._worker.abandoned = True
-            self._worker = _Worker()
+            with self._worker_lock:
+                # Another caller may have waited for the same worker and replaced it; its successor is healthy.
+                if self._worker is worker and not self._closed:
+                    worker.abandoned = True
+                    self._worker = _Worker()
             raise UiaTimeout("the app did not respond") from None
         except (comtypes.COMError, OSError, ValueError) as exc:
             if getattr(exc, "hresult", 0) in _NOT_ANSWERING:
                 raise UiaTimeout("the app did not respond") from exc
             raise UiaError("the control is no longer available") from exc
+        finally:
+            # Whoever stopped waiting (a stop, a deadline) also withdraws the job if it has not started yet; one that is
+            # already running cannot be undone, and keeps its result to itself.
+            future.cancel()
 
     def _connect(self) -> None:
         self._automation = comtypes.client.CreateObject(UIA.CUIAutomation8, interface=UIA.IUIAutomation2)
@@ -208,8 +281,9 @@ class Uia:
 
     @property
     def last_password_rects(self) -> tuple[Rect, ...]:
-        """Return bounding rectangles of all visible password fields seen during the last :meth:`snapshot`."""
-        return self._last_password_rects
+        """Return the visible password fields that the calling thread's last :meth:`snapshot` saw."""
+        rects: tuple[Rect, ...] = getattr(self._mine, "password_rects", ())
+        return rects
 
     def snapshot(
         self, hwnd: int, popups: list[int], goal: str, *, beyond: bool = False
@@ -228,9 +302,17 @@ class Uia:
         Raises:
             UiaError: if the window cannot be read in time.
         """
-        return self._call(lambda: self._snapshot(hwnd, popups, goal, beyond), SNAPSHOT_TIMEOUT_S)
+        # A look that fails must not leave the fields of the one before it.
+        self._mine.password_rects = ()
+        elements, total, self._mine.password_rects = self._call(
+            lambda: self._snapshot(hwnd, popups, goal, beyond), SNAPSHOT_TIMEOUT_S
+        )
+        return elements, total
 
-    def _snapshot(self, hwnd: int, popups: list[int], goal: str, beyond: bool) -> tuple[tuple[Element, ...], int]:
+    def _snapshot(
+        self, hwnd: int, popups: list[int], goal: str, beyond: bool
+    ) -> tuple[tuple[Element, ...], int, tuple[Rect, ...]]:
+        """Return the chosen controls, how many there were, and where password fields are."""
         found: list[Element] = []
         refs: list[Any] = []
         password_rects: list[Rect] = []
@@ -269,9 +351,9 @@ class Uia:
                     hidden.append(dataclasses.replace(element, offscreen=True))
                     refs.append(ref)
             chosen += unseen(goal, useful, hidden)
-        self._last_password_rects = tuple(dict.fromkeys(password_rects))
-        self._refs = {number: refs[e.id] for number, e in enumerate(chosen, 1)}
-        return tuple(_renumber(e, number) for number, e in enumerate(chosen, 1)), len(useful)
+        look = self._references.keep({number: refs[e.id] for number, e in enumerate(chosen, 1)})
+        numbered = tuple(dataclasses.replace(e, id=n, observation_id=look) for n, e in enumerate(chosen, 1))
+        return numbered, len(useful), tuple(dict.fromkeys(password_rects))
 
     def _descendants(self, hwnd: int) -> list[Any]:
         root = self._automation.ElementFromHandle(hwnd)
@@ -306,14 +388,24 @@ class Uia:
             kind in {"Edit", "Document", "ComboBox", "Spinner"} and secret_name(name)
         )
         value = ""
+        value_complete = False
         if not password:
-            value = str(get(UIA.UIA_ValueValuePropertyId) or "") if "Value" in patterns else ""
+            if "Value" in patterns:
+                # ``Ex(..., True)``: a plain retrieval substitutes an empty default where the property is unsupported,
+                # which would read as "the field is empty" and make a partial value look complete (round 3, R09).
+                raw_value = ref.GetCachedPropertyValueEx(UIA.UIA_ValueValuePropertyId, True)
+                if isinstance(raw_value, str):
+                    value = raw_value
+                    value_complete = len(raw_value) <= MAX_VALUE and "\ufffc" not in raw_value
             if not value and "RangeValue" in patterns and kind in {"Slider", "Spinner"}:
                 raw_num = get(UIA.UIA_RangeValueValuePropertyId)
-                if isinstance(raw_num, (int, float)):
+                if isinstance(raw_num, (int, float)) and math.isfinite(raw_num):
                     value = str(int(raw_num)) if float(raw_num).is_integer() else f"{float(raw_num):g}"
-            if not value and kind in {"Document", "Edit"} and "Text" in patterns:
+                    value_complete = False
+            if not value_complete and not value and kind in {"Document", "Edit"} and "Text" in patterns:
+                # What the Text pattern returns is what fits in the read, so it cannot prove a full value.
                 value = self._text_of(ref)
+                value_complete = False
         # Browsers put this character where a picture or an empty line sits in an editable field.
         value = value.replace("\ufffc", "")
         expanded = get(UIA.UIA_ExpandCollapseExpandCollapseStatePropertyId) if "ExpandCollapse" in patterns else None
@@ -323,6 +415,16 @@ class Uia:
             # File Explorer reports every table cell like this; as text fields they would crowd out the file rows.
             kind, name = "Text", f"{name}: {value}" if value and value != name else name
         extra_patterns = ({"ReadOnly"} if read_only else set()) | ({"RangeReadOnly"} if range_read_only else set())
+        parent_identity: tuple[int, ...] = ()
+        if kind == "Edit" and not password:
+            # One bounded control-view parent lookup in this worker: a provider that cannot give a stable parent
+            # leaves the field ineligible for batching instead of getting a fabricated identity (round 3, R16).
+            try:
+                parent = ref.FindFirst(UIA.TreeScope_Parent, self._automation.CreateTrueCondition())
+                if parent is not None:
+                    parent_identity = tuple(parent.GetRuntimeId() or ())
+            except (comtypes.COMError, ValueError, OSError, AttributeError):
+                parent_identity = ()
         return Element(
             id=number,
             type=kind,
@@ -339,6 +441,9 @@ class Uia:
             multiline=kind == "Document" or (kind == "Edit" and (rect.height > _MULTILINE_PX or "\n" in value)),
             in_popup=in_popup,
             patterns=patterns | extra_patterns,
+            automation_id=str(get(UIA.UIA_AutomationIdPropertyId) or ""),
+            value_complete=value_complete,
+            parent_identity=parent_identity,
         )
 
     @staticmethod
@@ -449,8 +554,8 @@ class Uia:
                     refs[element.id] = ref
                 else:
                     areas.append(Area(role, element.rect))
-            self._refs = refs
-            return tuple(links), tuple(areas)
+            look = self._references.keep(refs)
+            return tuple(dataclasses.replace(link, observation_id=look) for link in links), tuple(areas)
 
         return self._call(read, SNAPSHOT_TIMEOUT_S)
 
@@ -559,18 +664,20 @@ class Uia:
         return self._call(select, SNAPSHOT_TIMEOUT_S)
 
     def live(self, element: Element) -> Element:
-        """Read the current state of a control from the last snapshot.
+        """Read the current state of a control from one of the last looks.
 
         Raises:
-            UiaError: if it is gone.
+            UiaError: if it is gone, or if its place was taken by another control.
         """
 
         def read() -> Element:
-            ref = self._refs[element.id].BuildUpdatedCache(self._request)
+            ref = self._references.of(element).BuildUpdatedCache(self._request)
             now = self._read(ref, element.id, element.hwnd, in_popup=element.in_popup)
             if now is None:
                 raise ValueError("no longer visible or enabled")
-            return now
+            if element.runtime_id and now.runtime_id and now.runtime_id != element.runtime_id:
+                raise UiaError("another control took its place")
+            return dataclasses.replace(now, observation_id=element.observation_id)
 
         return self._call(read)
 
@@ -601,7 +708,7 @@ class Uia:
 
         def test() -> bool:
             compare = self._automation.CompareElements
-            target = self._refs[element.id]
+            target = self._references.of(element)
             hit = self._automation.ElementFromPoint(UIA.tagPOINT(point.x, point.y))
             walker = self._automation.ControlViewWalker
             for start, goal in ((hit, target), (target, hit)):
@@ -622,9 +729,11 @@ class Uia:
 
         def read() -> Element | None:
             ref = self._automation.GetFocusedElementBuildCache(self._request)
-            # Snapshots count from 1, so 0 is free; with it, set_value() works on this control as well.
-            self._refs[0] = ref
-            return self._read(ref, 0, 0) if ref else None
+            element = self._read(ref, 0, 0) if ref else None
+            if element is None:
+                return None
+            # Kept like a look of its own, so that set_value() works on this control as well.
+            return dataclasses.replace(element, observation_id=self._references.keep({0: ref}, focus=True))
 
         return self._call(read)
 
@@ -632,12 +741,13 @@ class Uia:
         """Return whether the keyboard goes to ``element`` or something inside it."""
 
         def test() -> bool:
+            wanted = self._references.of(element)
             current = self._automation.GetFocusedElement()
             walker = self._automation.ControlViewWalker
             for _ in range(6):
                 if not current:
                     return False
-                if self._automation.CompareElements(current, self._refs[element.id]):
+                if self._automation.CompareElements(current, wanted):
                     return True
                 current = walker.GetParentElement(current)
             return False
@@ -661,7 +771,7 @@ class Uia:
             return None
 
         def act() -> None:
-            ref = self._refs[element.id]
+            ref = self._references.of(element)
             if action == "Invoke":
                 ref.GetCurrentPattern(UIA.UIA_InvokePatternId).QueryInterface(UIA.IUIAutomationInvokePattern).Invoke()
             elif action == "Toggle":
@@ -687,7 +797,7 @@ class Uia:
             return False
 
         def act() -> None:
-            pattern = self._refs[element.id].GetCurrentPattern(UIA.UIA_ValuePatternId)
+            pattern = self._references.of(element).GetCurrentPattern(UIA.UIA_ValuePatternId)
             pattern.QueryInterface(UIA.IUIAutomationValuePattern).SetValue(text)
 
         self._call(act)
@@ -705,7 +815,7 @@ class Uia:
             raise UiaError("range value must be a finite number")
 
         def act() -> None:
-            pattern = self._refs[element.id].GetCurrentPattern(UIA.UIA_RangeValuePatternId)
+            pattern = self._references.of(element).GetCurrentPattern(UIA.UIA_RangeValuePatternId)
             rv = pattern.QueryInterface(UIA.IUIAutomationRangeValuePattern)
             low, high = float(rv.CurrentMinimum), float(rv.CurrentMaximum)
             if not math.isfinite(value) or not (low <= value <= high):
@@ -762,7 +872,7 @@ class Uia:
             return False
 
         def act() -> None:
-            pattern = self._refs[element.id].GetCurrentPattern(UIA.UIA_ScrollItemPatternId)
+            pattern = self._references.of(element).GetCurrentPattern(UIA.UIA_ScrollItemPatternId)
             pattern.QueryInterface(UIA.IUIAutomationScrollItemPattern).ScrollIntoView()
 
         self._call(act)
@@ -775,16 +885,12 @@ class Uia:
         Raises:
             UiaError: if the app refused.
         """
-        self._call(lambda: self._refs[element.id].SetFocus())
+        self._call(lambda: self._references.of(element).SetFocus())
 
 
 def _box(ref: Any) -> Rect:
     box = ref.CachedBoundingRectangle
     return Rect(box.left, box.top, box.right, box.bottom)
-
-
-def _renumber(element: Element, number: int) -> Element:
-    return dataclasses.replace(element, id=number)
 
 
 def action_for(element: Element, *, background: bool = False) -> str | None:

@@ -8,13 +8,20 @@ import pytest
 
 from conftest import element, snapshot, window
 from openskydive.agent import MAX_STEPS, Agent, progress
-from openskydive.desktop import Outcome
+from openskydive.desktop import EffectStatus, Outcome
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.planner import PlannerError
+from openskydive.takeover import Interruption
 from openskydive.tools import Call
 
-OK, UNVERIFIED = Outcome("ok", "it worked"), Outcome("unverified", "no idea")
-FAILED, DECLINED = Outcome("failed", "it is greyed out"), Outcome("declined", "the user said no")
+OK, UNVERIFIED = (
+    Outcome("ok", "it worked", effect=EffectStatus.OBSERVED),
+    Outcome("unverified", "no idea", effect=EffectStatus.OBSERVED),
+)
+FAILED, DECLINED = (
+    Outcome("failed", "it is greyed out", effect=EffectStatus.NOT_DISPATCHED),
+    Outcome("declined", "the user said no", effect=EffectStatus.NOT_DISPATCHED),
+)
 DONE = Call("done", {"message": "Saved."})
 
 
@@ -63,6 +70,17 @@ class PretendHands:
         if isinstance(outcome, Exception):
             raise outcome
         return outcome
+
+
+class InterruptingHands(PretendHands):
+    """Hands whose interruption carries its facts (round 3, R12)."""
+
+    def __init__(self, event: Interruption, *outcomes: Outcome | Exception) -> None:
+        super().__init__(*outcomes)
+        self.event = event
+
+    def interruption(self, _seen, _since: float) -> Interruption:
+        return self.event
 
 
 class CalmWatch:
@@ -127,7 +145,9 @@ def test_repeating_a_useless_step_is_noticed() -> None:
 
 
 def test_going_back_and_forth_is_noticed() -> None:
-    hands = PretendHands(*[Outcome("ok", f"change {i}") for i in range(20)], screens=("A", "B"))
+    hands = PretendHands(
+        *[Outcome("ok", f"change {i}", effect=EffectStatus.OBSERVED) for i in range(20)], screens=("A", "B")
+    )
     result = run(ScriptedPlanner(*(click(1 + i % 2) for i in range(20))), hands)
     assert result.end == "fail"
     assert len(hands.performed) < MAX_STEPS
@@ -149,10 +169,11 @@ def test_stop_guard_failure_and_planner_failure_end_the_task() -> None:
 
 
 def test_after_a_takeover_it_waits_and_looks_again() -> None:
-    watch, planner = CalmWatch(), ScriptedPlanner(click(), DONE)
-    result = run(planner, PretendHands(Interrupted()), watch)
+    # Incidental movement (no input in the target, same window in front, under four seconds) only waits and looks.
+    watch, planner = CalmWatch(), ScriptedPlanner(click(), click(), DONE)
+    result = run(planner, InterruptingHands(Interruption(), Interrupted()), watch)
     assert watch.waits == 1
-    assert "interrupted by the user" in planner.situations[1].history[0]
+    assert "intervened before the operation" in planner.situations[1].history[0]
     assert result.end == "done"
 
 
@@ -172,7 +193,14 @@ def test_plain_questions_skip_the_desktop() -> None:
 
 def test_looking_is_a_single_step_and_falls_back_to_planning() -> None:
     decider = OpinionatedDecider("look")
-    assert run(ScriptedPlanner(DONE), PretendHands(Outcome("ok", '"A cat."')), decider=decider).message == "A cat."
+    assert (
+        run(
+            ScriptedPlanner(DONE),
+            PretendHands(Outcome("ok", '"A cat."', effect=EffectStatus.OBSERVED)),
+            decider=decider,
+        ).message
+        == "A cat."
+    )
     planner = ScriptedPlanner(click(), DONE)
     assert run(planner, PretendHands(FAILED), decider=decider).end == "done"
     assert len(planner.situations) == 2

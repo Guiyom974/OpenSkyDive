@@ -129,6 +129,13 @@ class Config(BaseModel):
     blocked_windows: tuple[str, ...] = DEFAULT_BLOCKED_TITLES
     # Default pause length offered by "Pause confirmations..." (CR19).
     pause_minutes: int = Field(default=15, ge=1, le=23 * 60 + 59)
+    # Minutes without speech before hands-free goes to sleep and closes the microphone (round 3, R13); 0 = never.
+    hands_free_sleep_min: int = Field(default=10, ge=0, le=240)
+    # How many ordinary local-form writes one plan may propose together (round 3, R16). It stays at 1, so the
+    # batch execution never activates by itself; raising it is a product decision with qualified forms.
+    plan_ahead: int = Field(default=1, ge=1, le=3)
+    # Executables allowed for multi-field form batching (round 3, R16). The initial list is empty by design.
+    local_forms: frozenset[str] = Field(default_factory=frozenset)
     # Whether coding agents may use OpenSkyDive through `openskydive mcp` and the per-user pipe (CR11).
     mcp_agents: bool = True
     # Whether coding agents may get a picture of one window (CR11/CR19); off by default, and the person agrees once
@@ -149,17 +156,34 @@ class Config(BaseModel):
     mimo_model: str = Field(default="xiaomi/mimo-v2.6-flash", pattern=MODEL_NAME)
     claude_model: str = Field(default="sonnet", pattern=MODEL_NAME)
     poe_model: str = Field(default="claude-haiku-4.5", pattern=MODEL_NAME)
+    # The Poe model the planner looks things up with instead of asking (web-search class; empty: never search).
+    # claude-haiku-5.5 is the cheapest web-search model on api.poe.com/v1/models (checked 2026-12-19) and searches by
+    # default; a model whose "web_search" parameter defaults to false would answer without the web.
+    poe_search_model: str = Field(default="claude-haiku-5.5", max_length=80, pattern=r"^[A-Za-z0-9._/\-]*$")
+    # The model for search_web how=deep (open-ended research): gemini-3.8-flash, about 8x the quick model's cost
+    # (roughly 56 points a search). Empty: deep searches use poe_search_model too.
+    poe_search_deep_model: str = Field(default="gemini-3.8-flash", max_length=80, pattern=r"^[A-Za-z0-9._/\-]*$")
     # The most that one task may cost on Poe.
     poe_points: int = Field(default=2000, ge=0, le=100_000)
-    # A bigger model on this computer for texts, drafts and programs: "strata" (Qwen4 on Strata), or "" for Holo alone.
-    brain: Literal["", "strata"] = ""
-    brain_url: str = "http://127.0.0.1:8080"
+    # A bigger model on this computer for texts, drafts and programs: "magnitude", or "" for Holo alone.
+    # "strata" is a deprecated alias for "magnitude" (one migration notice); set brain_url to http://127.0.0.1:10100.
+    brain: Literal["", "magnitude", "strata"] = ""
+    brain_url: str = "http://127.0.0.1:10100"
     brain_jobs: tuple[BrainJob, ...] = ("split", "draft", "write", "code", "sort")
     # Folders besides Documents, Downloads and Desktop into which macros may save downloaded files.
     macro_folders: tuple[str, ...] = ()
-    # "manual": use a brain that is already running. "auto": start Strata after Holo and stop it at the end.
+    # "manual": use a brain that is already running. "auto": start Magnitude after Holo and stop it at the end.
     brain_start: Literal["manual", "auto"] = "manual"
-    # For "auto": the Strata run config to serve, and Strata Control's folder (empty: the newest installed one).
+    # The model the brain serves, as Magnitude knows it (owner/repo:QUANT). See also brain_drafter.
+    brain_model: str = Field(
+        default="OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS",
+        max_length=300,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9._\-/]*(?::[A-Za-z0-9._\-]+)?$",
+    )
+    # Magnitude drafter for the brain model: auto (the preselected one), none, built-in (MTP heads), a model id,
+    # a Hugging Face reference, or a GGUF path. Pull with: magnitude models pull <brain_model> --drafter <brain_drafter>
+    brain_drafter: str = Field(default="auto", max_length=400, min_length=1, pattern=r"^[A-Za-z0-9._:\\/\- ]+$")
+    # Deprecated and ignored: the Strata run config and Strata Control folder that brain_start = "auto" used before.
     brain_config: str = Field(default="", max_length=400)
     strata_control: str = Field(default="", max_length=400)
     # Web steps of macros through a browser in a profile of OpenSkyDive's own (CR9, CR16), after asking once per start.

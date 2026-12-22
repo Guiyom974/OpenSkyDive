@@ -20,7 +20,7 @@ from openskydive.macros import macro_name
 from openskydive.policy import Policy, Tier
 from openskydive.quick import quick_call
 from openskydive.recent import Recent
-from openskydive.steering import Earlier, steer
+from openskydive.steering import Earlier, correction
 from openskydive.voice import understand_reply
 
 FR = next(pack for pack in language.packs() if pack.code == "fr")
@@ -321,11 +321,10 @@ EARLIER = Earlier("envoie le mail à Marc", "envoie le mail à Marc send", "runn
 
 @pytest.mark.parametrize("french", ["non, n'envoie pas le mail", "en fait, n'envoie pas le mail"])
 def test_a_french_correction_takes_back_the_permission_to_send(french: str) -> None:
-    corrected = steer(english(french), EARLIER)
+    corrected = correction(english(french), EARLIER)
     assert corrected is not None
-    goal, said = corrected
-    assert "n'envoie pas" in goal
-    assert not {"envoie", "send"} & set(said.casefold().split())
+    assert "n'envoie pas" in corrected.goal
+    assert not {"envoie", "send"} & set(corrected.said.casefold().split())
 
 
 def test_a_correction_carries_the_command_it_contains() -> None:
@@ -394,8 +393,9 @@ def test_the_bar_shows_the_french_words_and_the_task_gets_the_english(monkeypatc
     app._tasks = SimpleNamespace(submit=lambda *args: submitted.append(args))  # type: ignore[assignment]
     app._request("Fais défiler vers le bas")
     assert shown == ["Fais défiler vers le bas"]
-    _work, goal, said, title, _stops = submitted[0]
-    assert (goal, said, title) == ("scroll down", "scroll down", "Fais défiler vers le bas")
+    _work, request = submitted[0]
+    assert (request.goal, request.said, request.shown) == ("scroll down", "scroll down", "Fais défiler vers le bas")
+    assert request.language == "fr"
     assert app._language == "fr"
     app._request("scroll up")
     assert app._language == ""

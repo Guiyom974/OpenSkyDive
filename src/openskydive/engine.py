@@ -187,6 +187,11 @@ class Engine:
     off: list[str] = field(default_factory=list)
     _job: _JobObject | None = None
 
+    def adopt(self, process: subprocess.Popen[bytes]) -> None:
+        """Tie another process the app started (the brain server) to this process's lifetime."""
+        self._job = self._job or _JobObject()
+        self._job.add(process)
+
     def start(self, wanted: tuple[ModelSpec, ...] = ALL_MODELS) -> Engine:
         """Start every wanted model that fits in free GPU memory, in parallel.
 

@@ -1,7 +1,7 @@
 """Chat requests to the local models, read piece by piece so that a stop takes effect in the middle of a reply.
 
 :func:`chat` sends one request. :class:`Server` and :class:`Route` decide which local model serves a job: Holo, or a
-bigger local model such as Qwen4 on Strata (the "brain") with Holo as the fallback when the brain fails.
+bigger local model such as Qwen4 on Magnitude (the "brain") with Holo as the fallback when the brain fails.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ class Budget:
 
 # Holo has 8,192 tokens per slot; a little over three characters are one token.
 SMALL = Budget(notes=6000, prompt=16_000, answer=2600)
-# A 32K context, as Strata serves Qwen4-35B-A3B.
+# A 32K context, as Magnitude serves Qwen4-35B-A3B for these jobs.
 BIG = Budget(notes=30_000, prompt=80_000, answer=8000)
 
 
@@ -58,6 +58,8 @@ class Server:
         probe: Callable[[], str] | None = None,
         on_down: Callable[[str], None] | None = None,
         clock: Callable[[], float] = time.monotonic,
+        drop: tuple[str, ...] = (),
+        send_model: bool = False,
     ) -> None:
         """Describe a server.
 
@@ -71,13 +73,24 @@ class Server:
                 always taken to be up.
             on_down: Told once, with a sentence for the user, when the server stops answering.
             clock: Seconds, for tests.
+            drop: Request fields this server does not understand and must not receive (such as llama.cpp's
+                ``chat_template_kwargs``, which Magnitude rejects beside ``reasoning_effort``).
+            send_model: Whether to name this server's model in every request (Magnitude needs it).
         """
         self.client, self.name, self.budget, self.extra = client, name, budget, dict(extra or {})
+        self.drop, self.send_model = drop, send_model
         self._probe, self._on_down, self._clock = probe, on_down, clock
         self._failures = 0
         self._down_since: float | None = None if up else clock()
         self._told = False
         self._lock = threading.Lock()
+
+    def shaped(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Prepare one request body for this server: drop fields it cannot read and name its model when needed."""
+        shaped = {key: value for key, value in body.items() if key not in self.drop}
+        if self.send_model:
+            shaped.setdefault("model", self.name)
+        return shaped
 
     def usable(self) -> bool:
         """Return whether to try this server now; one that is down is probed again after :data:`RETRY_AFTER_S`."""
@@ -157,7 +170,9 @@ class Route:
         """
         if self.fallback is None or self.server.usable():
             try:
-                text = chat(self.server.client, {**body, "id_slot": self.slot, **self.server.extra}, check)
+                text = chat(
+                    self.server.client, self.server.shaped({**body, "id_slot": self.slot, **self.server.extra}), check
+                )
             except ChatError:
                 if self.fallback is None:
                     raise
@@ -193,6 +208,8 @@ def chat(
     body: dict[str, Any],
     check: Callable[[], None] = lambda: None,
     on_piece: Callable[[str], None] | None = None,
+    on_meta: Callable[[dict[str, Any]], None] | None = None,
+    on_finish: Callable[[str], None] | None = None,
 ) -> str:
     """Send ``body`` to the chat endpoint and return the whole reply.
 
@@ -202,26 +219,55 @@ def chat(
         check: Called for every piece. Whatever it raises ends the reply and is passed on; the server notices the closed
             connection and stops generating.
         on_piece: Given every piece of text as it arrives, for a window that shows the reply while it is written.
+        on_meta: Given the server timing and usage events as they arrive, and one final local summary with
+            ``first_token_ms`` and ``total_ms``; measurements the server does not send arrive as ``None``
+            (round 3, R15).
+        on_finish: Given the server's ``finish_reason`` once it reports one (``stop``, ``length``, ...), so a caller
+            can tell a complete answer from one cut off at the output limit (CR35).
 
     Raises:
         ChatError: if the server fails or sends something unreadable.
     """
+    # A request that is already obsolete is not sent at all.
+    check()
+    started_ns = time.perf_counter_ns()
+    first_ns: int | None = None
     try:
         with client.stream("POST", "/v1/chat/completions", json={**body, "stream": True}) as response:
             response.raise_for_status()
             parts = []
-            for part in _pieces(response.iter_lines()):
+            for part in _pieces(response.iter_lines(), on_meta, on_finish):
                 check()
                 parts.append(part)
+                if part and first_ns is None:
+                    first_ns = time.perf_counter_ns()
                 if on_piece is not None and part:
                     on_piece(part)
+            # The reply may have ended between two checks; a reply for an obsolete request is not returned.
+            check()
+            if on_meta is not None:
+                # The prompt and the reply text are never handed to the callback, only measurements (R15).
+                on_meta(
+                    {
+                        "first_token_ms": None if first_ns is None else (first_ns - started_ns) / 1_000_000,
+                        "total_ms": (time.perf_counter_ns() - started_ns) / 1_000_000,
+                    }
+                )
             return "".join(parts)
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise ChatError(type(exc).__name__) from exc
 
 
-def _pieces(lines: Iterator[str]) -> Iterator[str]:
-    """Yield the text of each server-sent event."""
+def _pieces(
+    lines: Iterator[str],
+    on_meta: Callable[[dict[str, Any]], None] | None = None,
+    on_finish: Callable[[str], None] | None = None,
+) -> Iterator[str]:
+    """Yield the text of each server-sent event; hand statistics to ``on_meta`` and the finish reason to ``on_finish``.
+
+    The last event of a reply carries its finish reason (``stop``, ``length``, ...) and often no text; ``on_finish``
+    reports it so that a caller can continue an answer that was cut off (CR35).
+    """
     for line in lines:
         if not line.startswith("data: "):
             continue
@@ -231,6 +277,14 @@ def _pieces(lines: Iterator[str]) -> Iterator[str]:
         event = json.loads(data)
         if "error" in event:
             raise ValueError("the server reported an error")
+        # Statistics events carry no prompt and no reply text, only measurements; fields the server does not
+        # send arrive as None (round 3, R15).
+        if ("usage" in event or "timings" in event) and on_meta is not None:
+            on_meta({"usage": event.get("usage"), "timings": event.get("timings")})
         # The last event only carries statistics.
         if event["choices"]:
-            yield event["choices"][0]["delta"].get("content") or ""
+            choice = event["choices"][0]
+            finish = choice.get("finish_reason")
+            if finish and on_finish is not None:
+                on_finish(str(finish))
+            yield (choice.get("delta") or {}).get("content") or ""

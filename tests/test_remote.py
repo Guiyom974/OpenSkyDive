@@ -226,17 +226,22 @@ def test_phone_request_state_results_and_no_picture(tmp_path: Path) -> None:
         )
 
 
-def test_phone_can_answer_only_ordinary_question_for_same_device(tmp_path: Path) -> None:
+def test_phone_can_only_decline_its_own_question_never_approve_it(tmp_path: Path) -> None:
     with running(tmp_path) as (service, client, _submissions):
         device, key = paired(client, service)
         answers: list[bool] = []
         ordinary = Question("Continue?", "ordinary", strict=False, lasting=False)
         question_id = service.offer_question(ordinary, origin=f"remote:{device}", settle=answers.append)
-        response = signed_post(
+        approved = signed_post(
             client, "/api/question", {"id": question_id, "answer": True}, device, key, nonce="answer-ordinary"
         )
-        assert response.status_code == 200
-        assert answers == [True]
+        assert approved.status_code == 403
+        assert answers == []
+        declined = signed_post(
+            client, "/api/question", {"id": question_id, "answer": False}, device, key, nonce="decline-ordinary"
+        )
+        assert declined.status_code == 200
+        assert answers == [False]
 
         strict_answers: list[bool] = []
         strict = Question("Delete this file?", "lasting", strict=True, lasting=True)
@@ -250,6 +255,29 @@ def test_phone_can_answer_only_ordinary_question_for_same_device(tmp_path: Path)
             client, "/api/question", {"id": "unknown", "answer": False}, device, key, nonce="answer-unknown"
         )
         assert other.status_code == 404
+
+
+@pytest.mark.parametrize(("strict", "lasting"), [(False, False), (True, False), (False, True), (True, True)])
+def test_no_phone_answer_ever_approves_a_question_without_a_network(
+    tmp_path: Path, strict: bool, lasting: bool
+) -> None:
+    """The decision is made in the service itself, so this holds whatever the transport (owner decision 2026-12-20)."""
+    remote = remote_module()
+    service = remote.RemoteService(tmp_path, lambda *_args: {}, enabled=False)
+    answers: list[bool] = []
+    question_id = service.offer_question(
+        Question("Go on?", "test", strict=strict, lasting=lasting), origin="remote:phone-1", settle=answers.append
+    )
+    assert service.snapshot()["question"]["computer_only"] is True
+    with pytest.raises(remote.RemoteError) as refused:
+        service.answer_question("phone-1", {"id": question_id, "answer": True})
+    assert refused.value.status == 403
+    with pytest.raises(remote.RemoteError) as other:
+        service.answer_question("phone-2", {"id": question_id, "answer": False})
+    assert other.value.status == 403
+    assert answers == []
+    assert service.answer_question("phone-1", {"id": question_id, "answer": False}) == {"answered": False}
+    assert answers == [False]
 
 
 def test_invalid_hmac_is_logged_without_key_or_nonce(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -310,7 +338,6 @@ def make_app(running_count: int = 0):
     app.guard = SimpleNamespace(stops=0)
     app._show = lambda _display: None
     app._mark_screen = lambda: None
-    app._enqueue_hear_ms = lambda _ms: None
     app._update_queue = lambda: None
     return app
 
@@ -319,9 +346,9 @@ def test_app_submit_remote_runs_with_non_user_origin() -> None:
     app = make_app()
     result = app._submit_remote("pause the music", "en", "remote:device")
     assert result == {"accepted": True, "queued": False}
-    _function, args, kwargs = app._tasks.calls[0]
-    assert args[:3] == ("pause the music", "pause the music", "pause the music")
-    assert kwargs["origin"] == "remote:device"
+    _function, (request,), _kwargs = app._tasks.calls[0]
+    assert (request.goal, request.said, request.shown) == ("pause the music", "pause the music", "pause the music")
+    assert request.origin == "remote:device" and request.owner_words == ""
 
 
 def test_app_submit_remote_queues_origin_and_refuses_full_queue() -> None:

@@ -75,7 +75,7 @@ def _guarded(prompt: str) -> str:
 class LocalHelper(Helper):
     """A model on this computer: Holo, or the bigger local model when one runs. Nothing leaves the computer.
 
-    Holo is small and only good for short scripts; Qwen4 on Strata also manages web pages.
+    Holo is small and only good for short scripts; Qwen4 on Magnitude also manages web pages.
     """
 
     name = "local"

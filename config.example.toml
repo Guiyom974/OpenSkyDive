@@ -78,20 +78,35 @@ mimo_model = "xiaomi/mimo-v2.6-flash"
 claude_model = "sonnet"
 poe_model = "claude-haiku-4.5"
 poe_points = 2000
+# The Poe model the planner looks things up with instead of asking you (web-search class; the query leaves the
+# computer to Poe and the answer is only ever untrusted text). Empty: never search. The default is the cheapest
+# web-search model on api.poe.com/v1/models (checked 2026-12-19): about 7 Poe points per search.
+poe_search_model = "claude-haiku-5.5"
+# The model for how=deep searches (open-ended research): gemini-3.8-flash costs about 8x the quick one
+# (roughly 56 points a search). Empty: deep searches use the quick model too.
+poe_search_deep_model = "gemini-3.8-flash"
 
-# A bigger model on this computer for texts, macro drafts and programs, such as Qwen4 on Strata. Holo keeps seeing and
-# clicking. Nothing leaves the computer; if it stops answering, Holo takes over. Empty: Holo does everything.
+# A bigger model on this computer for texts, macro drafts and programs, such as Qwen4 on Magnitude. Holo keeps seeing
+# and clicking. Nothing leaves the computer; if it stops answering, Holo takes over. Empty: Holo does everything.
+# "strata" is a deprecated name for "magnitude" and still works (with one notice); set the url below to 10100.
 brain = ""
-# Only an address of this computer: http://127.0.0.1:<port> or http://[::1]:<port>.
-brain_url = "http://127.0.0.1:8080"
+# Only an address of this computer: http://127.0.0.1:<port> or http://[::1]:<port>. Magnitude serves here.
+brain_url = "http://127.0.0.1:10100"
 # Which jobs it takes: "split" (requests with several steps), "draft" (macros), "write" (mails, notes, answers),
 # "code" (programs, when coder = "local"), "sort" (what kind of request it is, only when d1-2B does not fit).
 brain_jobs = ["split", "draft", "write", "code", "sort"]
-# "manual": use a brain that you started. "auto": OpenSkyDive starts Strata after Holo with the run config below, keeps
-# only the GPU memory free that Strata needs for itself, and stops it when OpenSkyDive closes.
+# "manual": use a brain that you started. "auto": OpenSkyDive starts Magnitude after Holo, keeps the GPU reserve below
+# free through `magnitude memory set`, and stops the server when OpenSkyDive closes (only a server it started itself).
 brain_start = "manual"
-brain_config = ""        # for example "C:/Models/Strata-custom/swift-qwen4-heretic-iq4xs/run-config.json"
-strata_control = ""      # empty: the newest folder in %LOCALAPPDATA%/Strata/components/control
+# The model the brain serves, as Magnitude knows it: owner/repo:QUANT. UD-IQ4_XS is the default 4-bit; that repo's
+# ladder has no UD-Q4_K_XL — its other 4-bit option is Q4_K (what Magnitude recommends here), and UD-Q5_K_XL is the
+# larger, higher-quality choice. Install with: magnitude models pull <brain_model> --drafter <brain_drafter>
+brain_model = "OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS"
+# Magnitude drafter: auto (the preselected one, DFlash2 here), none, built-in (the model's MTP heads), a model id,
+# a Hugging Face reference, or a GGUF path.
+brain_drafter = "auto"
+brain_config = ""        # deprecated and ignored (was the Strata run config)
+strata_control = ""      # deprecated and ignored (was the Strata Control folder)
 
 # Web steps of macros through "the OpenSkyDive browser": Firefox, Microsoft Edge or Google Chrome in a profile of its
 # own (data/browser-profile, data/browser-profile-edge, or data/browser-profile-chrome), controlled over its automation

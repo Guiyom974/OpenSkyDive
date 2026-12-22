@@ -20,7 +20,7 @@ from typing import Any
 
 from openskydive import screens, windows
 from openskydive.browser_bridge import ERROR_PAGES, Bridge, BridgeError, BridgeGone, Visit, pick_link
-from openskydive.desktop import PAGE_LOAD_S, Desktop, Outcome, _ForegroundDeclined, why_not_open
+from openskydive.desktop import NO_ANSWER, PAGE_LOAD_S, Desktop, Outcome, _ForegroundDeclined, why_not_open
 from openskydive.errands import Mail
 from openskydive.geometry import Rect
 from openskydive.keys import parse
@@ -61,7 +61,8 @@ def _need(stop: Outcome | None) -> None:
     """Turn a refusal by the policy or the user into an error."""
     if stop is not None:
         declined = stop.status == "declined"
-        raise StepError("you did not agree" if declined else stop.text, fatal=declined)
+        no = "nobody answered the question" if stop.text == NO_ANSWER else "you did not agree"
+        raise StepError(no if declined else stop.text, fatal=declined)
 
 
 class WebDesk(Desktop):

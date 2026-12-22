@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from openskydive.background import FOREGROUND_QUESTION
-from openskydive.desktop import Interface, Outcome, Question
+from openskydive.desktop import NO_ANSWER, Interface, Outcome, Question
 from openskydive.geometry import Point, Rect
 from openskydive.guard import Interrupted
 from openskydive.inputs import MAX_HOLD_S, MIN_HOLD_S
@@ -592,7 +592,8 @@ class RepeatRunner:
             if outcome.refused:
                 return RepeatResult(rounds, "refused", f"Stopped after {_plural(rounds)}: {outcome.text}.")
             if outcome.status == "declined":
-                return RepeatResult(rounds, "declined", f"Stopped after {_plural(rounds)}; you said no.")
+                why = "nobody answered" if outcome.text == NO_ANSWER else "you said no"
+                return RepeatResult(rounds, "declined", f"Stopped after {_plural(rounds)}; {why}.")
             if outcome.status == "failed":
                 return RepeatResult(rounds, "failed", f"Stopped after {_plural(rounds)}: {outcome.text}.")
 

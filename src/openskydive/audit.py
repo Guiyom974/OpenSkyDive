@@ -333,13 +333,20 @@ class Audit:
                 entry["task"] = self._task_id
         self._write(entry)
 
-    def confirmation(self, strict: bool, approved: bool, *, waived: bool = False, question: str = "") -> None:
-        """Record that the user was asked, and the answer; ``waived`` when a pause answered yes without asking."""
+    def confirmation(
+        self, strict: bool, approved: bool, *, waived: bool = False, question: str = "", ended: str = ""
+    ) -> None:
+        """Record that the user was asked, and the answer; ``waived`` when a pause answered yes without asking.
+
+        ``ended`` is how the question ended without an answer: ``expired``, ``withdrawn`` or ``stopped``.
+        """
         entry: dict[str, object] = {"event": "confirm", "strict": strict, "approved": approved}
         if self._task_id:
             entry["task"] = self._task_id
         if waived:
             entry["waived"] = True
+        if ended:
+            entry["ended"] = ended
         if safe_q := _sanitize_question(question):
             entry["question"] = safe_q
         self._write(entry)

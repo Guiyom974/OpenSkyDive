@@ -24,9 +24,11 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 from openskydive import language
-from openskydive.desktop import Interface, Outcome
+from openskydive.desktop import EffectStatus, Interface, Outcome
+from openskydive.execution import ReviewRequired
 from openskydive.geometry import Point, Rect
 from openskydive.keys import UnknownKeyError, parse
+from openskydive.limits import Constraints
 from openskydive.ocr import words_match
 from openskydive.state import Element, Snapshot, Window, clean, word_list
 from openskydive.tools import Call
@@ -293,6 +295,8 @@ class Preview:
     # What the planner said comes after these steps, in a window that is not open yet.
     then: str
     made: float
+    # What the owner restricted in that request; ``None`` lets the policy read it from ``said`` (round 3, R04).
+    constraints: Constraints | None = None
 
     def listing(self) -> str:
         """Return the numbered steps for the bar, and what comes after them."""
@@ -396,25 +400,25 @@ class Marker:
         """
         if call.tool == "clear_annotations" and self._mode == "preview":
             # The marks of the preview are what the user is shown; only the user takes them away.
-            return Outcome("ok", PREVIEWED)
+            return Outcome("ok", PREVIEWED, effect=EffectStatus.NOT_DISPATCHED)
         if call.tool in LOOKING:
             return self._desk.perform(call, seen, goal)
         if refused := self._desk.may_mark(call, seen):
             return refused
         if self._mode == "guide" and call.tool == "remember":
-            return Outcome("failed", GUIDE_SAVES_NOTHING)
+            return Outcome("failed", GUIDE_SAVES_NOTHING, effect=EffectStatus.NOT_DISPATCHED)
         if self._mode == "preview":
             if any(_same_call(p.call, call) for p in self.planned):
-                return Outcome("ok", ALREADY_SHOWN)
+                return Outcome("ok", ALREADY_SHOWN, effect=EffectStatus.NOT_DISPATCHED)
             if any(p.call.tool in OPENS_ANOTHER for p in self.planned):
-                return Outcome("ok", NEEDS_NEW_WINDOW)
+                return Outcome("ok", NEEDS_NEW_WINDOW, effect=EffectStatus.NOT_DISPATCHED)
         planned = self._planned(call, seen)
         self.planned.append(planned)
         rect, style = self._where(planned, seen)
         if self._mode == "preview":
             if rect is not None:
                 self._ui.annotate(rect, style, self._label(planned), PREVIEW_MARK_S)
-            return Outcome("ok", PREVIEWED)
+            return Outcome("ok", PREVIEWED, effect=EffectStatus.NOT_DISPATCHED)
         element = seen.element(call.args["element"]) if "element" in call.args else None
         return self._guide(planned, rect, element)
 
@@ -481,10 +485,10 @@ class Marker:
                 self._guard.check_running()
                 if self._stuck.is_set():
                     self._stuck.clear()
-                    return Outcome("failed", STUCK)
+                    return Outcome("failed", STUCK, effect=EffectStatus.NOT_DISPATCHED)
                 if glance() != before:
                     self._settle(glance, SETTLE_TYPING_S if planned.call.tool == "write" else SETTLE_S)
-                    return Outcome("ok", GUIDE_DID)
+                    return Outcome("ok", GUIDE_DID, effect=EffectStatus.NOT_DISPATCHED)
                 if time.monotonic() > deadline:
                     raise GuideIdleError("nothing changed")
                 time.sleep(GLANCE_S)
@@ -601,6 +605,9 @@ def replay(
         started = time.perf_counter()
         outcome = desk.perform(call, seen, preview.goal)
         done(planned, call, seen, outcome, (time.perf_counter() - started) * 1000)
+        if outcome.requires_review:
+            # Unknown effect: the replay stops and the owner checks before anything else starts (round 3, R09).
+            raise ReviewRequired("a step of the preview may or may not have worked")
         if outcome.status == "declined":
             return Halt(planned.number, "Okay, I left it.")
         if outcome.status == "failed":

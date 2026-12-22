@@ -27,7 +27,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from openskydive.agent import Agent
-from openskydive.desktop import Outcome, Question
+from openskydive.desktop import EffectStatus, Outcome, Question
 from openskydive.experience import ExperienceStore, Learner, ReplayGate
 from openskydive.geometry import Layout, Monitor, Point, Rect
 from openskydive.planner import Situation
@@ -139,7 +139,7 @@ class _Desk:
 
     def perform(self, _call: Call, _seen: Snapshot, _goal: str) -> Outcome:
         self.performed += 1
-        return Outcome("ok", "it worked")
+        return Outcome("ok", "it worked", effect=EffectStatus.OBSERVED)
 
 
 class _Watch:

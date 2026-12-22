@@ -1,4 +1,4 @@
-"""A plain conversation with the brain (the bigger local model on Strata), for the chat window of the right-click menu.
+"""A plain conversation with the brain (the bigger local model on Magnitude), for the right-click chat window.
 
 The chat only talks. The model sees the user's messages and its own replies, nothing of the screen, and none of its
 words become actions. The history lives in memory until the app quits and is never written to disk; when it grows
@@ -20,6 +20,13 @@ from openskydive.chat import BIG, ChatError, chat
 MAX_MESSAGE_CHARS = 8000
 # Tokens of one reply; long enough for a page of text or a function.
 ANSWER_TOKENS = 4000
+# What the model is asked when its answer was cut off at the output limit (CR35).
+CONTINUE_PROMPT = (
+    "Your previous answer was cut off at the output limit. Continue it exactly where it stopped, "
+    "without repeating anything you already wrote."
+)
+# A cut-off answer is continued at most this many times, so a model that never stops cannot fill the chat.
+MAX_CONTINUATIONS = 3
 SYSTEM = (
     "You are the assistant in the chat window of OpenSkyDive, running entirely on the user's own computer. "
     "You cannot see the screen or act on the computer from this chat; you only talk. "
@@ -87,23 +94,48 @@ class Conversation:
             written.append(part)
             on_piece(part)
 
-        body = {
-            "messages": [{"role": "system", "content": SYSTEM}, *history],
-            "max_tokens": self._answer,
-            # Strata's Qwen4 thinks before answering unless told not to; a chat wants the answer.
-            "reasoning_effort": "none",
-        }
+        base = [{"role": "system", "content": SYSTEM}, *history]
+        messages = list(base)
+        reply = ""
         try:
             check()
-            reply = chat(self._client, body, check, piece)
+            continuations = 0
+            while True:
+                finish = ""
+
+                def heard(reason: str) -> None:
+                    nonlocal finish
+                    finish = reason
+
+                body = {
+                    "messages": messages,
+                    "max_tokens": self._answer,
+                    # Qwen4 thinks before answering unless told not to; a chat wants the answer.
+                    "reasoning_effort": "none",
+                }
+                part = chat(self._client, body, check, piece, on_finish=heard)
+                reply += part
+                # An answer cut off at the output limit is continued where it stopped (CR35), a bounded number of
+                # times; the conversation keeps one user turn and one combined assistant turn.
+                if finish != "length" or continuations >= MAX_CONTINUATIONS:
+                    break
+                continuations += 1
+                messages = [
+                    *base,
+                    {"role": "assistant", "content": reply},
+                    {"role": "user", "content": CONTINUE_PROMPT},
+                ]
         except Stopped:
             reply = "".join(written)
             if not reply:
                 self._take_back()
                 raise
         except ChatError:
-            self._take_back()
-            raise
+            if not written:
+                self._take_back()
+                raise
+            # A continuation that fails keeps the part already shown, as a stopped reply does.
+            reply = "".join(written)
         with self._lock:
             self._turns.append({"role": "assistant", "content": reply})
         return reply

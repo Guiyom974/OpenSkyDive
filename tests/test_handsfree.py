@@ -11,7 +11,7 @@ import pytest
 from conftest import MAIN, element, snapshot, window
 from openskydive import lookout, routines, startup
 from openskydive.agent import Agent, Result
-from openskydive.desktop import Desktop, Outcome
+from openskydive.desktop import Desktop, EffectStatus, Outcome
 from openskydive.geometry import Rect
 from openskydive.lookout import Condition, Lookout
 from openskydive.macro_maker import Maker
@@ -22,7 +22,7 @@ from openskydive.quick import quick_call
 from openskydive.recent import AGAIN_S, EXPLAIN_S, NUMBERS_S, Recent, worth_a_number
 from openskydive.routines import RoutineError, Routines
 from openskydive.session import Session
-from openskydive.steering import MAX_GOAL, Earlier, steer
+from openskydive.steering import MAX_GOAL, Earlier, correction
 from openskydive.tools import Call
 from test_agent import DONE, CalmWatch, PretendHands, ScriptedPlanner
 
@@ -163,7 +163,9 @@ def test_numbers_are_shown_and_go_with_the_next_action(monkeypatch) -> None:
     hands, screen = desk("show numbers", recent)
     outcome = hands.perform(Call("show_numbers", {}), THREE, "show numbers")
     assert (outcome.status, len(screen.numbers), recent.numbers_shown) == ("ok", 3, True)
-    monkeypatch.setattr(hands, "_do_scroll", lambda *_args: Outcome("ok", "moved"), raising=False)
+    monkeypatch.setattr(
+        hands, "_do_scroll", lambda *_args: Outcome("ok", "moved", effect=EffectStatus.OBSERVED), raising=False
+    )
     hands.perform(Call("scroll", {"direction": "down"}), THREE, "scroll down")
     assert (screen.numbers, recent.numbers_shown) == ([], False)
 
@@ -250,7 +252,7 @@ def test_the_agent_remembers_commands_but_not_clicks() -> None:
 def test_again_at_the_end_of_a_page_is_reported_not_planned() -> None:
     recent, planner = Recent(), ScriptedPlanner(DONE)
     recent.did(Call("scroll", {"direction": "down"}))
-    hands = PretendHands(Outcome("failed", "nothing moved"))
+    hands = PretendHands(Outcome("failed", "nothing moved", effect=EffectStatus.NOT_DISPATCHED))
     result = Agent(planner, hands, CalmWatch(), recent=recent).run("again")
     assert (result.end, planner.situations) == ("fail", [])
 
@@ -349,6 +351,9 @@ class Quiet:
     """A guard that only takes note of new tasks."""
 
     stops = 0
+
+    def check_running(self) -> None:
+        pass
 
     def clear_stop(self, _upto=None) -> None:
         pass
@@ -542,34 +547,34 @@ RUNNING = Earlier("open Notepad and type hello", "open Notepad and type hello", 
     "said", ["No, type good morning instead", "actually use Paint", "make it shorter", "and save it", "in red instead"]
 )
 def test_a_correction_keeps_the_old_request(said: str) -> None:
-    goal, own_words = steer(said, RUNNING)
-    assert goal.startswith(RUNNING.goal)
-    assert said in goal
-    assert "notepad" in own_words.casefold()
+    change = correction(said, RUNNING)
+    assert change.goal.startswith(RUNNING.goal)
+    assert said in change.goal
+    assert "notepad" in change.said.casefold()
 
 
 @pytest.mark.parametrize(
     "said", ["open Paint", "what is two plus two?", "no", "wait.", "notes", "android phone prices"]
 )
 def test_other_requests_replace_the_old_one(said: str) -> None:
-    assert steer(said, RUNNING) is None
+    assert correction(said, RUNNING) is None
 
 
 def test_taking_back_takes_the_permission_back() -> None:
     earlier = Earlier("send the mail to Marek", "send the mail to Marek", "running")
-    _, said = steer("no, don't send it, make it shorter", earlier)
-    assert not Policy(said).user_named("Send")
-    assert Policy(steer("and send it to Ana as well", earlier)[1]).user_named("Send")
+    change = correction("no, don't send it, make it shorter", earlier)
+    assert not Policy(change.said, constraints=change.constraints).user_named("Send")
+    assert Policy(correction("and send it to Ana as well", earlier).said).user_named("Send")
 
 
 def test_a_finished_request_permits_nothing_any_more() -> None:
-    goal, said = steer("make it shorter", Earlier("send the mail", "send the mail", "done"))
-    assert said == "make it shorter"
-    assert "done already" in goal
+    change = correction("make it shorter", Earlier("send the mail", "send the mail", "done"))
+    assert change.said == "make it shorter"
+    assert "done already" in change.goal
 
 
 def test_corrections_do_not_pile_up_without_end() -> None:
-    assert steer("no, the other one", Earlier("x" * (MAX_GOAL + 1), "x", "running")) is None
+    assert correction("no, the other one", Earlier("x" * (MAX_GOAL + 1), "x", "running")) is None
 
 
 def test_risky_words_are_removed() -> None:

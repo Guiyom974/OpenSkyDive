@@ -141,6 +141,27 @@ def _https_url(site: str) -> str:
     return urlunsplit(("https", host, f"{slash}{path}" if slash else "", "", ""))
 
 
+def first_site(request: str) -> str | None:
+    """Return the web site named as the first step of a longer request (``"open kimi.ai then ..."``), if any.
+
+    A request with more than one step is planned as a whole, so a named site would otherwise be improvised into a
+    search page instead of being opened (live report); the loop opens it directly and plans the rest around it.
+    """
+    head = re.split(r"\s+(?:then|and then|after that|afterwards|afterward|, then)\s+", request.casefold(), maxsplit=1)[
+        0
+    ]
+    text = _plain(re.sub(r"[!?,]+|\.(?=\s|$)", " ", head))
+    found = _WEB.fullmatch(text)
+    if found is None:
+        return None
+    site = found["site"]
+    if (address := _ADDRESS.fullmatch(site)) and site.rpartition(".")[2].split("/")[0] not in _FILE_ENDINGS:
+        # Same construction as _web_site: the host is what _ADDRESS matched (letters, digits, hyphens), and the URL
+        # is built from its parts, never by pasting into a string (the semgrep fix of 5918c33).
+        return address[0] if "://" in address[0] else _https_url(address[0])
+    return None
+
+
 def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
     """Recognise a request to open one web site, by its address or by a one-word name with "site" or "in a new tab".
 

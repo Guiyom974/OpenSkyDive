@@ -434,7 +434,11 @@ class RemoteService:
             }
 
     def offer_question(self, question: Question, *, origin: str, settle: Callable[[bool], None]) -> str:
-        """Mirror one question; only ordinary answers from the same paired device can call ``settle``."""
+        """Mirror one question; the paired device that asked may only decline it, never approve it.
+
+        ``settle`` is only ever called with ``False``: text or taps from the phone are never the owner's approval, so a
+        "yes" must be given at the computer (owner decision, 2026-12-20).
+        """
         question_id = secrets.token_urlsafe(12)
         with self._state_lock:
             self._question = {
@@ -443,6 +447,8 @@ class RemoteService:
                 "why": clean(question.why, TEXT_CAP),
                 "strict": question.strict,
                 "lasting": question.lasting,
+                # The page shows that a yes is only possible at the computer; it may still say no.
+                "computer_only": True,
                 "_origin": origin,
                 "_settle": settle,
             }
@@ -455,7 +461,7 @@ class RemoteService:
                 self._question = None
 
     def answer_question(self, device: str, payload: dict[str, object]) -> dict[str, object]:
-        """Allow an ordinary answer only for the device that started the task; strict/lasting always return 403."""
+        """Let the device that started the task decline its question; any "yes" from a phone returns 403."""
         question_id, answer = payload.get("id"), payload.get("answer")
         if not isinstance(question_id, str) or not isinstance(answer, bool):
             raise RemoteError(400, "question answer needs an id and a boolean answer")
@@ -465,8 +471,9 @@ class RemoteService:
                 raise RemoteError(404, "question is no longer open")
             if question.get("_origin") != f"remote:{device}":
                 raise RemoteError(403, "this question belongs to another device")
-            if question.get("strict") or question.get("lasting"):
-                raise RemoteError(403, "answer this question at the computer")
+            if answer:
+                # The phone is never the owner's approval, whatever the question (owner decision, 2026-12-20).
+                raise RemoteError(403, "answer yes at the computer; the phone cannot approve")
             settle = question.get("_settle")
             self._question = None
         if callable(settle):

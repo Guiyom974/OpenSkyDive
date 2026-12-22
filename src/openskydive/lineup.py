@@ -1,14 +1,15 @@
-"""Which local models run together on one GPU and in RAM (CR2): Holo, the d1-2B sorter and the brain on Strata.
+"""Which local models run together on one GPU and in RAM (CR2): Holo, the d1-2B sorter and the brain on Magnitude.
 
 Three servers compete for one card: Holo (needed), the brain (the biggest gain per gigabyte for texts, see
 :mod:`openskydive.chat`) and d1-2B (sorts requests in 27 ms). :func:`plan_lineup` decides, from measured needs, which
 start and in which order; :class:`BrainDecider` lets the brain sort requests when d1-2B does not fit;
-:class:`BrainProcess` starts and stops a Strata server that the app owns; :class:`MemoryWatch` warns once when RAM runs
-low. Nothing here stops a server that the app did not start.
+:class:`BrainProcess` starts and stops a Magnitude server that the app owns; :class:`MemoryWatch` warns once when RAM
+runs low. Nothing here stops a server that the app did not start.
 
 Measured on an RTX 5080 Laptop (16 GB) with 64 GB RAM, 17 December 2026: Holo 4,600 MiB (peak 4,749), d1-2B 3,400 MiB,
-Strata with Qwen4 IQ4_XS about 8 GB with a 7,000 MiB reserve; a late allocation of about 2,100 MiB after Strata's expert
-cache can take the room meant for Holo.
+and a brain engine with Qwen4 IQ4_XS about 8 GB plus a late allocation of about 2,100 MiB after its expert cache.
+Magnitude self-tunes its own placement; the reserves here keep the old guarantees (a hand-started brain leaves room for
+Holo and d1-2B; an app-started brain keeps room for its own late buffers).
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -35,12 +37,12 @@ log = logging.getLogger(__name__)
 HOLO_PEAK_MIB = 4749
 DECIDER_MIB = 3400
 MARGIN_MIB = 600
-# What Strata took after its expert cache was written, in the measured runs.
-STRATA_LATE_MIB = 2100
-# The least GPU memory worth giving Strata: what it used besides its expert cache in the measured IQ4_XS run (dense
+# What a brain engine took after its expert cache was written, in the measured runs (was STRATA_LATE_MIB).
+BRAIN_LATE_MIB = 2100
+# The least GPU memory worth giving the brain: what it used besides its expert cache in the measured IQ4_XS run (dense
 # weights, draft layer, head, KV cache and buffers: about 4.5 GB), plus a 1 GB expert cache.
-STRATA_MIN_MIB = 5632
-# Experts of Qwen4 IQ4_XS in RAM, plus Strata's own headroom.
+BRAIN_MIN_MIB = 5632
+# Experts of Qwen4 IQ4_XS in RAM, plus the brain engine's own headroom.
 BRAIN_RAM_MIB = 16_640 + 8192
 LOW_RAM_MIB = 3072
 LOW_COMMIT_MIB = 4096
@@ -49,7 +51,7 @@ WATCH_EVERY_S = 30.0
 
 @dataclass(frozen=True)
 class Lineup:
-    """The plan: which models start (in this order), the GPU reserve to give Strata, and what to tell the user."""
+    """The plan: which models start (in this order), the GPU reserve to give the brain, and what to tell the user."""
 
     start: tuple[str, ...]
     off: tuple[str, ...]
@@ -58,14 +60,15 @@ class Lineup:
     notes: tuple[str, ...] = field(default=())
 
 
-def strata_reserve(with_decider: bool) -> int:
-    """Return the reserve to give a Strata server that starts BEFORE OpenSkyDive, so that Holo (and d1-2B) still fit."""
-    reserve = HOLO_PEAK_MIB + MARGIN_MIB + STRATA_LATE_MIB
+def brain_reserve(with_decider: bool) -> int:
+    """Return the reserve to give a brain server that starts BEFORE OpenSkyDive, so that Holo (and d1-2B) still fit."""
+    reserve = HOLO_PEAK_MIB + MARGIN_MIB + BRAIN_LATE_MIB
     return reserve + (DECIDER_MIB if with_decider else 0)
 
 
-# When the app starts Strata itself, Holo and d1-2B are already loaded: Strata only keeps room for its own late buffers.
-AFTER_OUR_MODELS_RESERVE_MIB = STRATA_LATE_MIB + MARGIN_MIB
+# When the app starts the brain itself, Holo and d1-2B are already loaded: the brain only keeps room for its own late
+# buffers.
+AFTER_OUR_MODELS_RESERVE_MIB = BRAIN_LATE_MIB + MARGIN_MIB
 
 
 def plan_lineup(free_gpu_mib: int, free_ram_mib: int, *, want_brain: bool, want_decider: bool) -> Lineup:
@@ -81,7 +84,7 @@ def plan_lineup(free_gpu_mib: int, free_ram_mib: int, *, want_brain: bool, want_
     """
     start, off, notes = ["holo"], [], []
     left = free_gpu_mib - HOLO_PEAK_MIB - MARGIN_MIB
-    brain_needs = STRATA_MIN_MIB + AFTER_OUR_MODELS_RESERVE_MIB
+    brain_needs = BRAIN_MIN_MIB + AFTER_OUR_MODELS_RESERVE_MIB
     brain = want_brain and left >= brain_needs and free_ram_mib >= BRAIN_RAM_MIB
     if want_brain and not brain:
         off.append("brain")
@@ -232,21 +235,17 @@ class MemoryWatch:
                 log.warning("cannot read memory: %s", exc)
 
 
-_RESERVE = re.compile(r"^\d{3,6}$")
-_VERSION = re.compile(r"^\d+(?:\.\d+)*$")
-
-
-def find_control(root: Path | None = None) -> Path | None:
-    """Return the newest Strata Control folder (``%LOCALAPPDATA%/Strata/components/control/<version>``), or None."""
-    base = root or Path(os.environ.get("LOCALAPPDATA", "")) / "Strata" / "components" / "control"
-    if not base.is_dir():
-        return None
-    versions = [p for p in base.iterdir() if p.is_dir() and _VERSION.match(p.name) and (p / "python").is_dir()]
-    return max(versions, key=lambda p: tuple(int(part) for part in p.name.split(".")), default=None)
+def find_magnitude() -> Path | None:
+    """Return the Magnitude CLI (on PATH, else the per-user installer folder), or None if it is not installed."""
+    found = shutil.which("magnitude")
+    if found:
+        return Path(found)
+    candidate = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Magnitude CLI" / "magnitude.exe"
+    return candidate if candidate.is_file() else None
 
 
 def port_of(url: str) -> int:
-    """Return the port of a loopback address such as ``http://127.0.0.1:8080``.
+    """Return the port of a loopback address such as ``http://127.0.0.1:10100``.
 
     Raises:
         ValueError: if the address has no port.
@@ -257,55 +256,41 @@ def port_of(url: str) -> int:
     return int(match.group(1))
 
 
-def config_with_reserve(run_config: Path, reserve_mib: int, out: Path) -> Path:
-    """Write a copy of a Strata run config with ``--vram-reserve-mib`` set to ``reserve_mib``; return the copy's path.
-
-    Raises:
-        ValueError: if the run config has no reserve setting to change.
-    """
-    data = json.loads(run_config.read_text(encoding="utf-8"))
-    changed = False
-    for key in ("args", "args_written"):
-        args = data.get(key)
-        if not isinstance(args, list):
-            continue
-        for i, value in enumerate(args[:-1]):
-            if value == "--vram-reserve-mib" and _RESERVE.match(str(args[i + 1])):
-                args[i + 1] = str(reserve_mib)
-                changed = True
-    if not changed:
-        raise ValueError(f"{run_config.name} has no --vram-reserve-mib to set")
-    out.write_text(json.dumps(data, indent=1), encoding="utf-8")
-    return out
-
-
 class BrainProcess:
-    """A Strata server that the app starts (``brain_start = "auto"``) and stops again; never one it did not start."""
+    """A Magnitude server that the app starts (``brain_start = "auto"``) and stops again; never one it did not start."""
 
-    def __init__(self, control: Path, run_config: Path, port: int, log_file: Path) -> None:
+    def __init__(
+        self,
+        exe: Path,
+        port: int,
+        log_file: Path,
+        *,
+        adopt: Callable[[subprocess.Popen[bytes]], None] | None = None,
+    ) -> None:
         """Describe the server.
 
         Args:
-            control: Strata Control's folder, which holds its own Python and the ``serve`` package.
-            run_config: The run config to serve (written by Strata or by hand).
-            port: The port of ``brain_url``.
+            exe: The Magnitude CLI.
+            port: The port of ``brain_url``; given to the child as ``MAGNITUDE_PORT``.
             log_file: Where the server's output goes.
+            adopt: Ties the child to the app's Windows job object so it cannot outlive the app (see
+                :meth:`openskydive.engine.Engine.adopt`).
         """
-        # The server runs in Strata Control's folder, so every path it gets must be absolute.
-        self._control, self._config, self._log_file = control.resolve(), run_config.resolve(), log_file.resolve()
+        self._exe, self._log_file = exe.resolve(), log_file.resolve()
         self._port = port
+        self._adopt = adopt
         self._process: subprocess.Popen[bytes] | None = None
 
     def problem(self) -> str:
         """Return what is missing to start the server, or an empty string."""
-        if not (self._control / "python" / "python.exe").is_file():
-            return f"Strata Control was not found in {self._control}"
-        if not self._config.is_file():
-            return f"the run config {self._config} is missing"
+        if not self._exe.is_file():
+            return f"Magnitude was not found at {self._exe}"
         return ""
 
-    def start(self, reserve_mib: int, wait_s: float = 600.0, ready: Callable[[], bool] = lambda: False) -> bool:
-        """Start the server with ``reserve_mib`` of GPU memory kept free and wait until ``ready`` says it answers.
+    def start(self, reserve_mib: int, wait_s: float = 120.0, ready: Callable[[], bool] = lambda: False) -> bool:
+        """Start ``magnitude serve`` and wait until ``ready`` says it answers, then apply the GPU reserve.
+
+        A server that already answers is used as it is: this object starts nothing and later stops nothing.
 
         Returns:
             Whether it answered within ``wait_s``.
@@ -313,45 +298,48 @@ class BrainProcess:
         if self.problem():
             log.warning("brain not started: %s", self.problem())
             return False
-        config = config_with_reserve(self._config, reserve_mib, self._log_file.with_suffix(".run-config.json"))
-        command = [
-            str(self._control / "python" / "python.exe"),
-            "-m",
-            "serve.server",
-            "--engine",
-            "strata",
-            "--config",
-            str(config),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self._port),
-            "--parallel",
-            "1",
-        ]
+        if ready():
+            return True
         with self._log_file.open("ab") as out:
             self._process = subprocess.Popen(  # noqa: S603 - fixed program and arguments, no shell
-                command,
-                cwd=self._control,
+                [str(self._exe), "serve"],
+                env={**os.environ, "MAGNITUDE_PORT": str(self._port)},
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
+        if self._adopt is not None and self._process is not None:
+            self._adopt(self._process)
         deadline = time.monotonic() + wait_s
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 log.warning("the brain server ended with %s", self._process.returncode)
                 return False
             if ready():
+                self._set_reserve(reserve_mib)
                 return True
             time.sleep(2.0)
         return False
 
+    def _set_reserve(self, reserve_mib: int) -> None:
+        """Keep the measured GPU reserve free through Magnitude's own limits (applied live; best effort)."""
+        if reserve_mib <= 0:
+            return
+        result = subprocess.run(  # noqa: S603 - fixed program and arguments, no shell
+            [str(self._exe), "memory", "set", "--vram-reserve", f"{reserve_mib}MiB"],
+            capture_output=True,
+            timeout=60,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            log.warning("magnitude memory set failed (%s); the reserve is unchanged", result.returncode)
+
     def stop(self, timeout: float = 10.0) -> None:
-        """Stop the server this object started, and the engine processes under it."""
+        """Stop only the server this object started, and the processes under it."""
         if self._process is None or self._process.poll() is not None:
             return
-        # Strata's gateway runs the engine and the picture reader as children; end the whole tree by its process id.
+        # Magnitude runs its inference engine as a child; end the whole tree by its process id.
         subprocess.run(  # noqa: S603 - fixed program, the id is our own child's
             ["taskkill", "/PID", str(self._process.pid), "/T", "/F"],
             capture_output=True,

@@ -21,7 +21,7 @@ import onnx_asr
 import onnxruntime as ort
 import psutil
 
-from openskydive import language
+from openskydive import language, turns
 from openskydive.audio import RATE, AudioError, Loudspeaker, Samples
 from openskydive.paths import MODELS_DIR
 from openskydive.state import words
@@ -417,7 +417,7 @@ class LiveTranscriber:
 
 
 class EarlyEndpoint:
-    """Starts the final pass at 500 ms of silence (or key release) and discards it if speech resumes within 300 ms."""
+    """Buffer an utterance and distinguish speculative recognition from commitment."""
 
     def __init__(
         self,
@@ -426,35 +426,74 @@ class EarlyEndpoint:
         max_s: float = 30.0,
         clock: Callable[[], float] = time.perf_counter,
     ) -> None:
-        self._silence_s, self._grace_s, self._max_s, self._clock = silence_s, grace_s, max_s, clock
-        self._frames: list[Samples] = []
-        self._length = 0
-        self._preroll: deque[Samples] = deque(maxlen=8)
-        self._speaking = False
-        self._started_at = 0.0
-        self._last_speech_at = 0.0
-        self._early_at = 0.0
+        """Create an endpoint using an injected monotonic or audio-frame clock."""
+        if silence_s <= 0 or grace_s < 0 or max_s <= 0:
+            raise ValueError("invalid endpoint timing")
+
+        self._silence_s = silence_s
+        self._grace_s = grace_s
+        self._max_samples = int(max_s * RATE)
+        self._clock = clock
         self._gen = 0
+        self._preroll: deque[Samples] = deque(maxlen=8)
+        self._frames: list[Samples] = []
+        self.reset()
 
     @property
     def speaking(self) -> bool:
-        """Return whether an utterance is currently being captured."""
+        """Return whether an utterance has begun."""
         return self._speaking
 
     @property
     def started_at(self) -> float:
-        """Clock timestamp when the current utterance began."""
+        """Return the beginning of the utterance."""
         return self._started_at
 
+    @property
+    def generation(self) -> int:
+        """Return the current generation."""
+        return self._gen
+
+    @property
+    def overflowed(self) -> bool:
+        """Return whether this utterance exceeded its complete capture budget."""
+        return self._overflowed
+
     def reset(self) -> None:
-        """Clear buffered audio and endpoint timers."""
+        """Invalidate all candidates and discard buffered audio."""
+        self._gen += 1
         self._frames.clear()
-        self._length = 0
         self._preroll.clear()
+        self._length = 0
         self._speaking = False
         self._started_at = 0.0
         self._last_speech_at = 0.0
-        self._early_at = 0.0
+        self._early_at: float | None = None
+        self._required_silence = self._silence_s
+        self._released = False
+        self._overflowed = False
+        self._committed = False
+
+    def update_silence(self, seconds: float) -> None:
+        """Apply the latest endpoint advice before committing a candidate."""
+        if not 0.3 <= seconds <= 1.2:
+            raise ValueError("silence must be between 0.3 and 1.2 seconds")
+        self._required_silence = seconds
+
+    def _append(self, frame: Samples) -> None:
+        if self._overflowed:
+            return
+        if self._length + len(frame) >= self._max_samples:
+            self._overflowed = True
+            self._early_at = None
+            self._gen += 1
+            self._frames.clear()
+            self._length = 0
+            return
+
+        copied = frame.copy()
+        self._frames.append(copied)
+        self._length += len(copied)
 
     def seed(
         self,
@@ -463,74 +502,94 @@ class EarlyEndpoint:
         started_at: float | None = None,
         last_speech_at: float | None = None,
     ) -> None:
-        """Seed already-buffered speech frames when continuing an utterance into endpoint capture."""
+        """Seed a complete capture that began in wake-word detection."""
         self.reset()
         if not frames:
             return
+
         now = self._clock()
         self._speaking = True
         self._started_at = now if started_at is None else started_at
         self._last_speech_at = now if last_speech_at is None else last_speech_at
+
         for frame in frames:
-            if self._length >= int(self._max_s * RATE):
+            self._append(frame)
+            if self._overflowed:
                 break
-            copied = frame.copy()
-            self._frames.append(copied)
-            self._length += len(copied)
 
     def audio(self) -> Samples:
-        """Return buffered 16 kHz audio for the current utterance."""
+        """Return an independent audio buffer suitable for recognition."""
         return np.concatenate(self._frames) if self._frames else np.zeros(0, np.float32)
 
     def feed(self, frame: Samples, *, is_speech: bool) -> tuple[int, Samples] | None:
-        """Feed one 32 ms frame; returns ``(generation, audio)`` when early transcription should start."""
+        """Process one audio frame and optionally request speculative transcription."""
         now = self._clock()
+        if self._committed or self._overflowed:
+            return None
+
         if not self._speaking:
             if not is_speech:
                 self._preroll.append(frame.copy())
                 return None
+
             self._speaking = True
             self._started_at = now
             self._last_speech_at = now
-            self._early_at = 0.0
-            self._frames = list(self._preroll)
-            self._length = sum(len(f) for f in self._frames)
+            for buffered in self._preroll:
+                self._append(buffered)
             self._preroll.clear()
-        if self._length < int(self._max_s * RATE):
-            self._frames.append(frame.copy())
-            self._length += len(frame)
+
+        self._append(frame)
+        if self._overflowed:
+            return None
+
         if is_speech:
-            if self._early_at and now - self._early_at <= self._grace_s:
-                # Speech resumed inside the 300 ms grace window: invalidate the in-flight early pass.
+            if self._early_at is not None:
                 self._gen += 1
-                self._early_at = 0.0
+                self._early_at = None
+            self._released = False
             self._last_speech_at = now
             return None
-        if self._early_at == 0.0 and now - self._last_speech_at >= self._silence_s:
+
+        speculative_silence = min(self._required_silence, self._silence_s)
+        if self._early_at is None and now - self._last_speech_at >= speculative_silence:
             self._early_at = now
             self._gen += 1
             return self._gen, self.audio()
+
         return None
 
     def release(self) -> tuple[int, Samples]:
-        """Mark push-to-talk key release and return ``(generation, audio)`` for an immediate final pass."""
-        self._early_at = self._clock()
+        """Begin a speculative push-to-talk release pass."""
         self._gen += 1
+        self._released = True
+        self._early_at = self._clock()
         return self._gen, self.audio()
 
     def repress(self) -> None:
-        """Discard an in-flight release pass because the user pressed the talk key again."""
+        """Invalidate a previous push-to-talk interpretation."""
         self._gen += 1
-        self._early_at = 0.0
+        self._early_at = None
+        self._released = False
+        self._committed = False
 
     def ready_to_commit(self) -> bool:
-        """Return whether the 300 ms grace window after an early pass has elapsed cleanly."""
-        return self._early_at > 0.0 and self._clock() - self._early_at >= self._grace_s
+        """Return whether silence, grace and capture completeness permit commitment."""
+        if self._early_at is None or self._overflowed or self._committed:
+            return False
+
+        deadline = self._early_at + self._grace_s
+        if not self._released:
+            deadline = max(deadline, self._last_speech_at + self._required_silence)
+
+        return self._clock() >= deadline
 
     def accept_early(self, generation: int, text: str) -> str | None:
-        """Return ``text`` if ``generation`` is still current and the grace window elapsed, else ``None``."""
+        """Consume a current candidate at most once after the commitment deadline."""
         if generation != self._gen or not self.ready_to_commit():
             return None
+
+        self._committed = True
         return text
 
 
@@ -857,6 +916,7 @@ class HandsFreeListener:
             self._capture_idle_s = 0.0
             self._endpoint.seed(wake_frames, started_at=last_speech_frame, last_speech_at=last_speech_frame)
             self._live.seed(text)
+            self._endpoint.update_silence(turns.wait_for(remainder or text))
             return True, remainder or None, None
         if silence >= SILENCE_END_S:
             self._wake_active = False
@@ -913,5 +973,7 @@ class HandsFreeListener:
                 self._lock.acquire()
             if self._reset_gen == gen and self._mode == "capture" and partial:
                 _, remainder = match_wake_word(partial, self._wake_word)
+                # Work out how much silence ends the turn again from the words heard so far (round 3, R13).
+                self._endpoint.update_silence(turns.wait_for(remainder or partial))
                 return notify_listening, remainder or partial, None
         return notify_listening, None, None

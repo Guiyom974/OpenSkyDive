@@ -32,7 +32,7 @@ from openskydive.agent import Result, Step, choices_for
 from openskydive.app import App, _AgentStation
 from openskydive.audit import Audit
 from openskydive.config import Config
-from openskydive.desktop import Desktop, Outcome, Question, describe_change
+from openskydive.desktop import Desktop, EffectStatus, Outcome, Question, describe_change
 from openskydive.geometry import Rect
 from openskydive.guard import Stopped
 from openskydive.mcp_host import AgentError, AgentHost, AgentInterface, Reply, Request
@@ -155,14 +155,16 @@ def test_the_server_drops_a_client_of_another_user(monkeypatch: pytest.MonkeyPat
     server = pipes.PipeServer(served.append, name=_test_pipe())
     server.start()
     try:
-        connection = pipes.connect(server.name, timeout_s=2.0)
-        try:
-            with pytest.raises(pipes.PipeError):
+        # The drop can land at any point of the client's life: before its "who serves" handshake, or after the write.
+        # Whichever it is, the client sees a pipe error and never reaches the app.
+        with pytest.raises(pipes.PipeError):
+            connection = pipes.connect(server.name, timeout_s=2.0)
+            try:
                 connection.write_line(b"hello", 2.0)
                 if connection.read_line(1024, timeout_s=2.0) is None:
                     raise pipes.ClosedError("closed")
-        finally:
-            connection.close()
+            finally:
+                connection.close()
     finally:
         server.stop()
     assert served == [], "a client of another user must never reach the app"
@@ -901,7 +903,8 @@ def test_the_agents_questions_name_it_and_a_stop_answers_no_without_asking() -> 
     assert board.asked[0].why == "Claude Code asks: this can send something out"
     assert board.asked[0].text == 'Click "Send" in "Inbox - Outlook"?' and board.asked[0].strict
     stopped[0] = True
-    assert not ui.confirm(Question("Anything?", "why", False))
+    with pytest.raises(Stopped):  # no further question, and not recorded as a "no" of the person
+        ui.confirm(Question("Anything?", "why", False))
     assert len(board.asked) == 1
 
 
@@ -929,7 +932,7 @@ def _outlook_desktop(monkeypatch: pytest.MonkeyPatch, policy: Policy, ui: Any, e
     desk._ready = lambda _window: 0.0
     desk._pixels = lambda _window: None
     desk._require_same_window = lambda _window: None
-    desk._verify = lambda *_args: Outcome("ok", "the window changed")
+    desk._verify = lambda *_args: Outcome("ok", "the window changed", effect=EffectStatus.OBSERVED)
     return desk
 
 
@@ -1054,7 +1057,14 @@ def test_observe_through_the_session_hides_the_password_field(tmp_path: Path, mo
 
 
 def test_the_end_of_a_task_becomes_the_agents_reply() -> None:
-    step = Step(1, Call("click", {"element": 1}), Outcome("ok", "done"), 0.0, 1.0, ("Button", "Save"))
+    step = Step(
+        1,
+        Call("click", {"element": 1}),
+        Outcome("ok", "done", effect=EffectStatus.OBSERVED),
+        0.0,
+        1.0,
+        ("Button", "Save"),
+    )
     done = mcp_host.task_reply(Result("done", "Saved.", [step]))
     assert done.ok and done.text.startswith("Done: Saved.") and '1. click Button "Save" -> done' in done.text
     assert not mcp_host.task_reply(Result("fail", "No Save button.")).ok
@@ -1334,7 +1344,7 @@ def _notepad_desktop(monkeypatch: pytest.MonkeyPatch, policy: Policy, ui: Any, p
     desk._ready = lambda _window: 0.0
     desk._pixels = lambda _window: None
     desk._require_same_window = lambda _window: None
-    desk._verify = lambda *_args: Outcome("ok", "the window changed")
+    desk._verify = lambda *_args: Outcome("ok", "the window changed", effect=EffectStatus.OBSERVED)
     return desk
 
 
@@ -1552,6 +1562,9 @@ class FakeRef:
 
         return self._password if prop == UIA.UIA_IsPasswordPropertyId else self._value
 
+    def GetCachedPropertyValueEx(self, prop: int, _ignore_default: bool) -> object:
+        return self.GetCachedPropertyValue(prop)
+
 
 def test_read_refuses_what_the_rules_refuse_and_never_reads_a_password(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1568,7 +1581,7 @@ def test_read_refuses_what_the_rules_refuse_and_never_reads_a_password(
     ]
     reader._front_page = lambda _hwnd: None
     reader.snapshot = lambda *_args, **_kwargs: ((SAVE,), 1)
-    reader._last_password_rects = ()
+    reader._mine = threading.local()
     monkeypatch.setattr(uia_module, "win32", SimpleNamespace(window_text=lambda _hwnd: "Sign in"))
 
     def make_desk(policy: Policy, ui: Any) -> Desktop:

@@ -28,7 +28,7 @@ from openskydive.agent import Agent, Result
 from openskydive.audit import Audit
 from openskydive.cli import ConsoleInterface, parser
 from openskydive.config import SPEED_PROFILES, Config
-from openskydive.desktop import Desktop, NeedsFreshLookError, Outcome, Question
+from openskydive.desktop import Desktop, EffectStatus, NeedsFreshLookError, Outcome, Question
 from openskydive.geometry import Point, Rect
 from openskydive.guard import GuardDead, Stopped
 from openskydive.modes import Marker, Planned, Preview, Target, refind, replay
@@ -57,7 +57,7 @@ NAME = element("Edit", "File name", id=2, rect=Rect(300, 120, 600, 150), focused
 DELETE = element("Button", "Delete", id=3, rect=Rect(700, 120, 800, 150))
 EXCEL_ONLY = Scope("program", "excel.exe", "Excel")
 LEFT_ONLY = Scope("screen", LEFT.device, "the left screen")
-DONE = Outcome("ok", "done")
+DONE = Outcome("ok", "done", effect=EffectStatus.OBSERVED)
 
 
 def click(number: int) -> Call:
@@ -70,6 +70,59 @@ def write(number: int, text: str) -> Call:
 
 def done(message: str = "Done.") -> Call:
     return Call("done", {"message": message})
+
+
+# --- checking across screens (a live report: a step on the second screen went on being repeated) -------------------
+
+
+class _CapturingDecider:
+    """Records what the finish check is shown."""
+
+    def __init__(self) -> None:
+        self.windows: list[str] = []
+
+    def finished(self, goal: str, history: list[str], windows: list[str], elements: list[str]) -> float:
+        self.windows = windows
+        return 0.5
+
+
+def test_the_finish_check_sees_a_window_on_another_screen() -> None:
+    from openskydive.agent import Agent
+    from openskydive.state import Snapshot
+
+    many = [window(f"Window {i} - Notes", "notepad.exe", hwnd=200 + i, rect=Rect(100, 100, 900, 700)) for i in range(8)]
+    seen = Snapshot(TWO_SCREENS, (*many, ON_LEFT), None, (), 0, (), ())
+    decider = _CapturingDecider()
+    agent = Agent.__new__(Agent)
+    agent._decider = decider
+    agent._background = False
+    agent._hidden = None
+    agent._finished("open the todo", [], seen)
+    assert any("todo" in line.casefold() for line in decider.windows)
+
+
+class _GrounderOnLeft:
+    """Finds a spot only on the left screen, as a target opened there."""
+
+    def __init__(self) -> None:
+        self.regions: list[Rect] = []
+
+    def find(self, region: Rect, what: str, mask: object) -> Point | None:
+        self.regions.append(region)
+        return Point(-1000, 500) if region == LEFT.rect else None
+
+
+def test_sight_checks_look_at_every_screen() -> None:
+    from openskydive.desktop import Desktop
+
+    desk = Desktop.__new__(Desktop)
+    desk._scope = None
+    grounder = _GrounderOnLeft()
+    desk._grounder = grounder
+    desk._sensitive_rects = lambda _seen: ()
+    seen = Snapshot(TWO_SCREENS, (ON_LEFT,), None, (), 0, (), ())
+    assert desk.spot_by_sight("the todo window", seen) == Point(-1000, 500)
+    assert MAIN.rect in grounder.regions and LEFT.rect in grounder.regions
 
 
 # --- fakes ------------------------------------------------------------------------------------------------------------
@@ -308,7 +361,7 @@ def acting_desktop(
     desk._ready = lambda _window: 0.0  # type: ignore[method-assign]
     desk._pixels = lambda _window: None  # type: ignore[method-assign]
     desk._require_same_window = lambda _window: None  # type: ignore[method-assign]
-    desk._verify = lambda *_args: Outcome("ok", "the window changed")  # type: ignore[method-assign]
+    desk._verify = lambda *_args: Outcome("ok", "the window changed", effect=EffectStatus.OBSERVED)  # type: ignore[method-assign]
     return desk
 
 
@@ -515,7 +568,7 @@ def test_a_preview_keeps_its_marks_and_lists_only_what_this_screen_allows(monkey
 def test_the_agent_stops_a_preview_that_keeps_choosing_the_same_step() -> None:
     hands = SimpleNamespace(
         observe=lambda _goal: seen_with(SAVE),
-        perform=lambda call, seen, goal: Outcome("ok", modes.PREVIEWED),
+        perform=lambda call, seen, goal: Outcome("ok", modes.PREVIEWED, effect=EffectStatus.OBSERVED),
         is_app=lambda _name: False,
     )
     result = Agent(ScriptedPlanner(click(1)), hands, Calm(), mode="preview").run("save it")
@@ -710,7 +763,7 @@ def test_guide_and_preview_answer_nothing_without_showing_it() -> None:
     decider = SimpleNamespace(route=lambda goal, titles: asked.append(goal), finished=lambda *a: asked.append("done"))
     hands = SimpleNamespace(
         observe=lambda _goal: seen_with(SAVE),
-        perform=lambda call, seen, goal: Outcome("ok", modes.GUIDE_DID),
+        perform=lambda call, seen, goal: Outcome("ok", modes.GUIDE_DID, effect=EffectStatus.OBSERVED),
         is_app=lambda _name: False,
     )
     planner = ScriptedPlanner(click(1), done("Here."))
@@ -788,11 +841,15 @@ def test_replay_stops_at_the_step_whose_target_is_gone_and_says_which() -> None:
 
 def test_replay_stops_when_a_step_is_declined_or_fails() -> None:
     step = planned(1, click(1), SAVE, text='Click "Save"')
-    declined = Replayer(seen_with(SAVE), outcome=Outcome("declined", "the user said no"))
+    declined = Replayer(
+        seen_with(SAVE), outcome=Outcome("declined", "the user said no", effect=EffectStatus.NOT_DISPATCHED)
+    )
     assert replay(preview_of(step), declined, lambda *a: None, lambda t: None, lambda: None) == modes.Halt(
         1, "Okay, I left it."
     )
-    failed = Replayer(seen_with(SAVE), outcome=Outcome("failed", "it is greyed out"))
+    failed = Replayer(
+        seen_with(SAVE), outcome=Outcome("failed", "it is greyed out", effect=EffectStatus.NOT_DISPATCHED)
+    )
     halt = replay(preview_of(step), failed, lambda *a: None, lambda t: None, lambda: None)
     assert halt is not None and "greyed out" in halt.message
 
@@ -1177,7 +1234,9 @@ def test_the_scope_never_widens_what_is_allowed(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_an_action_outside_the_scope_ends_the_task_with_the_sentence() -> None:
-    limited = Outcome("failed", "not allowed: ...", refused=True, limit=EXCEL_ONLY.refusal())
+    limited = Outcome(
+        "failed", "not allowed: ...", refused=True, limit=EXCEL_ONLY.refusal(), effect=EffectStatus.NOT_DISPATCHED
+    )
     performed: list[Call] = []
 
     def perform(call: Call, _seen, _goal) -> Outcome:
@@ -1486,15 +1545,19 @@ def test_im_stuck_during_guide_plans_again_and_does_not_stop_it() -> None:
 
 
 def test_go_ahead_is_never_taken_as_the_answer_to_an_earlier_question() -> None:
+    from openskydive.app import OpenQuestion
+    from openskydive.steering import Earlier
+
     app, _, _ = bare_app()
     submitted: list = []
     app._tasks = SimpleNamespace(submit=lambda *args: submitted.append(args))  # type: ignore[assignment]
     app.session = SimpleNamespace(  # type: ignore[assignment]
         macro_running=False, macros=None, guiding=False, is_mode_command=lambda text: text == "go ahead"
     )
-    app._open_question = ("save the file", "save the file", "Which folder?", time.monotonic())
+    before = Earlier("save the file", "save the file", "stopped")
+    app._open_question = OpenQuestion(before, "Which folder?", time.monotonic())
     app._request("go ahead")
-    assert submitted[0][1:3] == ("go ahead", "go ahead")
+    assert (submitted[0][1].goal, submitted[0][1].said) == ("go ahead", "go ahead")
 
 
 def test_the_menu_offers_the_mode_and_the_scope() -> None:
@@ -1533,8 +1596,8 @@ def test_the_step_log_tells_shown_steps_from_done_ones(tmp_path: Path) -> None:
     from openskydive.agent import Step
 
     log = Audit(tmp_path)
-    log.step(Step(1, click(1), Outcome("ok", modes.PREVIEWED), 1.0, 2.0, mode="preview"))
-    log.step(Step(2, click(1), Outcome("ok", "done"), 1.0, 2.0))
+    log.step(Step(1, click(1), Outcome("ok", modes.PREVIEWED, effect=EffectStatus.OBSERVED), 1.0, 2.0, mode="preview"))
+    log.step(Step(2, click(1), Outcome("ok", "done", effect=EffectStatus.OBSERVED), 1.0, 2.0))
     lines = [json.loads(line) for path in tmp_path.glob("*.jsonl") for line in path.read_text("utf-8").splitlines()]
     assert [line.get("mode") for line in lines] == ["preview", None]
 

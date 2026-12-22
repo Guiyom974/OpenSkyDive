@@ -13,12 +13,14 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 from urllib.parse import urlsplit
 
-from openskydive import language
+from openskydive import language, limits
 from openskydive import office as office_mod
 from openskydive.geometry import Point
 from openskydive.keys import Chord
+from openskydive.limits import Constraints
 from openskydive.ocr import FUZZY_MIN_WORD_LEN, text_contains, word_matches
 from openskydive.pages import BROWSERS
+from openskydive.redact import holds_key
 from openskydive.state import Element, Window, clean, secret_name, words
 
 
@@ -219,6 +221,76 @@ _CORNER_W_PX, _CORNER_H_PX = 64, 56
 # Where Ctrl+T opens a new tab. Elsewhere it means something else: a table in Excel, a hanging indent in Word.
 _OPENS_TABS = BROWSERS | {"explorer.exe", "windowsterminal.exe", "wt.exe"}
 
+# --- what the owner ruled out (CR27) ---
+# What the planner is told when a step is refused because of the owner's own words.
+_LIMIT_WHY = {
+    "send": "you said not to send anything",
+    "buy": "you said not to buy or pay for anything",
+    "delete": "you said not to delete anything",
+    "close": "you said not to close anything",
+}
+# Words on a control that pay or order. They count as sending for the question, but not for "don't send".
+_BUYING_WORDS = frozenset(
+    "pay buy purchase order checkout subscribe donate transfer book reserve kaufen bezahlen bestellen comprar pagar "
+    "acquista paga kopen betalen payer paiement acheter achat commander commande reserver abonner virement".split()
+)
+# A price shown on a control's own name: "¥49", "$9.99", "49 €", "CNY 99", "49元". A button that names a price is a
+# way to pay even when its label has no buying word (CR36).
+_CURRENCY = r"[$€£¥￥₽₹]"
+_CURRENCY_CODES = r"\b(?:usd|cny|rmb|eur|gbp|jpy|rub|inr|aud|cad|chf)\b"
+_PRICE = re.compile(
+    rf"(?:{_CURRENCY}|{_CURRENCY_CODES})\s*\d[\d\s.,]*|\d[\d\s.,]*\s*(?:{_CURRENCY}|元|块|{_CURRENCY_CODES})",
+    re.IGNORECASE,
+)
+
+
+def _price_label(name: str) -> bool:
+    """Return whether ``name`` itself shows a price (CR36)."""
+    return _PRICE.search(name.casefold()) is not None
+
+
+# Words that sign in, agree or allow: they ask like sending, but "don't send" does not rule them out.
+_CONSENT_WORDS = frozenset(
+    "login signin signup register authorize authorise allow grant accept agree confirm invite upload call dial "
+    "anmelden connecter autoriser accepter confirmer inviter".split()
+)
+_CONSENT_PARTS = frozenset({"sign in", "log in", "sign up", "check out"})
+_DELETING_WORDS = frozenset(
+    "delete remove discard erase clear empty wipe purge destroy uninstall overwrite replace trash loschen entfernen "
+    "verwerfen deinstallieren eliminar borrar eliminare elimina disinstalla verwijderen supprimer supprime effacer "
+    "efface vider retirer jeter ecraser remplacer".split()
+)
+# Scripts written without spaces, where matching whole words does not work.
+_DELETING_PARTS = ("削除", "删除", "삭제")
+_CLOSE_WORDS = _CLOSE_SIGNS - {"x", "cross"} - frozenset(_X_SIGNS)
+_CLOSE_KEYS = _CLOSING_CHORDS | {"ctrl+w"}
+# Apps in which Enter sends the message that is being written.
+_CHAT_APPS = frozenset(
+    "teams.exe ms-teams.exe slack.exe discord.exe whatsapp.exe whatsapp.root.exe telegram.exe signal.exe zoom.exe "
+    "skype.exe messenger.exe".split()
+)
+_OFFICE_DELETES = frozenset({"delete_sheet", "delete_rows", "delete_slide"})
+
+
+def _kinds_of_name(name: str) -> frozenset[str]:
+    """Return which of the owner's possible limits a control with this ``name`` would break (CR27)."""
+    folded = name.casefold().replace("’", "'")
+    spaced = re.sub(r"[-_]+", " ", folded)
+    plain = language.fold(spaced)
+    found = words(folded) | words(plain)
+    kinds: set[str] = set()
+    if found & _BUYING_WORDS or any(part in plain for part in ("check out", "place order")) or _price_label(name):
+        kinds.add("buy")
+    sending = (found & _SENDING_WORDS) - _BUYING_WORDS - _CONSENT_WORDS
+    sending_parts = [p for p in _SENDING_PARTS if (p in folded or p in spaced) and p not in _CONSENT_PARTS]
+    if sending or sending_parts:
+        kinds.add("send")
+    if found & _DELETING_WORDS or any(part in folded for part in _DELETING_PARTS):
+        kinds.add("delete")
+    if found & (_CLOSE_WORDS | _QUIT_WORDS):
+        kinds.add("close")
+    return frozenset(kinds)
+
 
 def _kind_of_word(name: str) -> Tier | None:
     folded = name.casefold().replace("’", "'")
@@ -337,7 +409,7 @@ def is_safe_watch_target(target: str, *, outward: bool = False, window: Window |
     cleaned = " ".join(target.strip().strip("\"'“”‘’").casefold().replace("’", "'").split())
     if not cleaned:
         return False, "watch-and-act needs a control name"
-    if _kind_of_word(cleaned) is not None:
+    if _kind_of_word(cleaned) is not None or _price_label(cleaned):
         return False, f'I only click ordinary controls automatically, not "{clean(target, 60)}"'
     folded = language.fold(cleaned)
     found = words(folded)
@@ -489,7 +561,12 @@ class Policy:
     """The rules for one task, given what the user said."""
 
     def __init__(
-        self, user_words: str, blocked_titles: tuple[str, ...] = DEFAULT_BLOCKED_TITLES, *, origin: str = ""
+        self,
+        user_words: str,
+        blocked_titles: tuple[str, ...] = DEFAULT_BLOCKED_TITLES,
+        *,
+        origin: str = "",
+        constraints: Constraints | None = None,
     ) -> None:
         """Create the rules.
 
@@ -498,12 +575,16 @@ class Policy:
             blocked_titles: Words that mark windows which must not be operated.
             origin: Who asked for the actions: ``""`` for the user, ``"mcp:<client>"`` for an agent (CR11). For an
                 agent, ``user_words`` is ignored: nothing it sends is the user's own words.
+            constraints: What the owner ruled out, as a correction left it; read from ``user_words`` when omitted.
         """
         self.origin = origin
         if origin:
             user_words = ""
         self._said = words(user_words)
         self._said_text = user_words.casefold()
+        # What the owner ruled out in their own words; another agent's words are not the owner's (CR27). Lifted and
+        # unresolved kinds ask strictly, so that a person decides (round 3, R02).
+        self._constraints = constraints if constraints is not None else Constraints().update(user_words)
         self._blocked = frozenset(w.casefold() for w in blocked_titles)
         self._grants: set[tuple[object, ...]] = set()
         # Exact addresses that the user agreed to for this task, such as those in the rows of a sheet.
@@ -520,6 +601,94 @@ class Policy:
         physical yes at the bar.
         """
         return cls("", blocked_titles, origin=f"mcp:{client}")
+
+    def for_round(self) -> Policy:
+        """Return a policy for one more round of a repeat: same words, restrictions and blocked windows, no grant."""
+        return Policy(self._said_text, tuple(self._blocked), origin=self.origin, constraints=self._constraints)
+
+    @property
+    def limits(self) -> frozenset[str]:
+        """The kinds of action the owner ruled out for this task: ``send``, ``buy``, ``delete`` and ``close``."""
+        return self._constraints.denied
+
+    @property
+    def constraints(self) -> Constraints:
+        """Everything the owner restricted for this task, including what asks strictly (round 3, R02)."""
+        return self._constraints
+
+    def _barred(self, verdict: Verdict, kinds: frozenset[str] | set[str]) -> Verdict:
+        """Refuse ``verdict``'s action when it is of a kind that the owner ruled out; a question is not enough (CR27).
+
+        A kind under a condition asks strictly and quotes the owner's words, so the person who clicks sees what they
+        said (round 3, R02). This only ever makes a verdict stricter. A pause of confirmations does not reach it.
+        """
+        if verdict.tier is Tier.REFUSE:
+            return verdict
+        for kind in limits.KINDS:
+            if kind in kinds and kind in self._constraints.denied:
+                return Verdict(Tier.REFUSE, _LIMIT_WHY[kind])
+        for kind in limits.KINDS:
+            if kind in kinds and kind in self._constraints.unresolved:
+                said = self._constraints.condition(kind)
+                asked = verdict.question or "You put a condition on this kind of action. Go ahead?"
+                return replace(
+                    verdict,
+                    tier=Tier.ASK_STRICT,
+                    why="you put a condition on this",
+                    question=f'{asked} You said: "{clean(said, limits.CONDITION_CHARS)}"',
+                )
+        if kinds & self._constraints.lifted and verdict.tier < Tier.ASK_STRICT:
+            why = "you ruled this out earlier and then asked for it"
+            question = verdict.question or "You ruled this out earlier, then asked for it. Go ahead?"
+            return replace(verdict, tier=Tier.ASK_STRICT, why=why, question=question)
+        return verdict
+
+    def _click_kinds(self, element: Element, window: Window) -> frozenset[str]:
+        """Return which limits a click on ``element`` would break."""
+        # Long names of rows and links are content (a mail subject that says "delete"), not what the click does.
+        is_content = not element.ocr and element.type in _SELECTING and len(words(element.name)) > 3
+        kinds = set() if is_content else set(_kinds_of_name(clean(element.name)))
+        if _is_window_close(element, window) or _is_close_window_item(element) or _is_quit_item(element, window):
+            kinds.add("close")
+        return frozenset(kinds)
+
+    @staticmethod
+    def _key_kinds(chord: Chord, focused: Element | None, window: Window) -> frozenset[str]:
+        """Return which limits pressing or holding ``chord`` would break."""
+        exe, kinds = window.exe.casefold(), set()
+        in_text = focused is not None and focused.type in _TYPING_FIELDS
+        if str(chord) in _CLOSE_KEYS:
+            kinds.add("close")
+        if chord.key == "enter" and (
+            ("ctrl" in chord.modifiers and exe in OUTWARD)
+            or (not chord.modifiers and exe in _CHAT_APPS and (focused is None or in_text))
+        ):
+            kinds.add("send")
+        if chord.key in {"delete", "backspace"} and ("shift" in chord.modifiers or not in_text):
+            kinds.add("delete")
+        return frozenset(kinds)
+
+    def revoke_grants(self) -> None:
+        """Forget every approval given so far: it belonged to what the owner asked before (CR29)."""
+        self._grants.clear()
+        self._addresses = frozenset()
+        self._texts.clear()
+
+    def heard(self, said: str, constraints: Constraints | None = None) -> None:
+        """Take the owner's words as they stand after a correction, for the rest of the task (CR29).
+
+        Earlier approvals are forgotten. What the owner restricts is ``constraints`` as the correction left it, or, when
+        the correction did not carry it, read again from ``said``.
+
+        Raises:
+            ValueError: for the rules of another agent, whose words are never the owner's.
+        """
+        if self.origin:
+            raise ValueError("another agent's words are never the owner's")
+        self.revoke_grants()
+        self._said = words(said)
+        self._said_text = said.casefold()
+        self._constraints = constraints if constraints is not None else Constraints().update(said)
 
     def grant(self, verdict: Verdict) -> None:
         """Remember that the user approved this kind of action for the rest of the task."""
@@ -637,8 +806,8 @@ class Policy:
             return verdict
         closes = _is_window_close(element, window) or _is_close_window_item(element)
         if closes or _is_quit_item(element, window):
-            return self._closing(verdict, window, f'Click "{clean(element.name)}"')
-        return verdict
+            verdict = self._closing(verdict, window, f'Click "{clean(element.name)}"')
+        return self._barred(verdict, self._click_kinds(element, window))
 
     def _click(self, element: Element | None, window: Window, kind: str, *, picked: bool) -> Verdict:
         if refusal := self._refusal(window):
@@ -664,6 +833,9 @@ class Policy:
         if tier is not None:
             why = "this can send something out" if tier is Tier.ASK_STRICT else "this may not be undone"
             return self._ask(tier, why, action, window, lasting=tier is Tier.ASK)
+        # A label that shows a price and no buying word ("¥49", "$9.99") is still a way to pay (CR36).
+        if not is_content and _price_label(name):
+            return self._ask(Tier.ASK_STRICT, "this shows a price, so clicking it may pay or order", action, window)
         if kind == "double" and (_PROGRAMS.search(name) or (exe == "explorer.exe" and not _DOCUMENTS.search(name))):
             if _PROGRAMS.search(name) or not self.user_named(name):
                 # A started program can do anything, deleting included.
@@ -694,12 +866,18 @@ class Policy:
         verdict = self._click_by_sight(what, element, window)
         action = f'Click "{clean(what)}"'
         unnamed = element is None or element.type in _SURFACES or not element.name.strip()
+        # What the owner ruled out is judged by what was asked for, and by what Windows reports at the spot (CR27).
+        kinds = set(_kinds_of_name(clean(what)))
+        if _described_closing(what) or (unnamed and at is not None and _at_window_x(at, window, scale)):
+            kinds.add("close")
+        if element is not None and not unnamed:
+            kinds |= self._click_kinds(element, window)
         if unnamed and at is not None and _at_window_x(at, window, scale):
-            return self._closing(verdict, window, action)
+            return self._barred(self._closing(verdict, window, action), kinds)
         closing = _described_closing(what)
         if closing == "quit" or (closing == "close" and shows_unsaved_work(window.title)):
-            return self._closing(verdict, window, action)
-        return verdict
+            verdict = self._closing(verdict, window, action)
+        return self._barred(verdict, kinds)
 
     def _click_by_sight(self, what: str, element: Element | None, window: Window) -> Verdict:
         if refusal := self._refusal(window):
@@ -708,6 +886,8 @@ class Policy:
         action = f'Click "{clean(what)}"'
         if tier := _kind_of_word(what):
             return self._ask(max(tier, strict), "this can have lasting effects", action, window, lasting=True)
+        if _price_label(what):
+            return self._ask(Tier.ASK_STRICT, "you named a price, so this may pay or order", action, window)
         if element is not None and element.type not in _SURFACES and element.name.strip():
             return self.click(element, window)
         described = words(what) - _FILLER - _SURROUNDINGS - words(window.title)
@@ -751,6 +931,16 @@ class Policy:
             and (host in self._said_text or bool(words(host)) and words(host) <= self._said)
         )
 
+    def web_search(self, query: str) -> Verdict:
+        """Judge a web lookup whose question is sent to Poe (CR25 follow-up); the answer is only ever untrusted text.
+
+        The owner asked the planner to look options up instead of asking, so this never asks; keys and card numbers
+        are still refused on their way out.
+        """
+        if holds_secret(query) or holds_key(query):
+            return Verdict(Tier.REFUSE, "that text looks like a key or the number of a card; I will not send it")
+        return RUN
+
     def write(
         self, element: Element, window: Window, text: str, mode: str, *, after_ocr_password: bool = False
     ) -> Verdict:
@@ -785,8 +975,8 @@ class Policy:
         """
         verdict = self._press(chord, focused, window, after_ocr_password=after_ocr_password)
         if str(chord) in _CLOSING_CHORDS:
-            return self._closing(verdict, window, f"Press {chord}")
-        return verdict
+            verdict = self._closing(verdict, window, f"Press {chord}")
+        return self._barred(verdict, self._key_kinds(chord, focused, window))
 
     def _press(
         self, chord: Chord, focused: Element | None, window: Window, *, after_ocr_password: bool = False
@@ -839,6 +1029,18 @@ class Policy:
         after_ocr_password: bool = False,
     ) -> Verdict:
         """Judge holding ``chord`` down for ``seconds`` (0.1 to 10 s) in ``window`` (CR23)."""
+        verdict = self._hold(chord, seconds, focused, window, after_ocr_password=after_ocr_password)
+        return self._barred(verdict, self._key_kinds(chord, focused, window))
+
+    def _hold(
+        self,
+        chord: Chord,
+        seconds: float,
+        focused: Element | None,
+        window: Window,
+        *,
+        after_ocr_password: bool = False,
+    ) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
         if not math.isfinite(seconds) or not 0.1 <= seconds <= 10.0:
@@ -910,7 +1112,9 @@ class Policy:
         unsaved work, and in apps that can send (CR22).
         """
         verdict = self._refusal(window) or RUN
-        return self._closing(verdict, window, "Close the window") if how == "close" else verdict
+        if how != "close":
+            return verdict
+        return self._barred(self._closing(verdict, window, "Close the window"), {"close"})
 
     def open_app(self, name: str, target: str, *, admin: bool = False) -> Verdict:
         """Judge starting an installed app. ``target`` is the identifier Windows keeps for it.
@@ -1085,8 +1289,13 @@ class Policy:
         Destructive or whole-document operations (``find_replace``, ``delete_rows``, ``delete_sheet``,
         ``delete_slide``) are always lasting confirmation questions that a pause cannot skip. ``paste_chart``
         confirms overwriting the clipboard with the Excel chart. Requests originating from an external agent
-        over MCP always require strict physical approval and still name the affected target.
+        over MCP always require strict physical approval and still name the affected target. An operation that deletes
+        is refused when the owner ruled out deleting (CR27).
         """
+        verdict = self._office(op, args, window)
+        return self._barred(verdict, {"delete"} if op in _OFFICE_DELETES else set())
+
+    def _office(self, op: str, args: Mapping[str, object], window: Window | None) -> Verdict:
         if window is not None and (refusal := self._refusal(window)):
             return refusal
         if op not in office_mod.OP_APP:

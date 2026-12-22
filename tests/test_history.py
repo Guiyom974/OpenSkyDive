@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from openskydive import cli, desktop, history, screens
 from openskydive.agent import Agent, Result, Step
 from openskydive.audit import Audit
 from openskydive.config import Config, ConfigError, load
-from openskydive.desktop import Desktop, Outcome
+from openskydive.desktop import Desktop, EffectStatus, Outcome
 from openskydive.geometry import Layout, Monitor, Rect
 from openskydive.panels import HistoryWindow
 from openskydive.policy import Policy
@@ -225,7 +226,7 @@ def test_task_appears_in_history_with_plain_words_and_five_clocks(tmp_path: Path
             import time
 
             time.sleep(0.03)
-            return Outcome("ok", "done")
+            return Outcome("ok", "done", effect=EffectStatus.OBSERVED)
 
         def is_app(self, _name: str) -> bool:
             return False
@@ -271,7 +272,7 @@ def test_history_redacts_secrets_passwords_and_web_helper_text(tmp_path: Path) -
         Step(
             1,
             Call("write", {"element": 2, "text": page_text, "mode": "replace"}),
-            Outcome("ok", page_text),
+            Outcome("ok", page_text, effect=EffectStatus.OBSERVED),
             10.0,
             5.0,
             target=("Edit", "Password"),
@@ -282,7 +283,7 @@ def test_history_redacts_secrets_passwords_and_web_helper_text(tmp_path: Path) -
         Step(
             2,
             Call("write", {"element": 3, "text": "x" * 120, "mode": "replace"}),
-            Outcome("ok", "wrote"),
+            Outcome("ok", "wrote", effect=EffectStatus.OBSERVED),
             10.0,
             5.0,
             target=("Edit", "Body"),
@@ -817,6 +818,9 @@ def test_unfocused_password_fields_beyond_rank_cap_are_masked_and_none_active_sk
         def GetCachedPropertyValue(self, prop: int) -> Any:  # noqa: N802 - COM method name
             return self._props.get(prop)
 
+        def GetCachedPropertyValueEx(self, prop: int, _ignore_default: bool) -> Any:  # noqa: N802 - COM method name
+            return self._props.get(prop)
+
     buttons = [
         FakeRef(
             {
@@ -847,8 +851,8 @@ def test_unfocused_password_fields_beyond_rank_cap_are_masked_and_none_active_sk
     )
 
     fake_uia = Uia.__new__(Uia)
-    fake_uia._refs = {}
-    fake_uia._last_password_rects = ()
+    fake_uia._references = uia_module._References()
+    fake_uia._mine = threading.local()
     fake_uia._descendants = lambda _hwnd: [*buttons, pw_ref]  # type: ignore[method-assign] - test stub for UIA tree
     fake_uia._call = lambda fn, _t=0: fn()  # type: ignore[method-assign] - run synchronously in test
 
@@ -932,7 +936,6 @@ def test_app_bar_rect_marshals_to_gui_thread_and_hear_ms_does_not_leak(monkeypat
     assert seen_threads == [gui_thread, gui_thread]
 
     # _heard -> early return in _request must not leak hear_ms to subsequent non-voice requests.
-    enqueued: list[float] = []
     submitted: list[tuple[Any, ...]] = []
     dummy.config = Config()
     dummy.guard = type("G", (), {"stops": 0, "request_stop": lambda s: None})()  # type: ignore[assignment] - minimal guard double
@@ -956,16 +959,15 @@ def test_app_bar_rect_marshals_to_gui_thread_and_hear_ms_does_not_leak(monkeypat
     dummy._show = lambda *_a, **_kw: None  # type: ignore[method-assign] - no-op display in test
     dummy._update_queue = lambda: None  # type: ignore[method-assign] - no-op queue banner in test
     dummy._mark_screen = lambda: None  # type: ignore[method-assign] - no-op border in test
-    dummy._enqueue_hear_ms = enqueued.append  # type: ignore[method-assign] - capture passed hear_ms
     dummy._tasks = type("T", (), {"submit": lambda s, *args: submitted.append(args)})()  # type: ignore[assignment] - fake executor
 
     dummy._heard("clear the queue", hear_ms=275.0)
-    assert enqueued == []
+    assert submitted == []
     dummy._request("open Notepad")
-    assert enqueued == [0.0]
+    assert [request.hear_ms for _work, request in submitted] == [0.0]
     dummy._running = 0
     dummy._heard("open Notepad", hear_ms=310.0)
-    assert enqueued == [0.0, 310.0]
+    assert [request.hear_ms for _work, request in submitted] == [0.0, 310.0]
 
 
 def test_history_legacy_delete_malformed_numbers_retention_clamp_and_hide_stops_timer(tmp_path: Path) -> None:

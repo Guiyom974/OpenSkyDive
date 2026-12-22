@@ -55,3 +55,12 @@ def local_client(base_url: str, api_key: str = "", timeout: float = 30.0) -> htt
         trust_env=False,
         follow_redirects=False,
     )
+
+
+def brain_base_url(brain_url: str) -> str:
+    """Return the OpenAI-compatible API root of the bigger local model (Magnitude serves it under ``/inference``).
+
+    The chat layer keeps its ``/v1/models`` and ``/v1/chat/completions`` paths against this base, so every brain call
+    still goes through :func:`local_client` and its loopback-only transport.
+    """
+    return brain_url.rstrip("/") + "/inference"

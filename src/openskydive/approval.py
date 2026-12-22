@@ -4,12 +4,16 @@ The bar asks; :mod:`openskydive.app` calls these rules for each kind of answer. 
 values. On Windows that clock is the same in every process, so the guard process's times can be compared with the
 app's, as they already were for clicks. Places are physical desktop pixels, in which both processes see the screen.
 
-Entry points: :class:`RealClick`, :func:`click_counts`, :func:`keys_count`, :func:`speech_counts`.
+:class:`Resolution` is how a question ended. Only an explicit yes or no is the owner's answer; a question that was
+withdrawn, stopped or left unanswered is neither (round 3, R05).
+
+Entry points: :class:`RealClick`, :func:`click_counts`, :func:`keys_count`, :func:`speech_counts`, :class:`Resolution`.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from openskydive.geometry import Point, Rect
 
@@ -18,6 +22,22 @@ ARM_S = 0.7
 # A click on Yes must come from a real mouse button, let go this recently. Qt clicks when the button comes up, so the
 # time counts from there: a slow or hesitant press is still the user's.
 CLICK_MAX_AGE_S = 1.0
+
+
+class Resolution(StrEnum):
+    """How a question ended; the first one counts."""
+
+    APPROVED = "approved"
+    DECLINED = "declined"
+    # The owner changed the request, so the question no longer applies.
+    WITHDRAWN = "withdrawn"
+    STOPPED = "stopped"
+    # Nobody answered in time.
+    EXPIRED = "expired"
+
+
+class QuestionExpired(Exception):  # noqa: N818 - an outcome, not an error
+    """Nobody answered the question in time. Nothing was approved, and nobody said no."""
 
 
 @dataclass(frozen=True)

@@ -101,11 +101,13 @@ class _Library:
 
 
 _library: _Library | None = None
+_library_lock = threading.Lock()
 
 
 def _shared_library() -> _Library:
     global _library  # noqa: PLW0603 - PortAudio itself is one per process
-    _library = _library or _Library()
+    with _library_lock:  # two threads may construct the first microphone at once (round 3, R14)
+        _library = _library or _Library()
     return _library
 
 
@@ -164,12 +166,29 @@ class Microphone:
         self._blocks: list[Samples] = []
         self._length = 0
         self._recording = False
+        self._overflowed = False
         self._on_block: Callable[[Samples], None] | None = None
         self._frame_tail: Samples = np.zeros(0, np.float32)
         # Loudness of the latest block, 0 to 1, for the meter in the bar.
         self.level = 0.0
         self._library = _shared_library()
         self._library.users.append(self.close)
+
+    @property
+    def overflowed(self) -> bool:
+        """Whether the last recording reached the 60 s buffer limit and was cut off (round 3, R14)."""
+        with self._lock:
+            return self._overflowed
+
+    @property
+    def closed(self) -> bool:
+        """Whether the PortAudio stream is not open right now (round 3, R14)."""
+        return self._stream is None
+
+    def close_owned(self, owner: str) -> None:
+        """Release the device on behalf of an audio owner such as the monitor or shutdown (round 3, R14)."""
+        log.debug("audio: %s closes the microphone", owner)
+        self.close()
 
     def prepare(self) -> None:
         """Open the stream without starting it.
@@ -203,9 +222,13 @@ class Microphone:
         cb: Callable[[Samples], None] | None = None
         frames: list[Samples] = []
         with self._lock:
-            if self._recording and self._length < RATE * MAX_SECONDS:
-                self._blocks.append(mono)
-                self._length += len(mono)
+            if self._recording:
+                if self._length < RATE * MAX_SECONDS:
+                    self._blocks.append(mono)
+                    self._length += len(mono)
+                else:
+                    # The utterance hit the buffer limit: keep the first 60 s and report the cut (round 3, R14).
+                    self._overflowed = True
             cb = self._on_block
             if cb is not None:
                 buf = np.concatenate((self._frame_tail, mono)) if len(self._frame_tail) else mono
@@ -242,6 +265,7 @@ class Microphone:
         """
         with self._lock:
             self._blocks, self._length = [], 0
+            self._overflowed = False  # every utterance starts with a fresh buffer (round 3, R14)
             self._recording = True
             if on_block is not None:
                 self._on_block = on_block
@@ -292,8 +316,10 @@ class Microphone:
         return np.concatenate(blocks) if blocks else np.zeros(0, np.float32)
 
     def close(self) -> None:
-        """Release the device."""
+        """Release the device, even under a recording (round 3, R14)."""
         with self._lock:
+            if self._recording:
+                log.debug("audio: close() interrupts a recording")
             self._recording = False
             self._on_block = None
             self._blocks, self._length = [], 0

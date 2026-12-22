@@ -176,6 +176,14 @@ def _safe_float(value: object, default: float = 0.0) -> float:
     return default
 
 
+# How a question ended without an answer, in English and French.
+_UNANSWERED = {
+    "expired": ("Nobody answered in time", "Personne n'a répondu à temps"),
+    "withdrawn": ("Withdrawn, because you changed the request", "Retirée, car vous avez changé la demande"),
+    "stopped": ("Stopped before an answer", "Arrêtée avant une réponse"),
+}
+
+
 def _format_keys(keys: str) -> str:
     if not keys:
         return ""
@@ -193,6 +201,9 @@ def describe_entry(entry: dict[str, Any], lang: str = "en") -> str:
                 return f"Demandé : {question} Autorisé par la pause" if question else "Autorisé par la pause"
             return f"Asked: {question} Allowed by pause" if question else "Allowed by pause"
         approved = bool(entry.get("approved"))
+        if (unanswered := _UNANSWERED.get(str(entry.get("ended") or ""))) is not None:
+            ans = unanswered[1 if fr else 0]
+            return f"{'Demandé :' if fr else 'Asked:'} {question} {ans}" if question else ans
         if fr:
             ans = "Vous avez dit oui" if approved else "Vous avez dit non"
             return f"Demandé : {question} {ans}" if question else f"Confirmation : {ans}"

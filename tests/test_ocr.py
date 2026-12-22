@@ -952,7 +952,7 @@ def test_describe_change_does_not_confuse_second_ocr_target_with_first(monkeypat
     seen = desk.observe("click Export", beyond=False)
     export_el = next(e for e in seen.elements if e.ocr and e.name == "Export")
     outcome = desk.perform(Call("click", {"element": export_el.id, "kind": "left"}), seen, "click Export")
-    assert outcome.status == "failed"
+    assert outcome.status == "unverified"
     assert outcome.text == "nothing changed"
 
 

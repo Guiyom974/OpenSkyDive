@@ -42,7 +42,7 @@ from openskydive.audit import Audit
 from openskydive.cli import main as cli_main
 from openskydive.cli import parser as cli_parser
 from openskydive.config import AgentProject, Config
-from openskydive.desktop import Outcome, Question
+from openskydive.desktop import EffectStatus, Outcome, Question
 from openskydive.panels import AgentResultWindow
 from openskydive.policy import Policy, Tier
 from openskydive.settings_panel import SettingsWindow
@@ -516,7 +516,7 @@ def test_service_refuses_when_consent_declined_and_reasks_for_web_text(tmp_path:
 
     def decline(_a: str, _p: str, _q: str, web: bool, _w: bool, _proj: str) -> Outcome | None:
         prompts.append(web)
-        return Outcome("declined", "cancelled")
+        return Outcome("declined", "cancelled", effect=EffectStatus.NOT_DISPATCHED)
 
     service = AgentVoiceService(
         projects={"billing": AgentProject(path=str(project))},

@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from openskydive.agent import Result, Step
-from openskydive.desktop import Outcome
+from openskydive.desktop import EffectStatus, Outcome
 from openskydive.errands import Errand, Writer
 from openskydive.macro_maker import Maker, MakerError, Recorded, from_recording
 from openskydive.macro_mode import IDLE_S, PAGE_LINES, MacroMode
@@ -420,7 +420,9 @@ def test_a_macro_can_be_one_step_of_a_longer_request(saved: Talk) -> None:
         return "mail"
 
     writer = SimpleNamespace(split=lambda _goal, macros: seen.update(macros=macros) or split, mail=mail)
-    desk = SimpleNamespace(draft_mail=lambda *_args: Outcome("ok", "", "The draft is in Gmail."))
+    desk = SimpleNamespace(
+        draft_mail=lambda *_args: Outcome("ok", "", "The draft is in Gmail.", effect=EffectStatus.OBSERVED)
+    )
     flow = Workflow(writer, CalmWatch(), {}, {})  # type: ignore[arg-type]
     result = flow.run(
         "run the boat checker macro for 4 rows on this sheet, then mail me the result", "", desk,  # type: ignore[arg-type]

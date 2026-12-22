@@ -18,7 +18,7 @@ from conftest import element, snapshot, window
 from openskydive import doctor, office
 from openskydive.agent import Agent, progress
 from openskydive.audit import Audit
-from openskydive.desktop import Desktop, Outcome, Question
+from openskydive.desktop import Desktop, EffectStatus, Outcome, Question
 from openskydive.errands import may_have_parts
 from openskydive.geometry import Rect
 from openskydive.modes import instruction
@@ -577,7 +577,7 @@ def test_audit_keeps_office_op_and_hides_free_text_args_and_questions(tmp_path: 
     step = Step(
         1,
         Call("office", {"op": "find_replace", "args": '{"find": "TopSecretToken", "replace": "Other"}'}),
-        Outcome("ok", "replaced"),
+        Outcome("ok", "replaced", effect=EffectStatus.OBSERVED),
         10.0,
         20.0,
     )

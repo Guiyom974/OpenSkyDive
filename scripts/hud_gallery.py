@@ -489,7 +489,7 @@ def settings_sheet(app: QApplication, palette: theme.Palette, name: str, folder:
             bar_size="large",
             your_name="Claire",
             contacts={"marek": "marek@example.com", "support": "help@example.org"},
-            brain="strata",
+            brain="magnitude",
             background="when-possible",
             macro_folders=("D:/Reports",),
         )

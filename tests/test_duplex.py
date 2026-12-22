@@ -12,6 +12,7 @@ import pytest
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMenu
 
+from conftest import work_request
 from openskydive import approval, doctor, language, theme
 from openskydive.agent import Result
 from openskydive.audio import RATE, Loudspeaker, Microphone, Samples
@@ -25,7 +26,7 @@ from openskydive.session import (
     strip_next_prefix,
     understand_queue,
 )
-from openskydive.steering import Earlier, steer
+from openskydive.steering import Earlier, correction
 from openskydive.voice import (
     LIVE_STEP_S,
     LIVE_WINDOW_S,
@@ -222,7 +223,7 @@ def test_correction_vs_new_request_in_app() -> None:
     assert app._keep_queue_on_stop == 1
     assert app._running == 2
     assert len(submitted) == 1
-    assert "open Paint instead" in submitted[0][1]
+    assert "open Paint instead" in submitted[0][1].goal
     assert [q.text for q in app.session.queue.items] == ["scroll down"]
 
 
@@ -269,11 +270,11 @@ def test_queued_request_runs_after_task_ends_and_esc_twice_clears_queue() -> Non
     app._start_listen_window = lambda: None  # type: ignore[method-assign]
 
     app.session.queue.add(QueuedRequest("open Paint", "open Paint"))
-    app._finished("task 1", "task 1", Result("done", "Done."))
+    app._finished(work_request("task 1"), Result("done", "Done."))
     # Queued task starts immediately with _running staying 1 and queue now empty.
     assert app._running == 1
     assert len(app.session.queue) == 0
-    assert len(submitted) == 1 and submitted[0][1] == "open Paint"
+    assert len(submitted) == 1 and submitted[0][1].goal == "open Paint"
     assert queue_shown[-1] == ""
 
     # Stop (Esc twice) clears any remaining queue items unless it was a correction stop.
@@ -291,7 +292,7 @@ def test_stop_cancel_and_pending_answers_are_never_queued() -> None:
 
     app = object.__new__(App)
     stops: list[int] = []
-    settled: list[bool] = []
+    settled: list[approval.Resolution] = []
     app.config = Config()
     app.session = SimpleNamespace(queue=RequestQueue())  # type: ignore[assignment]
     app.guard = SimpleNamespace(request_stop=lambda: stops.append(1))  # type: ignore[assignment]
@@ -303,7 +304,7 @@ def test_stop_cancel_and_pending_answers_are_never_queued() -> None:
     )  # type: ignore[assignment]
     app._say = lambda _t: None  # type: ignore[method-assign]
     app._heard("yes", pressed=time.perf_counter() - 1.0)
-    assert settled == [True]
+    assert settled == [approval.Resolution.APPROVED]
     assert len(app.session.queue) == 0
 
     app._pending = None
@@ -327,7 +328,7 @@ def test_french_queue_and_hands_free_commands() -> None:
 
     t5 = language.to_english("non, n'envoie pas")
     assert t5 is not None
-    steered = steer(t5.text, Earlier("envoie le mail", "envoie le mail send", "running"))
+    steered = correction(t5.text, Earlier("envoie le mail", "envoie le mail send", "running"))
     assert steered is not None
 
 
@@ -791,7 +792,9 @@ def test_hands_free_uses_perf_counter_and_allows_bare_yes_no_on_non_strict_confi
         show_display=lambda *_a, **_kw: None,
         set_hands_free=lambda _on, window=False: pill_states.append(window),
     )
-    app.guard = SimpleNamespace(set_prompt_open=lambda _o: None, request_stop=lambda: None)  # type: ignore[assignment]
+    app.guard = SimpleNamespace(  # type: ignore[assignment]
+        set_prompt_open=lambda _o: None, request_stop=lambda: None, stops=0
+    )
     app._hide_timer = QTimer(singleShot=True)
     app._pending = None
     app._display = Display("ready", "Hands-free ready")
@@ -831,7 +834,7 @@ def test_hands_free_uses_perf_counter_and_allows_bare_yes_no_on_non_strict_confi
         time.sleep(approval.ARM_S + 0.05)
         app._heard("yes", pressed=time.perf_counter() - 0.02, hands_free=True)
         assert app._pending is not None
-        app._pending.settle(False)
+        app._pending.settle(approval.Resolution.DECLINED)
 
     t2 = threading.Thread(target=answer_strict)
     t2.start()
@@ -984,7 +987,8 @@ def test_hands_free_window_expiry_and_capture_timeout_and_post_tts_window() -> N
     app._running = 1
     app._pending_listen_window = False
     app.session = SimpleNamespace(queue=RequestQueue())  # type: ignore[assignment]
-    app._finished("x", "x", Result("done", "Done."))
+    app.guard = SimpleNamespace(stops=0)  # type: ignore[assignment]
+    app._finished(work_request("x"), Result("done", "Done."))
     assert opened == []
     assert app._pending_listen_window is True
 
