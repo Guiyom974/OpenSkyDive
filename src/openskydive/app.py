@@ -29,6 +29,7 @@ from openskydive import (
     app_notes,
     approval,
     background,
+    inputs,
     language,
     limits,
     macro_words,
@@ -47,7 +48,7 @@ from openskydive import (
 from openskydive import config as cfg
 from openskydive.agent import Result, Step
 from openskydive.approval import QuestionExpired, Resolution
-from openskydive.audio import MAX_SECONDS, RATE, AudioError, Microphone, Samples
+from openskydive.audio import MAX_SECONDS, RATE, AudioError, MediaProbe, Microphone, Samples
 from openskydive.audio_control import AudioController
 from openskydive.config import Config, ConfigError
 from openskydive.desktop import Question
@@ -72,7 +73,15 @@ from openskydive.hud import (
 )
 from openskydive.inbox import Pause, PlanSuperseded, TaskControl, Version
 from openskydive.loopback import local_client
-from openskydive.panels import AgentResultWindow, ChatWindow, HistoryWindow, PauseDialog, ScopeDialog
+from openskydive.panels import (
+    AgentResultWindow,
+    ChatWindow,
+    HistoryWindow,
+    PauseDialog,
+    PracticeWindow,
+    RegionOverlay,
+    ScopeDialog,
+)
 from openskydive.paths import APP_DIR, CONFIG_PATH, DATA_DIR, HISTORY_PICTURES_DIR, LOG_DIR, SETUP_DONE_PATH
 from openskydive.pipes import PipeError, PipeServer
 from openskydive.quick import SettingCommand, understand_setting
@@ -93,6 +102,7 @@ from openskydive.voice import (
     LiveTranscriber,
     Mouth,
     SileroStream,
+    apply_aliases,
     is_bare_cancel,
     live_words_enabled,
     understand_hands_free,
@@ -586,6 +596,14 @@ class App:
         limit.setObjectName("scope")
         limit.triggered.connect(lambda _checked=False: self._choose_scope())
         menu.addAction(limit)
+        drawn = QAction("Limit to a drawn area…", menu)
+        drawn.setObjectName("draw_area")
+        drawn.triggered.connect(lambda _checked=False: self._draw_scope())
+        menu.addAction(drawn)
+        try_it = QAction("Try a practice task…", menu)
+        try_it.setObjectName("practice")
+        try_it.triggered.connect(lambda _checked=False: self._open_practice())
+        menu.addAction(try_it)
         hands_free = QAction("Hands-free listening", menu, checkable=True)
         hands_free.setObjectName("hands_free")
         hands_free.triggered.connect(lambda checked=False: self._set_hands_free(checked))
@@ -704,7 +722,31 @@ class App:
         dialog = ScopeDialog(self._palette, offered, self.session.scope)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        chosen = dialog.chosen()
+        self._apply_scope(dialog.chosen())
+
+    def _draw_scope(self) -> None:
+        """Let the owner drag a rectangle on the screen under the pointer to limit OpenSkyDive to that area (R14)."""
+        layout = screens.read_layout()
+        monitor = layout.monitor_at(inputs.cursor()) or layout.main
+        overlay = RegionOverlay(self._palette, monitor)
+        if overlay.exec() != QDialog.DialogCode.Accepted:
+            return
+        drawn = overlay.chosen()
+        chosen = scope.for_region(drawn, layout) if drawn is not None else None
+        if chosen is None:
+            self._mode_notice("That area is too small; draw a larger rectangle.")
+            return
+        self._apply_scope(chosen)
+
+    def _open_practice(self) -> None:
+        """Open the Try it practice window and run the scripted demo over the real rules (R13)."""
+        from openskydive import practice
+
+        window = PracticeWindow(self._palette, lambda: practice.run(self))
+        window.exec()
+
+    def _apply_scope(self, chosen: scope.Scope | None) -> None:
+        """Set ``chosen`` as the scope (or lift it for ``None``) and say so on the bar."""
         had = self.session.scope is not None
         self.session.set_scope(chosen)
         self._update_badge()
@@ -1077,10 +1119,17 @@ class App:
             hint = f"{exc}. Tap {self._active_talk_key().title()} to type instead."
         # One owner for every open/close decision of the microphone (round 3, R14).
         self._audio_control = AudioController(self._microphone, self._enqueue_audio_frame)
+        # Whether media is playing on the loudspeaker, so hands-free can wait instead of hearing it as a request (R6).
+        self._media_probe: MediaProbe | None = MediaProbe() if self.config.hands_free else None
+        self._media_checked = 0.0
+        self._media_playing = False
         if self._ears is not None:
             self._live_transcriber = LiveTranscriber(self._ears.recognise_window)
             try:
                 self._barge_in = BargeInDetector(SileroStream())
+                thresholds = getattr(self.config, "mic_thresholds", {}) or {}
+                mic_key = self.config.microphone or "default"
+                threshold = thresholds.get(mic_key, thresholds.get(self.config.microphone, 0.5))
                 self._hands_free_listener = HandsFreeListener(
                     SileroStream(),
                     self._ears.recognise_window,
@@ -1088,6 +1137,7 @@ class App:
                         lambda t=text, s=started: self._heard(t, s, hands_free=True)
                     ),
                     wake_word=self.config.wake_word,
+                    vad_threshold=float(threshold),
                     on_partial=lambda text: self._relay.soon.emit(lambda t=text: self._show_partial(t)),
                     on_listening=lambda active: self._relay.soon.emit(lambda a=active: self._hf_listening(a)),
                     live_words=live_words_enabled(self.config.live_words),
@@ -1485,6 +1535,17 @@ class App:
             # Nobody spoke for the set time: close the microphone; the bar says how to wake (round 3, R13).
             self._hf_sleep()
             return
+        probe = getattr(self, "_media_probe", None)
+        if probe is not None:
+            now_media = time.monotonic()
+            if now_media - getattr(self, "_media_checked", 0.0) >= 0.5:
+                self._media_checked = now_media
+                self._media_playing = probe.playing()
+            if getattr(self, "_media_playing", False):
+                # Music or video is playing: pause hands-free listening instead of hearing it as speech (R6).
+                if listener is not None and getattr(listener, "capturing", False):
+                    listener.reset()
+                return
         if listener is not None:
             listener.feed(frame)
             if listener.capturing:
@@ -1817,6 +1878,8 @@ class App:
     def _heard(self, text: str, pressed: float = 0.0, *, hands_free: bool = False, hear_ms: float = 0.0) -> None:
         if hands_free and not getattr(self, "_hands_free", False):
             return
+        # What the speech ear mishears, replaced by what the owner calls it (R5).
+        text = apply_aliases(text, getattr(self.config, "voice_aliases", {}) or {})
         reply = understand_reply(text)
         if self._pending:
             if (reply == "other" and self._is_correction(text)) or (reply == "no" and self._rules_out(text)):
@@ -1905,6 +1968,9 @@ class App:
             pending.settle(Resolution.APPROVED)
         elif reply == "yes" and pending.question.strict:
             self._say("Please click Yes for this one.")
+        elif reply == "yes" and hands_free:
+            # An open microphone hears everyone in the room, so a spoken yes never approves there (R7).
+            self._say("While I am listening hands-free, please click Yes or press the talk key and Enter.")
         elif reply == "yes":
             # Said while the talk key was held from before the question: it may have been meant for something else.
             self._say("Please say yes again now.")
@@ -1923,6 +1989,18 @@ class App:
         lang_code = translated.code if translated else ""
         text = translated.text if translated else text
         normalized = " ".join(text.casefold().strip(" .!?").split())
+        if turns.is_dangling_verb(normalized) and not self._pending:
+            # A bare action verb with nothing to act on is never sent to the planner (R6).
+            self._language = lang_code
+            self._show(
+                Display(
+                    "ready",
+                    "I did not get the whole request",
+                    f'Say what to {normalized}, for example "open Settings".',
+                ),
+                hide_after=4,
+            )
+            return
         if self._hf_asleep:
             self._hf_wake()
         if getattr(self, "_running", False) and turns.stops_task(text, running=True):

@@ -649,12 +649,14 @@ def test_hands_free_listener_vad_gates_noise_and_supports_listening_window() -> 
 def test_strict_questions_cannot_be_approved_by_hands_free_speech() -> None:
     shown = 100.0
     now = 102.0
-    # Strict question: hands-free spoken yes is NEVER accepted.
+    # Strict question: spoken yes is NEVER accepted.
     assert approval.speech_counts(shown, 101.0, now, strict=True, hands_free=True) is False
     assert approval.speech_counts(shown, 101.0, now, strict=True, hands_free=False) is False
-    # Normal question in hands-free mode: speech must begin AFTER question appeared and after arm delay.
-    assert approval.speech_counts(shown, 99.5, now, strict=False, hands_free=True) is False
-    assert approval.speech_counts(shown, 100.5, now, strict=False, hands_free=True) is True
+    # Normal question on push-to-talk: speech must begin AFTER question appeared and after arm delay.
+    assert approval.speech_counts(shown, 99.5, now, strict=False, hands_free=False) is False
+    assert approval.speech_counts(shown, 100.5, now, strict=False, hands_free=False) is True
+    # With an open hands-free microphone a spoken yes never approves: anyone in the room could say it (R7).
+    assert approval.speech_counts(shown, 101.0, now, strict=False, hands_free=True) is False
 
 
 def test_bar_shows_partial_live_words_queue_and_lit_microphone_in_both_themes() -> None:
@@ -814,8 +816,11 @@ def test_hands_free_uses_perf_counter_and_allows_bare_yes_no_on_non_strict_confi
             time.sleep(0.005)
         time.sleep(approval.ARM_S + 0.05)
         app._heard("yes", pressed=time.perf_counter() - 0.02, hands_free=True)
+        assert app._pending is not None, "hands-free speech must not approve a question (R7)"
+        # The bar's Yes does.
+        app._pending.settle(approval.Resolution.APPROVED)
 
-    # Non-strict question opens listening window and accepts bare hands-free "yes" after arming.
+    # Non-strict question opens the listening window; a spoken yes is not counted, a click on Yes is.
     t = threading.Thread(target=answer_yes)
     t.start()
     assert app.confirm(Question("Continue?", "checking", strict=False)) is True

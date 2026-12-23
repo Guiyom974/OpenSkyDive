@@ -224,18 +224,31 @@ def _format_contacts(contacts: dict[str, str]) -> str:
 
 
 def _parse_contacts(raw: str) -> dict[str, str]:
+    return _parse_map(raw, "contacts", "name = address@example.com")
+
+
+def _format_aliases(aliases: dict[str, str]) -> str:
+    return "\n".join(f"{heard} = {written}" for heard, written in aliases.items())
+
+
+def _parse_aliases(raw: str) -> dict[str, str]:
+    return _parse_map(raw, "spoken names", "cloud = Claude")
+
+
+def _parse_map(raw: str, what: str, example: str) -> dict[str, str]:
+    """Parse ``key = value`` lines, skipping blanks and comments, for contacts and spoken names."""
     parsed: dict[str, str] = {}
     for line_no, raw_line in enumerate(raw.splitlines(), 1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise ConfigError(f"contacts line {line_no}: expected 'name = address@example.com'")
-        name, _, address = line.partition("=")
-        name, address = name.strip(), address.strip()
-        if not name or not address:
-            raise ConfigError(f"contacts line {line_no}: name and address must not be empty")
-        parsed[name] = address
+            raise ConfigError(f"{what} line {line_no}: expected '{example}'")
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not key or not value:
+            raise ConfigError(f"{what} line {line_no}: both sides of '=' must not be empty")
+        parsed[key] = value
     return parsed
 
 
@@ -625,6 +638,14 @@ class SettingsWindow(_Private):
         self.contacts_edit.setFixedHeight(140)
         form.addRow(_label("Your name (for signing drafts)", self.your_name_edit), self.your_name_edit)
         form.addRow(_label("Contacts (name = email per line)", self.contacts_edit), self.contacts_edit)
+        self.aliases_edit = QPlainTextEdit()
+        self.aliases_edit.setAccessibleName("Spoken names")
+        self.aliases_edit.setPlaceholderText("cloud = Claude")
+        self.aliases_edit.setTabChangesFocus(True)
+        self.aliases_edit.setFixedHeight(120)
+        form.addRow(
+            _label("Spoken names (misheard word = what to write, per line)", self.aliases_edit), self.aliases_edit
+        )
         return page
 
     def _build_helpers_page(self) -> QWidget:
@@ -918,6 +939,7 @@ class SettingsWindow(_Private):
 
         self.your_name_edit.setText(config.your_name)
         self.contacts_edit.setPlainText(_format_contacts(config.contacts))
+        self.aliases_edit.setPlainText(_format_aliases(config.voice_aliases))
 
         for name, box in self.helper_checks.items():
             box.setChecked(name in config.helpers)
@@ -989,6 +1011,7 @@ class SettingsWindow(_Private):
             "macro_folders": _parse_lines(self.macro_folders_edit.toPlainText()),
             "your_name": self.your_name_edit.text().strip(),
             "contacts": _parse_contacts(self.contacts_edit.toPlainText()),
+            "voice_aliases": _parse_aliases(self.aliases_edit.toPlainText()),
             "helpers": tuple(name for name, box in self.helper_checks.items() if box.isChecked()),
             "coder": self.coder_combo.currentText(),
             "mimo_model": self.mimo_model_edit.text().strip(),

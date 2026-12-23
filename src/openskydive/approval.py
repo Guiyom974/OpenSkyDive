@@ -90,7 +90,10 @@ def keys_count(shown: float, talk_down: float, enter_down: float, now: float) ->
 def speech_counts(shown: float, talk_down: float, now: float, *, strict: bool, hands_free: bool = False) -> bool:
     """Return whether a spoken yes approves: never for a strict question, else only if recorded after it appeared.
 
-    ``talk_down`` is when the talk key went down, or when hands-free speech started if ``hands_free`` is true.
+    ``talk_down`` is when the talk key went down, or when hands-free speech started if ``hands_free`` is true. While
+    listening hands-free the microphone is open, so a spoken yes never approves either: anyone nearby could say it and
+    the bar's Yes (or the talk key with Enter) must be used instead (R7).
     """
-    _ = hands_free
-    return not strict and talk_down > shown and armed(shown, now)
+    if strict or hands_free:
+        return False
+    return talk_down > shown and armed(shown, now)

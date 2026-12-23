@@ -39,6 +39,8 @@ log = logging.getLogger(__name__)
 
 MAX_STEPS = 20
 HISTORY = 6
+# A screen that has barely changed for this many steps in a row ends the task: the agent is going in circles (R1).
+CIRCLES_STEPS = 8
 MAX_FOUND = 3000
 # One "no" leaves room for another way; being asked a third time would only annoy.
 MAX_DECLINED = 2
@@ -213,7 +215,12 @@ def progress(call: Call, seen: Snapshot) -> str:
         "write": lambda: f"Writing in {target}",
         "ask_secret": lambda: f"Waiting for you to enter a secret in {target}",
         "press": lambda: f"Pressing {clean(args['keys'], 30)}",
-        "hold": lambda: f"Holding {clean(args['keys'], 30)} for {clean(args['seconds'], 10)} s",
+        "hold": lambda: (
+            f"Holding {clean(args['keys'], 30)}, kept down until released"
+            if args.get("keep") == "yes"
+            else f"Holding {clean(args['keys'], 30)} for {clean(args['seconds'], 10)} s"
+        ),
+        "release": lambda: "Releasing the held keys",
         "repeat": lambda: f"Repeating {args['action']} {clean(args['target'], 40)}",
         "scroll": lambda: f"Scrolling {args['direction']}",
         "click_by_sight": lambda: f"Looking for {clean(args['what'], 50)}",
@@ -250,6 +257,9 @@ class RunState:
     opened: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     places: list[int] = field(default_factory=list)
+    # The no-progress guard (R1): the last coarse screen shape and how many steps left it barely changed.
+    quiet_shape: tuple[int, str, frozenset[tuple[str, str]]] | None = None
+    quiet_steps: int = 0
     finished: float = 0.0
     doubted: bool = False
     examples: str = ""
@@ -392,6 +402,10 @@ class Agent:
             if self._control is not None:
                 self._control.detach()
                 self._bind_hands(None)
+            # Keys held across actions are released when the task ends, however it ends (R4).
+            release = getattr(self._hands, "release_held", None)
+            if release is not None:
+                release()
         if self._learner is not None:
             # A stop or an error says nothing about the steps themselves, so nothing is kept of them.
             self._learner.finish(result.end, False, planned=False)
@@ -827,6 +841,17 @@ class Agent:
             state.places.append(state.seen.signature())
             if _going_in_circles(state.places):
                 return Result("fail", "I am going back and forth without getting further, so I stopped.", state.steps)
+            # Varied steps on an unchanged screen are circles too: small variations count as one attempt (R1).
+            shape = _screen_shape(state.seen)
+            state.quiet_steps = state.quiet_steps + 1 if _barely_changed(state.quiet_shape, shape) else 0
+            state.quiet_shape = shape
+            if state.quiet_steps >= CIRCLES_STEPS:
+                return Result(
+                    "fail",
+                    f"I tried {state.quiet_steps} steps in a row and the screen did not really change, so I stopped. "
+                    "Tell me what is different or where to look.",
+                    state.steps,
+                )
         return None
 
     @property
@@ -1075,7 +1100,7 @@ class Agent:
         constraints = getattr(self._hands, "constraints", None)
         if isinstance(constraints, limits.Constraints) and (rules := constraints.prompt()):
             note = "\n".join(part for part in (note, "Owner restrictions:", rules) if part)
-        excluded = frozenset({"hold", "repeat"}) if self._hidden is not None else frozenset()
+        excluded = frozenset({"hold", "release", "repeat"}) if self._hidden is not None else frozenset()
         return Situation(
             goal,
             history[-HISTORY:],
@@ -1091,7 +1116,19 @@ class Agent:
             examples,
             excluded,
             app_notes=self._app_notes(seen.active.exe) if seen.active else "",
+            pointer=self._pointer_line(seen),
         )
+
+    def _pointer_line(self, seen: Snapshot) -> str:
+        """Return what the mouse pointer rests on, when the hands can tell and the planner may know (R14)."""
+        tell = getattr(self._hands, "pointer_line", None)
+        if self._mode != "act" or not callable(tell):
+            return ""
+        try:
+            return str(tell(seen))
+        except Exception as exc:  # noqa: BLE001 - the pointer is a hint, never a reason to fail a step
+            log.info("no pointer line: %s", exc)
+            return ""
 
     def _shown(self, seen: Snapshot) -> tuple[list[str], list[str], Choices]:
         """Return the window lines, the element lines and the choices that the planner and the decider may see.
@@ -1252,3 +1289,25 @@ def _going_in_circles(places: list[int]) -> bool:
     """Return whether the last six screens were only two different ones, alternating."""
     last = places[-6:]
     return len(last) == 6 and len(set(last)) == 2 and all(a != b for a, b in zip(last, last[1:], strict=False))
+
+
+def _screen_shape(seen: Snapshot) -> tuple[int, str, frozenset[tuple[str, str]]]:
+    """Return a coarse fingerprint of a screen for the no-progress guard (R1).
+
+    The active window and the set of its control names and types; not values, positions or the clock, so a ticking
+    clock or a moved cursor is not progress.
+    """
+    active = seen.active
+    names = frozenset((e.type, e.name) for e in seen.elements if not e.offscreen and e.name)
+    return (active.hwnd if active else 0, active.title if active else "", names)
+
+
+def _barely_changed(
+    before: tuple[int, str, frozenset[tuple[str, str]]] | None, after: tuple[int, str, frozenset[tuple[str, str]]]
+) -> bool:
+    """Return whether two screen shapes are the same screen: same window and the same control names.
+
+    A moved control, a ticking value or a changed field value is not progress, so it leaves the shape unchanged;
+    a control or a line of text appearing or disappearing is.
+    """
+    return before == after

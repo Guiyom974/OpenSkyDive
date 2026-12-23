@@ -19,7 +19,7 @@ from typing import Any, Literal, Protocol, TypeVar
 
 from mss.exception import ScreenShotError
 
-from openskydive import apps, background, files, limits, scope, screens, takeover, win32, windows
+from openskydive import apps, background, deixis, files, limits, scope, screens, takeover, win32, windows
 from openskydive import office as office_mod
 from openskydive.approval import QuestionExpired
 from openskydive.background import (
@@ -37,9 +37,9 @@ from openskydive.decider import Decider, DeciderError
 from openskydive.drawing import DrawSpecError, parse_shapes
 from openskydive.errands import Mail
 from openskydive.geometry import Layout, Point, Rect
-from openskydive.grounder import Grounder, GrounderError
+from openskydive.grounder import Grounder, GrounderError, offset_from_probes
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
-from openskydive.inputs import MAX_HOLD_S, MIN_HOLD_S, InputError, Inputs
+from openskydive.inputs import MAX_HOLD_S, MIN_HOLD_S, InputError, Inputs, cursor
 from openskydive.keys import UnknownKeyError, parse, parse_hold
 from openskydive.language import fold
 from openskydive.memory import MemoryStore
@@ -77,6 +77,78 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 SETTLE_MAX_S = 2.0
+# `wait` ends once two looks this far apart (and this share of pixels changed) agree the screen is still (R2).
+WAIT_POLL_S = 0.12
+WAIT_STABLE_S = 0.5
+WAIT_STILL = 0.002
+# Point-and-speak "what is this?" sends only this much around the pointer (R14).
+POINTER_LOOK_W = 360
+POINTER_LOOK_H = 240
+# Sight clicks (R10): two looks must agree, a named control near the point is snapped to, and a UIA wake is waited for.
+AIM_AGREE_PX = 28
+SNAP_NEAR_PX = 24
+UIA_WAKE_WAIT_S = 0.15
+# Larger measured corrections are not trusted: a wrong probe pair must not push every click far off.
+AIM_MAX_OFFSET_PX = 40
+_SNAP_STOP = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "button",
+        "link",
+        "icon",
+        "on",
+        "at",
+        "in",
+        "of",
+        "to",
+        "click",
+        "press",
+        "this",
+        "item",
+        "control",
+        "menu",
+        "option",
+    }
+)
+
+
+def _text_in(seen: Snapshot, region: Rect) -> str:
+    """Return the names and values of listed controls centred in ``region``, for a pointer look (R14)."""
+    lines: list[str] = []
+    for element in seen.elements:
+        if element.offscreen or element.password or not region.contains(element.rect.center):
+            continue
+        lines.append(f"{element.label()}: {element.value}" if element.value else element.label())
+    return "\n".join(lines)[:1500]
+
+
+def _snap_to_named(seen: Snapshot, what: str, point: Point, hwnd: int) -> Point | None:
+    """Return the centre of a named control matching ``what`` when it covers or is near ``point`` (R10)."""
+    wanted = [part for part in words(what) if part not in _SNAP_STOP]
+    if not wanted:
+        return None
+    best: tuple[int, Point] | None = None
+    for element in seen.elements:
+        if element.offscreen or element.hwnd != hwnd or not element.name.strip():
+            continue
+        name_words = words(element.name)
+        if not name_words or not any(part in name_words for part in wanted):
+            continue
+        rect = element.rect
+        if not (
+            rect.left - SNAP_NEAR_PX <= point.x <= rect.right + SNAP_NEAR_PX
+            and rect.top - SNAP_NEAR_PX <= point.y <= rect.bottom + SNAP_NEAR_PX
+        ):
+            continue
+        centre = rect.center
+        distance = abs(centre.x - point.x) + abs(centre.y - point.y)
+        if best is None or distance < best[0]:
+            best = (distance, centre)
+    return best[1] if best is not None else None
+
+
 APP_START_S = 12.0
 SCROLL_NOTCHES, SCROLL_ALL_NOTCHES = 5, 60
 # Below this, the decision model thinks the marked spot is not what was described, and the click is not made.
@@ -108,12 +180,12 @@ WINDOWS_ASKS = "Windows is asking you something; I'll wait"
 # A page with less text than this is still loading.
 MIN_PIECES = 8
 # Actions after which numbers on the screen still fit.
-_LEAVES_SCREEN_ALONE = frozenset({"show_numbers", "look", "wait", "remember"})
+_LEAVES_SCREEN_ALONE = frozenset({"show_numbers", "look", "wait", "remember", "release"})
 # Steps that only read or draw over the screen: a timeout on one of them cannot have changed anything in the app, so
 # there is nothing for the owner to check (round 3, R09).
 _NO_SIDE_EFFECT = frozenset({"look", "wait", "remember", "search_web", "show_numbers", "annotate", "clear_annotations"})
 # Actions that use no window, so a scope has nothing to say about them; opening is judged on its own (CR12).
-_ANYWHERE = frozenset({"look", "wait", "remember", "clear_annotations"})
+_ANYWHERE = frozenset({"look", "wait", "remember", "clear_annotations", "release"})
 # A click right after the pointer was shown at nearly the same spot needs no second rest there (CR12).
 POINTED_SAME_PX, POINTED_SAME_S = 40, 1.5
 # Guide compares a window by a picture this small, in grey steps this coarse (CR12): a blinking caret changes no step,
@@ -374,6 +446,8 @@ class Desktop:
     # Where the user allows it to look and act (CR12); none means everywhere. Set by the constructor; the class value
     # covers desktops that tests build without it.
     _scope: Scope | None = None
+    # Class default so tests that build a desktop without __init__ still ask without a pause (R7).
+    _send_grace_s: float = 0.0
     _ocr: Ocr | None = None
     _office: office_mod.OfficeBackend | None = None
     _ocr_password_hwnd: int | None = None
@@ -410,6 +484,8 @@ class Desktop:
         search_deep_model: str = "",
         search_points: int = 0,
         search: Callable[[str, str, Callable[[], None]], str] | None = None,
+        send_grace_s: float = 0.0,
+        aim_offsets: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short.
 
@@ -421,6 +497,12 @@ class Desktop:
         self._turn_check = None
         self._scope = scope
         self._ocr = ocr
+        # Seconds after a strict yes before the step runs; Esc twice stops the task during it (R7).
+        self._send_grace_s = max(0.0, send_grace_s)
+        # Per-screen sight-click corrections (pixels, by monitor device) and windows already woken for UIA (R10, R12).
+        self._aim_offsets = dict(aim_offsets or {})
+        self._calibrated: set[str] = set()
+        self._woken: set[int] = set()
         self._office = office or office_mod.ComOfficeBackend()
         self._secret_box = secret_box
         self._search_model, self._search_points, self._search = search_model, search_points, search
@@ -573,6 +655,7 @@ class Desktop:
         elements: tuple[Element, ...] = ()
         total = 0
         password_rects: tuple[Rect, ...] = ()
+        popups: list[int] = []
         if active is not None and not active.elevated:
             self._target = active.hwnd
             self._visited.add(active.hwnd)
@@ -584,6 +667,19 @@ class Desktop:
                     password_rects = self._uia.last_password_rects
             except UiaError as exc:
                 log.info("no elements: %s", exc)
+        named_count = sum(1 for e in elements if not e.offscreen and e.name.strip())
+        if active is not None and named_count < OCR_MIN_CONTROLS and active.hwnd not in self._woken:
+            # Some Chromium/Electron windows build their tree only when asked: wake, look again, OCR after (R12).
+            self._woken.add(active.hwnd)
+            try:
+                if win32.wake_accessibility(active.hwnd):
+                    time.sleep(UIA_WAKE_WAIT_S)
+                    woken, woken_total = self._uia.snapshot(active.hwnd, popups, goal, beyond=beyond)
+                    woken_named = sum(1 for e in woken if not e.offscreen and e.name.strip())
+                    if woken_named > named_count:
+                        elements, total, named_count = woken, woken_total, woken_named
+            except UiaError as exc:
+                log.info("waking accessibility failed: %s", exc)
         base = Snapshot(
             layout,
             tuple(listed),
@@ -593,7 +689,6 @@ class Desktop:
             _in_front_outside(everything, listed, active, active_scope.area(layout) if active_scope else None),
             password_rects,
         )
-        named_count = sum(1 for e in elements if not e.offscreen and e.name.strip())
         if (
             self._ocr is not None
             and active is not None
@@ -765,17 +860,25 @@ class Desktop:
                 effect=EffectStatus.NOT_DISPATCHED,
             )
         except NeedsFreshLookError as exc:
+            self._release_held()
             return failed(str(exc))
         except InputError as exc:
+            self._release_held()
             return failed(str(exc))
         except UiaTimeout:
+            self._release_held()
             if call.tool in _NO_SIDE_EFFECT:
                 # A read-only step cannot have changed anything, so there is nothing to check (round 3, R09).
                 return failed("the app did not answer in time; nothing was changed")
             # "Whether it acted is unknown" (UiaTimeout's own words): the call may have reached the app or not.
             return uncertain("the app did not answer in time; whether it acted is unknown")
         except UiaError as exc:
+            self._release_held()
             return failed(str(exc))
+        except BaseException:
+            # A stop, an interruption or any other error lets go of keys kept down across actions (R4).
+            self._release_held()
+            raise
         finally:
             if self._fg_to_restore is not None:
                 restore_state, self._fg_to_restore = self._fg_to_restore, None
@@ -826,6 +929,9 @@ class Desktop:
             return None if self._may_open(call) else _limited(scope)
         window = seen.windows[call.args["window"] - 1] if "window" in call.args else seen.active
         if window is None:
+            if scope.kind == "region" and seen.covered:
+                # The window the task worked in left the drawn area and something else is in front (R14).
+                return _limited(scope)
             return None  # the action fails by itself: no window is active
         if (verdict := self._policy.read(window)).tier is Tier.REFUSE:
             return _refused(verdict.why)
@@ -836,7 +942,7 @@ class Desktop:
         element = seen.element(call.args["element"]) if "element" in call.args else None
         if inside and element is not None:
             inside = scope.holds_point(element.rect.center, seen.layout)
-        if inside and scope.kind == "screen":
+        if inside and scope.kind in {"screen", "region"}:
             if call.tool == "drag":
                 for spec in (call.args["start"], call.args["end"]):
                     if matches := _matching_elements(spec, seen):
@@ -894,10 +1000,15 @@ class Desktop:
         """Find a described spot by sight on every screen, as a click by sight would; ``None`` if it is not found."""
         if self._grounder is None:
             return None
+        window = seen.active
         for region in self._search_regions(seen):
             try:
                 if (point := self._grounder.find(region, what, self._sensitive_rects(seen))) is not None:
-                    return point
+                    monitor = seen.layout.monitor_at(region.center)
+                    offset = self._stored_offset(monitor.device if monitor else "") or (0, 0)
+                    spot = Point(point.x + offset[0], point.y + offset[1])
+                    snapped = _snap_to_named(seen, what, spot, window.hwnd) if window is not None else None
+                    return snapped if snapped is not None else spot
             except (GrounderError, NeedsFreshLookError) as exc:
                 log.info("no spot for the preview: %s", exc)
                 return None
@@ -1023,9 +1134,29 @@ class Desktop:
             return declined(NO_ANSWER)
         if not approved:
             return declined("the user said no. Do not try this again; use another way or finish")
+        if verdict.tier is Tier.ASK_STRICT and self._send_grace_s > 0:
+            # A few seconds to change one's mind after Yes; Esc twice stops the task and nothing is sent (R7).
+            self._send_countdown()
         self._still_wanted()
         self._policy.grant(verdict)
         return None
+
+    def _send_countdown(self) -> None:
+        """Pause after a strict yes so the owner can still cancel; raises Stopped when they do (R7)."""
+        seconds = self._send_grace_s
+        self._tell_waiting(f"Sending in {seconds:g} s; press Esc twice to cancel")
+        try:
+            deadline = time.perf_counter() + seconds
+            while True:
+                self._guard.check_running()
+                left = deadline - time.perf_counter()
+                if left <= 0:
+                    return
+                time.sleep(min(0.1, left))
+        finally:
+            if self._told_waiting:
+                self._told_waiting = False
+                self._ui.resumed()
 
     def _wait_for_user(self, quiet: float = 0.4) -> float:
         """Wait until Windows asks the user nothing and the user has paused; return the current time.
@@ -1603,6 +1734,7 @@ class Desktop:
             return failed("hold duration must be between 0.1 and 10 seconds")
         if not MIN_HOLD_S <= seconds <= MAX_HOLD_S:
             return _refused(f"hold duration must be between {MIN_HOLD_S:g} and {MAX_HOLD_S:g} seconds")
+        keep = call.args.get("keep", "no") == "yes"
         since = self._ready(window)
         focused = self._uia.focused()
         verdict = self._policy.hold(
@@ -1616,12 +1748,42 @@ class Desktop:
             now = self._uia.focused()
             if (now is None) != (focused is None) or (now and focused and not now.same_as(focused)):
                 raise NeedsFreshLookError("the keyboard focus changed before I could act")
+        if keep:
+            # Kept down across later actions (R4): no duration; release, a stop, an error or the task's end lets go.
+            hold_kept = getattr(self._inputs, "hold_kept", None)
+            if hold_kept is None:
+                return failed("this executor cannot keep keys down")
+            try:
+                hold_kept(chord, window.hwnd, since)
+            except Interrupted:
+                return uncertain("the hold was cut short; the key may still be down")
+            return verified(f"holding {chord}; it stays down until released")
         try:
             self._inputs.hold(chord, seconds, window.hwnd, since)
         except Interrupted:
             # "Interrupted hold or incomplete release" (round 3, R09): the key may still be down.
             return uncertain("the hold was cut short; the key may still be down")
         return verified(f"held {chord} for {seconds:g} s")
+
+    def _release_held(self) -> bool:
+        """Let go of every key kept down across actions; True when nothing is left down (R4)."""
+        release = getattr(self._inputs, "release_kept", None)
+        if release is None:
+            return True
+        try:
+            return bool(release())
+        except Exception:  # noqa: BLE001 - a release failure must never hide the step's own failure
+            log.exception("releasing held keys failed")
+            return False
+
+    def release_held(self) -> None:
+        """Release keys kept down across actions; called when a task ends, however it ends (R4)."""
+        self._release_held()
+
+    def _do_release(self, _call: Call, _seen: Snapshot, _goal: str) -> Outcome:
+        if not self._release_held():
+            return uncertain("Windows did not let me release the held keys; press them once yourself")
+        return verified("released the held keys")
 
     def _do_office(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         """Run one fixed, allow-listed Office COM operation on the active Excel, Word or PowerPoint window (CR20)."""
@@ -1796,11 +1958,16 @@ class Desktop:
         notches = SCROLL_ALL_NOTCHES if direction in {"top", "bottom"} else SCROLL_NOTCHES
         self._inputs.wheel(point, notches if direction in {"up", "top"} else -notches, layout, since)
         outcome = self._verify(seen, goal, before_px, None)
-        return (
-            replace(outcome, text="the content moved")
-            if outcome.status == "ok"
-            else Outcome("unverified", "nothing moved; this may be the end", effect=EffectStatus.OBSERVED)
-        )
+        if outcome.status != "ok":
+            return Outcome("unverified", "nothing moved; this may be the end", effect=EffectStatus.OBSERVED)
+        # Which way did the content move? The requested way, the other way (already at the end), or not clear (R3).
+        after_px = self._pixels(window)
+        moved = screens.scroll_direction(before_px[1], after_px[1]) if before_px and after_px else "unknown"
+        if direction in {"up", "down"} and moved in {"up", "down"}:
+            if moved == direction:
+                return replace(outcome, text=f"the content moved {moved}, as asked")
+            return observed(f"the content moved {moved}, the other way; this may already be the end")
+        return replace(outcome, text="the content moved")
 
     def _label_window(self, window: Window) -> str:
         """Return a quoted window title, or a neutral phrase for a sensitive window when an agent drives."""
@@ -2007,6 +2174,10 @@ class Desktop:
             return None
         return _limited(scope)
 
+    def pointer_line(self, seen: Snapshot) -> str:
+        """Return what the real mouse pointer rests on, for the planner's "this" and "here" (R14)."""
+        return deixis.pointer_line(seen, cursor())
+
     def _do_look(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         if self._grounder is None:
             return failed("the vision model is off because GPU memory is short")
@@ -2016,6 +2187,20 @@ class Desktop:
         # could quote it, and for another agent (CR11) it leaves the computer.
         hidden = seen.active is not None and self._policy.is_sensitive(seen.active)
         text = "" if hidden else readable_text(seen)
+        if call.args.get("at") == "pointer":
+            # Point-and-speak "what is this?": only the area around the real pointer is sent (R14).
+            point = cursor()
+            crop = Rect(
+                point.x - POINTER_LOOK_W // 2,
+                point.y - POINTER_LOOK_H // 2,
+                point.x + POINTER_LOOK_W // 2,
+                point.y + POINTER_LOOK_H // 2,
+            )
+            inside = region.intersect(crop)
+            if not inside.area:
+                return failed("the mouse pointer is not on the window in front")
+            region = inside
+            text = "" if hidden else _text_in(seen, region)
         if (
             self._ocr is not None
             and seen.active is not None
@@ -2441,13 +2626,28 @@ class Desktop:
         self._ui.show_numbers([e.rect for e in chosen])
         return verified(f"numbered {len(chosen)} controls")
 
-    def _do_wait(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
+    def _do_wait(self, call: Call, seen: Snapshot, _goal: str) -> Outcome:
         seconds = int(call.args["seconds"])
-        deadline = time.perf_counter() + seconds
-        while time.perf_counter() < deadline:
+        # Wait until the screen settles instead of sleeping the whole time: two still looks 0.5 s apart end the wait
+        # early, a video or a spinner that never settles runs to the asked time (R2).
+        region = self._visible_region(seen)
+        started = time.perf_counter()
+        deadline = started + seconds
+        previous = screens.capture(region)
+        still_since = time.perf_counter()
+        while True:
+            if time.perf_counter() >= deadline:
+                return verified(f"waited {seconds} s")
             self._guard.check_running()
-            time.sleep(min(0.05, max(0.0, deadline - time.perf_counter())))
-        return verified(f"waited {seconds} s")
+            time.sleep(min(WAIT_POLL_S, max(0.0, deadline - time.perf_counter())))
+            current = screens.capture(region)
+            now = time.perf_counter()
+            if screens.changed_fraction(previous, current) <= WAIT_STILL:
+                if now - still_since >= WAIT_STABLE_S:
+                    return verified(f"the screen settled after {now - started:.1f} s")
+            else:
+                still_since = now
+            previous = current
 
     def _do_remember(self, call: Call, _seen: Snapshot, _goal: str) -> Outcome:
         if self._memory is None:
@@ -2461,20 +2661,90 @@ class Desktop:
             return failed(str(exc))
         return verified(f'remembered "{saved}"')
 
+    def _stored_offset(self, device: str) -> tuple[int, int] | None:
+        """Return the sight-click correction stored for one screen, or the default screen's (R10)."""
+        offsets: dict[str, Any] = getattr(self, "_aim_offsets", None) or {}
+        offset = offsets.get(device)
+        if offset is None:
+            offset = offsets.get("")
+        return (int(offset[0]), int(offset[1])) if offset is not None else None
+
+    def calibrate_sight(self, seen: Snapshot, *, device: str) -> tuple[int, int] | None:
+        """Measure the sight-click offset of one screen with two known named controls (R10).
+
+        The vision model is asked to find two controls UI Automation has already placed; the mean difference between
+        where they really are and where the model looked for them is that screen's correction.
+        """
+        if self._grounder is None:
+            return None
+        window = self._active(seen)
+        region = self._visible_region(seen)
+        mask = self._sensitive_rects(seen)
+        probes = [
+            e
+            for e in seen.elements
+            if not e.offscreen and e.hwnd == window.hwnd and not e.password and len(e.name.strip()) >= 3
+        ]
+        if len(probes) < 2:
+            return None
+        first = probes[0]
+        second = max(
+            probes[1:],
+            key=lambda e: abs(e.rect.center.x - first.rect.center.x) + abs(e.rect.center.y - first.rect.center.y),
+        )
+        find_once: Callable[..., Point] | None = getattr(self._grounder, "find_once", None)
+        if find_once is None:
+            return None
+        expected: list[Point] = []
+        found: list[Point] = []
+        for element in (first, second):
+            try:
+                found.append(find_once(region, element.name.strip(), mask))
+            except GrounderError as exc:
+                log.info("sight calibration failed: %s", exc)
+                return None
+            expected.append(element.rect.center)
+        dx, dy = offset_from_probes(expected, found)
+        if max(abs(dx), abs(dy)) > AIM_MAX_OFFSET_PX:
+            return None
+        self._aim_offsets[device] = (dx, dy)
+        return (dx, dy)
+
     def _do_click_by_sight(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         if self._grounder is None:
             return failed("the vision model is off because GPU memory is short")
         window = self._active(seen)
         if self._background and (refusal := self._policy.read(window)).tier is Tier.REFUSE:
             return _refused(refusal.why)
+        if win32.capture_blocked(window.hwnd):
+            return failed("this window is hidden from screen capture, so I cannot see what is on it")
         what = call.args["what"]
         since = self._ready(window)
         region = self._visible_region(seen)
         mask = self._sensitive_rects(seen)
+        monitor = seen.layout.monitor_of(window.rect)
+        device = monitor.device if monitor else ""
+        offset = self._stored_offset(device)
+        if not hasattr(self, "_calibrated"):
+            self._calibrated = set()
+        if offset is None and device not in self._calibrated:
+            # The first sight click on a screen measures its model offset once with known controls (R10).
+            self._calibrated.add(device)
+            offset = self.calibrate_sight(seen, device=device)
+        dx, dy = offset or (0, 0)
         try:
-            point = self._grounder.find(region, what, mask)
+            first = self._grounder.find(region, what, mask)
+            second = self._grounder.find(region, what, mask)
         except GrounderError as exc:
             return failed(str(exc))
+        # Two looks must agree on the spot before anything is clicked, and their mean is steadier than either (R10).
+        if max(abs(first.x - second.x), abs(first.y - second.y)) > AIM_AGREE_PX:
+            return failed(f'I am not sure where "{clean(what)}" is: two looks disagreed; look again')
+        point = Point((first.x + second.x) // 2 + dx, (first.y + second.y) // 2 + dy)
+        # A named control covering or next to the point is more exact than any model; snap to its centre (R10).
+        snapped = _snap_to_named(seen, what, point, window.hwnd)
+        if snapped is not None:
+            point = snapped
         crop = screens.marked_crop(point, region, mask=mask)
         if self._decider is not None:
             try:
@@ -2485,7 +2755,6 @@ class Desktop:
         element = self._uia.at_point(point, window.hwnd)
         spot = Rect(point.x - 20, point.y - 20, point.x + 20, point.y + 20)
         self._ui.highlight(spot)
-        monitor = seen.layout.monitor_of(window.rect)
         verdict = self._policy.click_by_sight(what, element, window, at=point, scale=monitor.scale if monitor else 1.0)
         if stop := self._approve(verdict, spot, crop):
             return stop
@@ -2509,7 +2778,17 @@ class Desktop:
             "nothing changed" in outcome.text
             and screens.changed_fraction(spot_before, screens.capture(around)) > SPOT_CHANGED
         ):
-            return observed("the picture changed at that spot")
+            outcome = observed("the picture changed at that spot")
+        if outcome.status == "ok":
+            # Snapping or the screen's correction may move the click; the planner is told where it really landed (R10).
+            return Outcome(
+                outcome.status,
+                f"{outcome.text} (landed at screen {point.x},{point.y})",
+                outcome.note,
+                outcome.refused,
+                outcome.limit,
+                outcome.effect,
+            )
         return outcome
 
     # --- whole pages and mails (used by openskydive.workflow) --------------------------------------------------------

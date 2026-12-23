@@ -12,9 +12,22 @@ import logging
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QFont, QKeyEvent, QPixmap, QShowEvent, QTextCharFormat, QTextCursor
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShowEvent,
+    QTextCharFormat,
+    QTextCursor,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
@@ -40,8 +53,9 @@ from PySide6.QtWidgets import (
 
 from openskydive import theme
 from openskydive.chat import ChatError
+from openskydive.geometry import Monitor, Rect
 from openskydive.history import HistoryStore, TaskRecord, group_tasks
-from openskydive.scope import Scope
+from openskydive.scope import MIN_REGION_PX, Scope
 from openskydive.talk import MAX_MESSAGE_CHARS, Conversation, Stopped
 from openskydive.theme import Palette
 from openskydive.waiver import MAX_HOURS, seconds_of
@@ -271,6 +285,173 @@ class ScopeDialog(QDialog):
 
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
         """Keep the dialog out of screen captures: it lists the user's programs."""
+        super().showEvent(event)
+        user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
+
+
+class RegionOverlay(QDialog):
+    """A dimmed screen the user drags a rectangle on; that area becomes a region scope (R14).
+
+    Dragging with the left button draws the rectangle; releasing accepts it when it is at least ``MIN_REGION_PX`` on
+    each side in desktop pixels. Esc or a right click cancels and changes nothing. The rectangle is translated from
+    Qt's logical pixels to desktop pixels with the monitor's scale, as the bar and the pointer ring do.
+    """
+
+    def __init__(self, palette: Palette, monitor: Monitor, parent: QWidget | None = None) -> None:
+        """Build the overlay on ``monitor``; :meth:`exec` waits for the drag."""
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool
+        super().__init__(parent, flags)
+        self.setWindowTitle("Choose an area")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._palette = palette
+        self._monitor = monitor
+        self._start: QPointF | None = None
+        self._current: QPointF | None = None
+        self._chosen: Rect | None = None
+        screens = QApplication.screens()
+        wanted = monitor.device.rsplit("\\", 1)[-1]
+        screen = next((s for s in screens if wanted and s.name().endswith(wanted)), screens[0] if screens else None)
+        self._ratio = (screen.devicePixelRatio() or 1.0) if screen is not None else 1.0
+        if screen is not None:
+            self.setGeometry(screen.geometry())
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def chosen(self) -> Rect | None:
+        """Return the rectangle that was dragged, in desktop pixels, or ``None`` when nothing was chosen."""
+        return self._chosen
+
+    def _physical(self, start: QPointF, end: QPointF) -> Rect:
+        """Turn two logical points of this overlay into a desktop-pixel rectangle."""
+        left, right = sorted((start.x(), end.x()))
+        top, bottom = sorted((start.y(), end.y()))
+        return Rect(
+            self._monitor.rect.left + round(left * self._ratio),
+            self._monitor.rect.top + round(top * self._ratio),
+            self._monitor.rect.left + round(right * self._ratio),
+            self._monitor.rect.top + round(bottom * self._ratio),
+        )
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt name
+        """Start the rectangle on a left press; a right press cancels."""
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._start = self._current = event.position()
+            self.update()
+        elif event.button() == Qt.MouseButton.RightButton:
+            self.reject()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt name
+        """Follow the pointer while the button is held."""
+        if self._start is not None:
+            self._current = event.position()
+            self.update()
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802 - Qt name
+        """Accept a large enough rectangle; a stray click starts over."""
+        if self._start is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._current = event.position()
+        rect = self._physical(self._start, self._current)
+        if rect.width >= MIN_REGION_PX and rect.height >= MIN_REGION_PX:
+            self._chosen = rect
+            self.accept()
+            return
+        self._start = self._current = None
+        self.update()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802 - Qt name
+        """Esc leaves everything as it was."""
+        if event.key() == Qt.Key.Key_Escape:
+            self.reject()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, _event: object) -> None:  # noqa: N802 - Qt name
+        """Dim the screen, outline the dragged rectangle and say what to do."""
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 110))
+        painter.setPen(QPen(QColor(self._palette.face), 3))
+        painter.drawText(
+            QRectF(0, 24, self.width(), 32),
+            Qt.AlignmentFlag.AlignHCenter,
+            "Drag a rectangle to choose the area. Esc cancels.",
+        )
+        if self._start is not None and self._current is not None:
+            left, right = sorted((self._start.x(), self._current.x()))
+            top, bottom = sorted((self._start.y(), self._current.y()))
+            selection = QRectF(left, top, right - left, bottom - top)
+            painter.fillRect(selection, QColor(self._palette.decide))
+            painter.setPen(QPen(QColor(self._palette.face), 2))
+            painter.drawRect(selection)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
+        """Keep the overlay out of screen captures."""
+        super().showEvent(event)
+        user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
+
+
+class PracticeWindow(QDialog):
+    """The "Try it" practice window: a sample note and the scripted demo over the real rules (R13).
+
+    It needs no model, microphone or Windows permission. The Save and Send buttons belong to the simulated note;
+    "Run the demo" plays the scripted task through the real policy and shows each step and what the gate decided.
+    """
+
+    def __init__(self, palette: Palette, run_demo: Callable[[], Any], parent: QWidget | None = None) -> None:
+        """Build the window; ``run_demo`` returns a practice result and may ask the owner a question."""
+        super().__init__(parent, Qt.WindowType.WindowStaysOnTopHint)
+        self.setWindowTitle("Try it — practice note")
+        self.setStyleSheet(_sheet(palette))
+        self.setFont(_font(theme.TEXT_FONT, theme.TEXT_PX))
+        self._run_demo = run_demo
+        explain = QLabel(
+            "This sample window needs no models, microphone or permissions. Typing and saving are simulated over the "
+            "real safety rules; the send was not asked for, so the gate asks before it goes out."
+        )
+        explain.setWordWrap(True)
+        explain.setMaximumWidth(theme.TEXT_WIDTH_PX)
+        self.note = QPlainTextEdit()
+        self.note.setPlainText("hello from practice")
+        self.note.setAccessibleName("Practice note text")
+        self.note.setMaximumHeight(120)
+        self.save = QPushButton("Save")
+        self.send = QPushButton("Send")
+        self._result: QLabel = QLabel("")
+        for button in (self.save, self.send):
+            button.setToolTip("A simulated button of the sample note")
+            button.clicked.connect(lambda _checked=False: self._result.setText("Use Run the demo to see the steps."))
+        self.run_button = QPushButton("Run the demo")
+        self.run_button.clicked.connect(lambda _checked=False: self._run())
+        self._result.setWordWrap(True)
+        self._result.setMaximumWidth(theme.TEXT_WIDTH_PX)
+        self._result.setStyleSheet(f"color: {palette.quiet};")
+        row = QHBoxLayout()
+        row.addWidget(self.save)
+        row.addWidget(self.send)
+        row.addStretch()
+        row.addWidget(self.run_button)
+        column = QVBoxLayout(self)
+        column.setContentsMargins(theme.SPACE_L, theme.SPACE_L, theme.SPACE_L, theme.SPACE_L)
+        column.setSpacing(theme.SPACE_M)
+        column.addWidget(explain)
+        column.addWidget(self.note)
+        column.addLayout(row)
+        column.addWidget(self._result)
+        for child in self.findChildren(QWidget):
+            child.setFont(self.font())
+
+    def _run(self) -> None:
+        """Run the scripted demo and show every step it took and what the rules decided."""
+        try:
+            result = self._run_demo()
+        except Exception as exc:  # noqa: BLE001 - the window must say what happened, never crash the app
+            self._result.setText(f"The demo could not run: {exc}")
+            return
+        lines = [f"{step.number}. {step.call.tool} -> {step.outcome.text}" for step in result.steps]
+        self._result.setText("\n".join([*lines, "", result.message()]))
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802 - Qt name
+        """Keep the practice window out of screen captures."""
         super().showEvent(event)
         user32.SetWindowDisplayAffinity(int(self.winId()), _EXCLUDE_FROM_CAPTURE)
 

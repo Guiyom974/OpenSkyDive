@@ -27,9 +27,11 @@ import httpx
 from openskydive import (
     agents_voice,
     apps,
+    deixis,
     documents,
     experience,
     files,
+    inputs,
     language,
     lookout,
     macro_words,
@@ -111,6 +113,9 @@ MAX_QUEUED = 3
 BRAIN_TIMEOUT_S = 120.0
 # Output of a Magnitude server that the app started; its run log, not content.
 BRAIN_LOG = DATA_DIR / "log" / "brain-server.log"
+# How long the screen is watched after a coding agent finishes, and how much must change to call it changed (R11).
+AGENT_SCREEN_WATCH_S = 2.0
+AGENT_SCREEN_CHANGED = 0.002
 
 _CANCEL_NEXT = re.compile(
     r"(?:cancel|drop|remove|skip|forget|delete)\s+(?:the\s+)?next(?:\s+(?:one|request|task|command))?"
@@ -1137,8 +1142,16 @@ class Session:
                 return Result("done", "Opening the full answer.", detail=last.summary)
             return Result("done", last.summary, detail=f"{last.agent_title} on {last.project}")
 
+        shot_state: dict[str, Any] = {}
+
         def may_send(
-            agent_title: str, place: str, prompt: str, has_web_text: bool, write: bool, project_name: str
+            agent_title: str,
+            place: str,
+            prompt: str,
+            has_web_text: bool,
+            write: bool,
+            project_name: str,
+            picture: agents_voice.ScreenPicture | None = None,
         ) -> Outcome | None:
             verdict = Policy(request, self.config.blocked_windows, origin=self._request_origin).ask_coding_agent(
                 agent_title,
@@ -1147,16 +1160,77 @@ class Session:
                 prompt,
                 has_web_text=has_web_text,
                 write=write,
+                with_picture=picture is not None,
             )
             if verdict.tier == Tier.REFUSE:
                 return Outcome("failed", verdict.why, effect=EffectStatus.NOT_DISPATCHED)
             if verdict.tier == Tier.RUN:
                 return None
+            # The exact prompt and the picture that will be sent are shown on the bar for the strict question (R11).
+            text = f"{verdict.question} Prompt: {prompt}"
+            if picture is not None:
+                text += f' [picture of "{picture.title}" attached]'
+            question = Question(
+                text,
+                verdict.why,
+                strict=True,
+                crop=picture.image if picture is not None else None,
+            )
             try:
-                allowed = interface.confirm(Question(verdict.question, verdict.why, strict=True))
+                allowed = interface.confirm(question)
             except QuestionExpired:
                 return Outcome("failed", UNANSWERED, effect=EffectStatus.NOT_DISPATCHED)
             return None if allowed else Outcome("declined", "cancelled", effect=EffectStatus.NOT_DISPATCHED)
+
+        def screen_picture() -> agents_voice.ScreenPicture | None:
+            """Take the masked active-window picture and its controls for the coding agent (R11)."""
+            if not self.config.mcp_pictures:
+                return None
+            rules = Policy(request, self.config.blocked_windows, origin=self._request_origin)
+            desk = self.hands(Desktop, rules, interface)
+            seen = desk.observe("", beyond=False)
+            if seen.active is None or rules.is_sensitive(seen.active):
+                return None
+            image = desk.agent_picture(seen)
+            if image is None:
+                return None
+            window = seen.active
+            monitor = seen.layout.monitor_of(window.rect)
+            region = monitor.rect.intersect(window.rect) if monitor else window.rect
+            try:
+                shot_state["pixels"] = (region, screens.capture(region))
+            except Exception as exc:  # noqa: BLE001 - the before-picture is optional
+                log.info("no before-picture for the screen check: %s", exc)
+            controls = ", ".join(
+                dict.fromkeys(
+                    e.name.strip() for e in seen.elements if not e.offscreen and not e.password and e.name.strip()
+                )
+            )
+            return agents_voice.ScreenPicture(
+                title=window.title,
+                controls=controls,
+                image=image,
+                jpeg=screens.to_jpeg(image.convert("RGB"), 80),
+            )
+
+        def after_screen() -> str:
+            """Watch the screen briefly after the agent finished and say whether it changed (R11)."""
+            saved = shot_state.get("pixels")
+            if not saved:
+                return ""
+            region, before = saved
+            deadline = time.monotonic() + AGENT_SCREEN_WATCH_S
+            while True:
+                try:
+                    now = screens.capture(region)
+                except Exception as exc:  # noqa: BLE001 - a failed look must not lose the answer
+                    log.info("no after-picture for the screen check: %s", exc)
+                    return ""
+                if screens.changed_fraction(before, now) > AGENT_SCREEN_CHANGED:
+                    return "The screen changed while the agent worked."
+                if time.monotonic() >= deadline:
+                    return "The screen looks unchanged."
+                time.sleep(0.25)
 
         def front_file() -> Path | None:
             # The app's own windows are excluded by the real process id, exactly as App and Desktop do (CR26 review).
@@ -1174,6 +1248,8 @@ class Session:
 
         service._may_send = may_send
         service._summarizer = summarize
+        service._picture = screen_picture
+        service._after_screen = after_screen
         try:
             outcome, answer = service.ask(
                 command,
@@ -1378,6 +1454,11 @@ class Session:
     def hands(self, kind: type[D], policy: Policy, interface: Interface) -> D:
         """Make the part that reads and operates the desktop under ``policy``."""
         assert self._uia is not None  # noqa: S101 - start() came first
+        extra: dict[str, Any] = (
+            {"send_grace_s": self.config.send_grace_s, "aim_offsets": self.config.aim_offsets}
+            if kind is Desktop
+            else {}
+        )
         return kind(
             self.guard,
             self._uia,
@@ -1400,6 +1481,7 @@ class Session:
             search_model=self.config.poe_search_model,
             search_deep_model=self.config.poe_search_deep_model,
             search_points=self.config.poe_points,
+            **extra,
         )
 
     def _merge_timings(self, source: Timings) -> None:
@@ -1740,6 +1822,9 @@ class Session:
             return self._watch_action(action_wish, hands, policy, interface)
         record = self._recorder(on_step)
         hear_ms = getattr(self, "_current_hear_ms", 0.0)
+        if goal == said and (wish := deixis.understand(goal)):
+            # "Click here" and "what is this?" are about the real mouse pointer, so they skip the planner (R14).
+            return self._deixis(wish, goal, hands, record, hear_ms)
         if goal == said:
             try:
                 hold_spec = repeat.understand_hold(goal)
@@ -1819,6 +1904,36 @@ class Session:
         named = {name: saved[name].description for name in macro_words.mentioned(said, saved)}
         result = self._workflow.run(goal, said, hands, errand_on_screen, record, on_plan, named, run_macro)
         return result or work_on_screen(goal, root_agent=not getattr(self, "_nested_agents", 0))
+
+    def _deixis(
+        self,
+        wish: deixis.Wish,
+        goal: str,
+        hands: Desktop,
+        record: Callable[[Step], None],
+        hear_ms: float,
+    ) -> Result:
+        """Carry out "click here" or "what is this?" at the real mouse pointer, through the normal rules (R14)."""
+        seen = hands.observe(goal, beyond=False)
+        if isinstance(wish, deixis.ClickHere):
+            element = deixis.element_under(seen, inputs.cursor())
+            if element is None:
+                return Result("fail", "There is no control under the mouse pointer that I can use.")
+            call = Call("click", {"element": element.id, "kind": wish.kind})
+        else:
+            call = Call("look", {"question": wish.question, "at": "pointer"})
+        started = time.perf_counter()
+        try:
+            outcome = hands.perform(call, seen, goal)
+        except Stopped:
+            return Result("stopped", "Stopped.")
+        except GuardDead as exc:
+            return Result("fail", f"I had to stop: {exc}.")
+        step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, mode="act", hear_ms=hear_ms)
+        record(step)
+        if outcome.requires_review:
+            return review_result([step])
+        return Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
 
     def _learner(self, request: str, said: str, found: str, gate: experience.ReplayGate) -> experience.Learner | None:
         """Return what learns from ``request``, or ``None`` when it may not be learnt from (CR18).

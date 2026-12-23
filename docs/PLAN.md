@@ -535,6 +535,79 @@ The same rule again: models choose among what code offers, and code acts. Threat
 - **Where it applies.** A control whose own name shows a price asks strictly ("this shows a price, so clicking it may pay or order") when no risky word already did; it counts as a `buy` kind, so "don't buy anything" refuses it; it is refused as an unattended watch-and-act target; and a price in the planner's own description of a sight click asks strictly too. A price in surrounding OCR text does not by itself make a neighbouring control risky.
 - **Tests.** `tests/test_policy.py` (7 new tests: ten price spellings ask strictly without being lasting; five plain numbers or codes are not prices; an OCR target named with a price asks strictly while a price on its line does not; "don't buy anything" refuses a price button; a price in the planner's description asks strictly; a price is not an unattended watch target).
 
+### 5.42 The top 16 deep-research additions (R1-R16)
+
+Built from `Design/DEEP-RESEARCH-2026-12-22.md` (proposed CR37-CR50). The tags `(R1)`-`(R16)` in the code are these
+recommendations, not the earlier review's R01-R17.
+
+- **R1 no-progress breaker (`agent.py`).** `CIRCLES_STEPS = 8`; `RunState` keeps a short history of the screen shape
+  (hwnd, title, control names and types only) and the consecutive identical count. When each step produces a different
+  plan on a screen that never changes (exact equality, so a small tolerance does not fire on a fake changing screen),
+  the task stops with a "going in circles" failure instead of burning the step limit.
+- **R2 settle-based wait (`desktop.py`).** `_do_wait` no longer sleeps the whole time: it captures the visible region,
+  polls every `WAIT_POLL_S` (0.15 s) and ends the wait once two looks `WAIT_STABLE_S` (0.5 s) apart differ by at most
+  `WAIT_STILL` (0.001). A video or spinner that never settles still runs to the asked time.
+- **R3 scroll-direction verification (`screens.py`, `desktop.py`).** `scroll_direction(before, after)` matches rows
+  on sampled columns and returns `up`, `down`, `none` or `unknown` (different page / blank). `_do_scroll` uses it to say
+  whether the content moved as asked, the other way (probably already at the end), or not clearly.
+- **R4 held state across actions (`tools.py`, `inputs.py`, `desktop.py`, `agent.py`).** `hold` gains the optional
+  `keep=yes`, keeping its keys down when the step ends (recorded as held for the guard), and a new `release` tool lets
+  them go; `Inputs.hold_kept` / `release_kept` track the kept codes, and every exit path (stop, error, task end,
+  `Agent.run` finally) releases them.
+- **R5 spoken-name aliases (`voice.py`, `config.py`, `settings_panel.py`, `app.py`).** `apply_aliases` replaces whole
+  words, case-insensitively and longest first (`voice_aliases` map in `config.toml`, edited in Settings' People page);
+  transcripts are fixed before intent routing.
+- **R6 hands-free hearing (`voice.py`, `audio.py`, `app.py`, `config.py`, `turns.py`).** 20 pre-roll frames keep the
+  start of an utterance; `calibrate_threshold(room, speech)` picks a VAD threshold halfway between room noise and
+  speech and stores it per device in `mic_thresholds`; `audio.MediaProbe` reads the default output meter and pauses the
+  hands-free listener while sound is playing; a bare action verb ("click") with nothing to act on is answered with a
+  question instead of being planned.
+- **R7 confirmation safety (`approval.py`, `desktop.py`, `config.py`, `session.py`, `app.py`).** A spoken yes never
+  answers while hands-free; `send_grace_s` (default 3 s, 0 turns it off) pauses after a strict yes with "Sending in N s;
+  press Esc twice to cancel" before the step runs (Desktop gets it from `session.hands`, direct constructions keep 0).
+- **R8 corner-slam stop (`guard.py`).** Resting the pointer in a corner of the virtual screen (`CORNER_MARGIN_PX = 8`)
+  for `CORNER_DWELL_S` (0.35 s) counts as a stop while the pointer stays there; one stop per stay.
+- **R9 per-executable blocklist (`policy.py`).** A `blocked_windows` entry may name a title word, an executable file
+  (`bankapp.exe`) or its stem; a blocked executable is refused whatever its title says.
+- **R10 graded click-by-sight (`grounder.py`, `desktop.py`, `config.py`).** The grounding reply is read as it streams
+  and stops at the first complete coordinate pair (`_EnoughAnswer`, `_complete_position`). A sight click needs two
+  looks within `AIM_AGREE_PX` (28 px) of each other; the first sight click on a screen measures that screen's model
+  offset once with two known UIA controls (`calibrate_sight`, `offset_from_probes`, `aim_offsets` in config, keyed by
+  monitor device); a named control covering or next to the point is snapped to its centre (`SNAP_NEAR_PX = 24`); the
+  planner is told the screen position the click actually landed at.
+- **R11 coding-agent visual handoff (`agents_voice.py`, `policy.py`, `session.py`).** When `mcp_pictures` is on, a
+  voice request to a coding agent carries the masked active-window picture (saved to a short-lived temp file removed
+  after the run) and the visible control names; the strict question always shows the exact prompt and the picture, even
+  for an already-consented agent; after the run the screen is watched for 2 s and the answer says whether it changed.
+- **R12 capture-blocked windows and UIA wake (`win32.py`, `desktop.py`).** `capture_blocked(hwnd)` reads Windows'
+  display affinity and a sight click on a window hidden from capture fails with a clear reason. `wake_accessibility`
+  sends `WM_GETOBJECT` to Chromium/Electron child windows so their control tree appears; `_read_controls_now` wakes a
+  window once before falling back to OCR.
+- **R13 practice / "Try it" (`practice.py`, `panels.py`, `app.py`, `cli.py`).** A fixture note window (in memory, no
+  permissions) with a scripted plan (type the note, save it, try to send it) judged by the real `Policy`: the send was
+  not asked for, so the strict question stops it. Run with `openskydive practice` or "Try a practice task..." in the
+  tray menu.
+- **R14 point-and-speak and a drawn-region scope (`deixis.py`, `desktop.py`, `scope.py`, `panels.py`, `app.py`,
+  `session.py`, `tools.py`).** "Click here" clicks the control under the real pointer; "what is this?" uses
+  `look at=pointer`, which sends only a 360x240 crop around the pointer and only the controls centred in it; the
+  planner prompt gets one "Mouse pointer: ..." line for "this"/"here" in longer requests. A third scope kind `region`
+  comes from dragging a rectangle on the monitor under the pointer ("Limit to a drawn area..."): windows must overlap
+  it, points and elements must lie inside it, and an action after the working window leaves the area ends the task with
+  the scope limit.
+- **R15 evidence harness (`bench.py`, `evals/injection_corpus.json`, `evals/voice_golden.json`, `cli.py`).**
+  `TargetsWorld` with `state()`/`reset()` scores any locator (accuracy, absent-target refusal rate, clicks/min);
+  the injection corpus and the adversarial safety bench are replayed through the real policy; the voice golden vectors
+  pin spoken phrases to their parsed commands; `openskydive bench` prints p50/p95 per local stage (policy, prompt,
+  redaction, practice, vectors) and `--json` gives every result. These are local, offline numbers; no model latency is
+  measured and no real benchmark was run.
+- **R16 doctor JSON, readiness snapshot and connect (`doctor.py`, `connect.py`, `cli.py`).** `openskydive doctor --json`
+  prints one JSON object whose findings carry a safe `fix`; it also writes a categories-only readiness snapshot
+  (`readiness.json`, `--snapshot PATH`) with no titles, paths or other text. `openskydive connect <agent>` writes the
+  MCP entry into Claude Code, Codex, Cursor or OpenCode user settings, merging other keys, backing up the old file as
+  `.bak`, and leaving unreadable JSON untouched.
+- **Tests.** `tests/test_round4.py` (36 tests over R2-R16), plus the updated `test_agent.py` circles test,
+  `test_hold_repeat.py` tool set and `test_duplex.py` hands-free/send rules.
+
 ## 6. Build order
 
 1. Rules and maths with unit tests: `geometry`, `policy`, `tools`, `planner` evaluation. (done: geometry, planner)

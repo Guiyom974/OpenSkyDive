@@ -38,9 +38,30 @@ class _Device(comtypes.IUnknown):
 
     _iid_ = comtypes.GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
     _methods_ = [
-        comtypes.STDMETHOD(comtypes.HRESULT, "Activate"),
+        comtypes.STDMETHOD(
+            comtypes.HRESULT,
+            "Activate",
+            [
+                ctypes.POINTER(comtypes.GUID),
+                ctypes.c_uint,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.POINTER(comtypes.IUnknown)),
+            ],
+        ),
         comtypes.STDMETHOD(comtypes.HRESULT, "OpenPropertyStore"),
         comtypes.STDMETHOD(comtypes.HRESULT, "GetId", [ctypes.POINTER(ctypes.c_wchar_p)]),
+    ]
+
+
+class _Meter(comtypes.IUnknown):
+    """The one method needed of Windows' ``IAudioMeterInformation``; the others only keep their places."""
+
+    _iid_ = comtypes.GUID("{C02216F6-8C67-4B5B-9D00-D008E73E0064}")
+    _methods_ = [
+        comtypes.STDMETHOD(comtypes.HRESULT, "GetPeakValue", [ctypes.POINTER(ctypes.c_float)]),
+        comtypes.STDMETHOD(comtypes.HRESULT, "GetMeteringChannelCount", [ctypes.POINTER(ctypes.c_uint)]),
+        comtypes.STDMETHOD(comtypes.HRESULT, "GetChannelsPeakValues", [ctypes.c_uint, ctypes.POINTER(ctypes.c_float)]),
+        comtypes.STDMETHOD(comtypes.HRESULT, "QueryHardwareSupport", [ctypes.POINTER(ctypes.c_uint)]),
     ]
 
 
@@ -76,6 +97,49 @@ def default_devices(role: int = 0) -> tuple[str, str]:
         except comtypes.COMError:
             found.append("")
     return found[0], found[1]
+
+
+class MediaProbe:
+    """Tell whether sound is playing on the default loudspeaker, so hands-free listening can wait (R6).
+
+    Reads the peak level of the default playback device through the Windows MMDevice API. Any trouble (no audio
+    device, COM not answering) counts as "not playing", so listening never breaks because of the probe.
+    """
+
+    def __init__(self, threshold: float = 0.004) -> None:
+        self._threshold = threshold
+        self._meter: Any = None
+        self._broken = False
+        self._lock = threading.Lock()
+
+    def _open(self) -> Any:
+        if self._meter is not None:
+            return self._meter
+        comtypes.CoInitialize()
+        devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices)
+        device: Any = ctypes.POINTER(_Device)()
+        devices.GetDefaultAudioEndpoint(0, 0, ctypes.byref(device))
+        meter: Any = ctypes.POINTER(comtypes.IUnknown)()
+        device.Activate(ctypes.byref(_Meter._iid_), 0x17, None, ctypes.byref(meter))
+        self._meter = meter.QueryInterface(_Meter)
+        return self._meter
+
+    def peak(self) -> float:
+        """Return the current peak level of the default loudspeaker (0..1), or 0 when it cannot be read."""
+        if self._broken:
+            return 0.0
+        with self._lock:
+            try:
+                value = ctypes.c_float()
+                self._open().GetPeakValue(ctypes.byref(value))
+                return float(value.value)
+            except Exception:  # noqa: BLE001 - a missing audio device or COM trouble must never stop listening
+                self._broken = True
+                return 0.0
+
+    def playing(self) -> bool:
+        """Return whether something is clearly playing on the default loudspeaker."""
+        return self.peak() > self._threshold
 
 
 class _Library:

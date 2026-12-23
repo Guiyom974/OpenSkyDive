@@ -50,6 +50,34 @@ class GrounderError(RuntimeError):
     """The vision model gave no usable answer."""
 
 
+class _EnoughAnswer(Exception):  # noqa: N818 - a control-flow signal, not an error
+    """The streamed text already holds a complete position; the stream is stopped (R10)."""
+
+
+def _complete_position(text: str) -> bool:
+    """Return whether streamed text is already a complete ``{"x": .., "y": ..}`` object (R10)."""
+    if "}" not in text:
+        return False
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(value, dict) and "x" in value and "y" in value
+
+
+def offset_from_probes(expected: Sequence[Point], found: Sequence[Point]) -> tuple[int, int]:
+    """Return the mean offset between two known probe points and where the vision model found them (R10).
+
+    With ``expected`` the two places where probe labels really were, and ``found`` where the grounder looked for
+    them, the average difference is a per-screen correction added to later sight clicks.
+    """
+    if not expected or len(expected) != len(found):
+        return (0, 0)
+    dx = round(sum(e.x - f.x for e, f in zip(expected, found, strict=True)) / len(expected))
+    dy = round(sum(e.y - f.y for e, f in zip(expected, found, strict=True)) / len(expected))
+    return (dx, dy)
+
+
 class Grounder:
     """Client for the vision model."""
 
@@ -61,7 +89,15 @@ class Grounder:
         # Called while a reply comes in; raising ends it.
         self.check: Callable[[], None] = lambda: None
 
-    def _ask(self, jpeg: bytes, text: str, max_tokens: int, schema: dict[str, Any] | None = None) -> str:
+    def _ask(
+        self,
+        jpeg: bytes,
+        text: str,
+        max_tokens: int,
+        schema: dict[str, Any] | None = None,
+        *,
+        stop_after: Callable[[str], bool] | None = None,
+    ) -> str:
         body: dict[str, Any] = {
             "messages": [
                 {
@@ -79,8 +115,26 @@ class Grounder:
         }
         if schema:
             body["response_format"] = {"type": "json_schema", "json_schema": {"name": "position", "schema": schema}}
+        collected: list[str] = []
+        done = False
+        original = self.check
+
+        def check() -> None:
+            original()
+            if done:
+                raise _EnoughAnswer
+
+        def piece(part: str) -> None:
+            nonlocal done
+            collected.append(part)
+            if stop_after is not None and stop_after("".join(collected)):
+                done = True
+
         try:
-            return chat(self._client, body, self.check)
+            return chat(self._client, body, check, piece if stop_after is not None else None)
+        except _EnoughAnswer:
+            # The streamed pieces already hold a complete position: stop the model early (R10).
+            return "".join(collected)
         except ChatError as exc:
             raise GrounderError(f"the vision model did not answer: {exc}") from exc
 
@@ -93,7 +147,7 @@ class Grounder:
         image, view = fit(mask_rects(capture(region), region, mask), region)
         prompt = _FIND.format(schema=json.dumps(_POSITION), target=target)
         try:
-            position = json.loads(self._ask(to_jpeg(image), prompt, 40, _POSITION))
+            position = json.loads(self._ask(to_jpeg(image), prompt, 40, _POSITION, stop_after=_complete_position))
             return view.to_desktop(position["x"], position["y"])
         except (json.JSONDecodeError, KeyError, TypeError) as exc:
             raise GrounderError("the vision model gave no position") from exc

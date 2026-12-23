@@ -239,3 +239,54 @@ def class_name(hwnd: int) -> str:
     buffer = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buffer, 256)
     return buffer.value
+
+
+# --- R12: accessibility wake and capture-blocked windows ------------------------------------------------------------
+
+_declare(
+    user32.SendMessageTimeoutW,
+    wt.LPARAM,
+    wt.HWND,
+    wt.UINT,
+    wt.WPARAM,
+    wt.LPARAM,
+    wt.UINT,
+    wt.UINT,
+    ctypes.POINTER(ctypes.c_ssize_t),
+)
+_declare(user32.GetWindowDisplayAffinity, wt.BOOL, wt.HWND, ctypes.POINTER(wt.DWORD))
+
+WM_GETOBJECT = 0x003D
+_OBJID_CLIENT = ctypes.c_ssize_t(-4)
+_SMTO_ABORTIFHUNG = 0x0002
+
+
+def wake_accessibility(root: int) -> bool:
+    """Ask a Chromium or Electron window to build its control tree; True when a message was delivered (R12).
+
+    Some Chromium-based apps build their accessibility tree only when a client asks a renderer window for an object.
+    ``WM_GETOBJECT`` sent to those child windows makes the real control tree appear, so OpenSkyDive can read controls
+    instead of falling back to OCR.
+    """
+    sent = False
+    result = ctypes.c_ssize_t(0)
+
+    def visit(hwnd: int, _data: int) -> bool:
+        nonlocal sent
+        name = class_name(hwnd)
+        if "Chrome_RenderWidgetHost" in name or "Intermediate D3D Window" in name or "Chrome_WidgetWin" in name:
+            ok = user32.SendMessageTimeoutW(
+                hwnd, WM_GETOBJECT, 0, _OBJID_CLIENT, _SMTO_ABORTIFHUNG, 250, ctypes.byref(result)
+            )
+            sent = bool(ok) or sent
+        return True
+
+    user32.EnumChildWindows(root, ENUM_WINDOWS_PROC(visit), 0)
+    return sent
+
+
+def capture_blocked(hwnd: int) -> bool:
+    """Return whether Windows hides this window from screen captures (WDA_EXCLUDEFROMCAPTURE) (R12)."""
+    affinity = wt.DWORD(0)
+    ok = user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity))
+    return bool(ok) and affinity.value == 0x11

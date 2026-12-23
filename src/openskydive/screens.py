@@ -234,3 +234,46 @@ def changed_fraction(before: Image.Image, after: Image.Image) -> float:
     difference = ImageChops.difference(before.convert("L").resize(small), after.convert("L").resize(small))
     histogram = difference.histogram()
     return sum(histogram[16:]) / (small[0] * small[1])
+
+
+def scroll_direction(before: Image.Image, after: Image.Image) -> str:
+    """Return which way the content moved between two captures of the same region (R3).
+
+    Returns:
+        ``"up"`` or ``"down"`` when the content clearly moved that way on screen, ``"none"`` when it stayed put, and
+        ``"unknown"`` when the two pictures do not look like the same page shifted (a new page, a nearly blank one).
+        Content that scrolled down moves up on screen, so ``"down"`` means later rows match earlier rows.
+    """
+    if before.size != after.size or before.width < 8 or before.height < 16:
+        return "unknown"
+    a = np.asarray(before.convert("L"), dtype=np.float32)
+    b = np.asarray(after.convert("L"), dtype=np.float32)
+    height, width = a.shape
+    # Evenly spaced columns, so a fixed sidebar that never scrolls does not drown the moving content.
+    columns = [x for x in range(width // 12, width - width // 12, max(1, width // 10))][:9]
+    if not columns or float(a[:, columns].std()) + float(b[:, columns].std()) < 4.0:
+        return "unknown"
+    stride = max(1, height // 160)
+    limit = max(4, height // 2)
+
+    def cost(shift: int) -> float | None:
+        top, bottom = max(0, -shift), min(height, height - shift)
+        if bottom - top < height // 4:
+            return None
+        rows_a = a[top:bottom:stride][:, columns]
+        rows_b = b[top + shift : bottom + shift : stride][:, columns]
+        return float(np.mean(np.abs(rows_a - rows_b)))
+
+    zero = cost(0)
+    if zero is None:
+        return "unknown"
+    best_shift, best = 0, zero
+    for shift in range(-limit, limit + 1, 2):
+        value = cost(shift)
+        if value is not None and value < best:
+            best_shift, best = shift, value
+    if abs(best_shift) <= 2:
+        return "none"
+    if best > zero * 0.85 or best > 25.0:
+        return "unknown"
+    return "down" if best_shift > 0 else "up"

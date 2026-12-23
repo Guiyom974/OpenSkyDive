@@ -586,6 +586,8 @@ class Policy:
         # unresolved kinds ask strictly, so that a person decides (round 3, R02).
         self._constraints = constraints if constraints is not None else Constraints().update(user_words)
         self._blocked = frozenset(w.casefold() for w in blocked_titles)
+        # Blocked entries naming an executable ("bankapp" or "bankapp.exe") also match the window's exe name (R9).
+        self._blocked_stems = frozenset(w.casefold().removesuffix(".exe") for w in blocked_titles if w.strip())
         self._grants: set[tuple[object, ...]] = set()
         # Exact addresses that the user agreed to for this task, such as those in the rows of a sheet.
         self._addresses: frozenset[str] = frozenset()
@@ -749,9 +751,29 @@ class Policy:
             return Verdict(Tier.REFUSE, "that window runs as administrator, and Windows does not let me control it")
         if window.exe.casefold() in SECRET_APPS:
             return Verdict(Tier.REFUSE, "I do not operate password managers or Windows sign-in prompts")
-        if words(window.title) & self._blocked:
+        if self._matches_blocked(window.title, window.exe):
             return Verdict(Tier.REFUSE, "I do not operate banking and payment windows")
         return None
+
+    def _matches_blocked(self, title: str, exe: str = "") -> bool:
+        """Return whether a window is blocked by title words or by its executable name (R9).
+
+        A blocked entry may name a word of the title (``"bank"``), an executable file (``"bankapp.exe"``) or an
+        executable name without extension (``"bankapp"``); the executable cannot be spoofed by a window title and
+        does not change with the display language.
+        """
+        if words(title) & self._blocked:
+            return True
+        if not exe:
+            return False
+        lowered = exe.casefold()
+        stem = lowered.removesuffix(".exe")
+        return (
+            lowered in self._blocked
+            or stem in self._blocked
+            or bool(words(stem) & self._blocked)
+            or bool(self._blocked_stems and stem in self._blocked_stems)
+        )
 
     def is_sensitive(self, window: Window) -> bool:
         """Return whether ``window`` must never be operated or visually exposed to vision models."""
@@ -1213,19 +1235,23 @@ class Policy:
         has_web_text: bool = False,
         already_consented: bool = False,
         write: bool = False,
+        with_picture: bool = False,
     ) -> Verdict:
         """Judge sending a project request to a coding agent such as Claude Code or Codex (CR26).
 
         Refuses requests initiated by another agent over MCP. Asks strictly on first use of each agent (naming the
         agent and its provider), whenever web text would be added, and whenever write access is enabled. A write run
         stays headless: the agent writes only where its own headless configuration already allows it, and no
-        interactive permission prompt is shown.
+        interactive permission prompt is shown. When a picture of the screen is attached (R11), it asks strictly every
+        time and says so.
         """
         if self.origin:
             return Verdict(Tier.REFUSE, "only you can start a coding agent, not another agent")
-        if already_consented and not has_web_text and not write:
+        if already_consented and not has_web_text and not write and not with_picture:
             return RUN
         reasons: list[str] = [f"this sends your prompt to {place}"]
+        if with_picture:
+            reasons.append("a picture of your screen is attached")
         if has_web_text:
             reasons.append("text from a web page is attached")
         if write:

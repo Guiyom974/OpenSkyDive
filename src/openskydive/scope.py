@@ -21,10 +21,12 @@ from openskydive.apps import App, canonical, match
 from openskydive.geometry import Layout, Monitor, Point, Rect
 from openskydive.state import Window, clean, words
 
-Kind = Literal["program", "screen"]
+Kind = Literal["program", "screen", "region"]
 # The longest name a scope is shown with; it comes from a window title, which is untrusted text.
 MAX_NAME = 30
 LIFT = "say 'you may use everything' to lift it"
+# A drawn region smaller than this in either direction is treated as a stray click, not a scope (R14).
+MIN_REGION_PX = 24
 
 _POLITE = re.compile(r"^(?:(?:please|now|ok|okay|from now on|for now)\s+)+|\s+(?:please|for now|from now on)$")
 _EVERYTHING = re.compile(
@@ -52,34 +54,42 @@ _PROGRAM = re.compile(
 
 @dataclass(frozen=True)
 class Scope:
-    """Where OpenSkyDive may look and act: the windows of one program, or one screen.
+    """Where OpenSkyDive may look and act: the windows of one program, one screen, or a drawn region (R14).
 
-    ``key`` is the program file in lower case (``excel.exe``) or the device name of the screen; ``name`` is what the
-    user hears, such as "Excel" or "the left screen".
+    ``key`` is the program file in lower case (``excel.exe``), the device name of the screen, or ``"region"``; ``name``
+    is what the user hears, such as "Excel", "the left screen" or "the chosen area". ``rect`` is the region in desktop
+    pixels for a region scope.
     """
 
     kind: Kind
     key: str
     name: str
+    rect: Rect | None = None
 
     def holds(self, window: Window, layout: Layout) -> bool:
-        """Return whether ``window`` lies inside the scope: its program, or the screen that shows most of it."""
+        """Return whether ``window`` lies inside the scope: its program, its screen, or an overlap with the region."""
         if self.kind == "program":
             return window.exe.casefold() == self.key
+        if self.kind == "region":
+            return self.rect is not None and self.rect.intersect(window.rect).area > 0
         monitor = layout.monitor_of(window.rect)
         return monitor is not None and monitor.device == self.key
 
     def holds_point(self, point: Point, layout: Layout) -> bool:
-        """Return whether ``point`` may be used: anywhere for a program (its window is checked), else on the screen."""
+        """Return whether ``point`` may be used: anywhere for a program (its window is checked), else in the area."""
         if self.kind == "program":
             return True
+        if self.kind == "region":
+            return self.rect is not None and self.rect.contains(point)
         monitor = layout.monitor_at(point)
         return monitor is not None and monitor.device == self.key
 
     def area(self, layout: Layout) -> Rect | None:
-        """Return the screen of a screen scope, or ``None`` for a program or a screen that is gone."""
+        """Return the area of a screen or region scope, or ``None`` for a program or a screen that is gone."""
         if self.kind == "program":
             return None
+        if self.kind == "region":
+            return self.rect
         return next((m.rect for m in layout.monitors if m.device == self.key), None)
 
     def refusal(self) -> str:
@@ -92,7 +102,7 @@ class Scope:
 
     def told(self) -> str:
         """Say what the user has just limited OpenSkyDive to, and how to lift it."""
-        where = f"on {self.name}" if self.kind == "screen" else f"in {self.name}"
+        where = {"screen": f"on {self.name}", "region": f"inside {self.name}"}.get(self.kind, f"in {self.name}")
         return f"I only work {where} now. Say 'you may use everything' to lift it."
 
 
@@ -195,6 +205,28 @@ def for_screen(which: str, layout: Layout, front: Rect | None) -> Scope | None:
     if monitor is None:
         return None
     return Scope("screen", monitor.device, f"the {layout.name_of(monitor)} screen")
+
+
+def for_region(rect: Rect, layout: Layout) -> Scope | None:
+    """Make the scope of a rectangle the user drew, clipped to the screens; ``None`` when it is too small (R14)."""
+    clipped = Rect(rect.left, rect.top, rect.right, rect.bottom)
+    screens_union: Rect | None = None
+    for monitor in layout.monitors:
+        area = monitor.rect
+        if screens_union is None:
+            screens_union = area
+        else:
+            screens_union = Rect(
+                min(screens_union.left, area.left),
+                min(screens_union.top, area.top),
+                max(screens_union.right, area.right),
+                max(screens_union.bottom, area.bottom),
+            )
+    if screens_union is not None:
+        clipped = clipped.intersect(screens_union)
+    if clipped.width < MIN_REGION_PX or clipped.height < MIN_REGION_PX:
+        return None
+    return Scope("region", "region", "the chosen area", clipped)
 
 
 def choices(listed: Sequence[Window], layout: Layout) -> list[Scope]:

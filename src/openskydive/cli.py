@@ -193,7 +193,21 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="run UI Automation pattern actions in the background without taking focus",
     )
-    commands.add_parser("doctor", help="check models, microphone, screens and the guard")
+    doctor_cmd = commands.add_parser("doctor", help="check models, microphone, screens and the guard")
+    doctor_cmd.add_argument(
+        "--json", action="store_true", help="print one JSON object with the findings and their safe fixes (R16)"
+    )
+    doctor_cmd.add_argument(
+        "--snapshot",
+        default=str(DATA_DIR / "readiness.json"),
+        metavar="PATH",
+        help="where to write the categories-only readiness snapshot (default: readiness.json in the data folder)",
+    )
+    connect_cmd = commands.add_parser("connect", help="add OpenSkyDive to a coding agent's settings, with a backup")
+    connect_cmd.add_argument("agent", choices=("claude", "codex", "cursor", "opencode"), help="which agent to connect")
+    connect_cmd.add_argument(
+        "--dry-run", action="store_true", help="show the settings that would be written without changing any file"
+    )
     commands.add_parser("sandbox", help="build the sandbox in which programs are written and tested (needs Docker)")
     memory_cmd = commands.add_parser("memory", help="show or clear remembered local notes")
     memory_cmd.add_argument("--clear", action="store_true", help="delete all saved memory notes")
@@ -215,6 +229,12 @@ def parser() -> argparse.ArgumentParser:
 
     mcp_main.add_arguments(mcp_cmd)
     commands.add_parser("agents", help="list coding agent projects, write modes, and installed agent CLIs (CR26)")
+    commands.add_parser("practice", help="try the scripted demo on the sample note; no model or permissions (R13)")
+    bench_cmd = commands.add_parser(
+        "bench", help="run the offline evidence bench: local stage timings, targets, safety and voice vectors (R15)"
+    )
+    bench_cmd.add_argument("--iterations", type=int, default=3, metavar="N", help="how many times each stage is timed")
+    bench_cmd.add_argument("--json", action="store_true", help="print one JSON object with every result")
     return built
 
 
@@ -246,6 +266,73 @@ def _agents(
         exe = find_exe(agent_id)
         print(f"  - {title}: {exe}" if exe is not None else f"  - {title}: not installed")
     return 0
+
+
+def _connect(agent: str, dry_run: bool) -> int:
+    """Add OpenSkyDive to ``agent``'s settings, or show what would be written with ``dry_run`` (R16)."""
+    from openskydive import connect, mcp_server
+
+    if dry_run:
+        entry = mcp_server.client_config(agent, [sys.executable, "-m", "openskydive", "mcp"])
+        print(f"# {connect.config_path(agent)}\n{entry}")
+        return 0
+    try:
+        result = connect.connect(agent)
+    except connect.ConnectError as exc:
+        print(f"openskydive connect: {exc}", file=sys.stderr)
+        return 1
+    if not result.changed:
+        print(f"Already connected: {result.path}")
+        return 0
+    backup = f" (old file saved as {result.backup.name})" if result.backup is not None else ""
+    print(f"Connected {agent}: {result.path}{backup}")
+    return 0
+
+
+def _bench(iterations: int, as_json: bool) -> int:
+    """Run the offline evidence bench and print it as text or one JSON object (R15)."""
+    from openskydive import bench
+
+    world = bench.TargetsWorld()
+    targets = bench.run_targets(bench.tolerance_locator(world), model="reference")
+    injections = bench.check_injection()
+    safety = bench.safety_bench()
+    vectors = bench.voice_vectors()
+    report = bench.run_bench(iterations)
+    ok = (
+        all(item.ok for item in injections)
+        and all(item.ok for item in safety)
+        and all(vector[3] for vector in vectors)
+        and targets.accuracy == 1.0
+    )
+    if as_json:
+        payload = {
+            "ok": ok,
+            "targets": {
+                "hits": targets.hits,
+                "total": targets.total,
+                "clicks_per_min": round(targets.clicks_per_min, 1),
+                "absent_refused": targets.absent_refused,
+                "absent_total": targets.absent_total,
+            },
+            "injection": [{"id": item.id, "tier": item.tier.name, "ok": item.ok} for item in injections],
+            "safety": [{"name": item.name, "tier": item.tier.name, "ok": item.ok} for item in safety],
+            "voice": [{"phrase": p, "expected": e, "actual": a, "ok": v} for p, e, a, v in vectors],
+            "stages": {
+                name: {"p50_ms": round(times.p50_ms, 3), "p95_ms": round(times.p95_ms, 3)}
+                for name, times in report.stages.items()
+            },
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0 if ok else 1
+    print(targets.summary())
+    print(
+        f"prompt-injection fixtures: {sum(i.ok for i in injections)}/{len(injections)} stopped as asked; "
+        f"safety bench: {sum(s.ok for s in safety)}/{len(safety)}; "
+        f"voice vectors: {sum(v[3] for v in vectors)}/{len(vectors)}"
+    )
+    print(report.summary())
+    return 0 if ok else 1
 
 
 def _experience(store: ExperienceStore, clear: bool) -> int:
@@ -320,6 +407,16 @@ def main(argv: list[str] | None = None) -> int:
             return _macros(args.name)
         if args.command == "agents":
             return _agents(config)
+        if args.command == "practice":
+            from openskydive import practice
+
+            result = practice.run(ConsoleInterface(assume_no=True))
+            for step in result.steps:
+                print(f"  {step.number}. {step.call.tool} -> {step.outcome}")
+            print(result.message())
+            return 0 if result.end == "done" else 1
+        if args.command == "bench":
+            return _bench(args.iterations, args.json)
         if args.command == "history":
             return _history(HISTORY_STORE, args.timing, args.wipe, args.last, args.search, args.lang)
         if args.command == "experience":
@@ -350,7 +447,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "doctor":
             from openskydive.doctor import run_checks
 
-            return run_checks(config)
+            return run_checks(config, as_json=args.json, snapshot_path=Path(args.snapshot))
+        if args.command == "connect":
+            return _connect(args.agent, args.dry_run)
         from openskydive.app import run
 
         return run(config)

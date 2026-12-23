@@ -103,3 +103,16 @@ def stops_task(text: str, *, running: bool) -> bool:
     if not running or not stop_prefix(text):
         return False
     return _NAMED_STOP.fullmatch(normalize(text)) is None
+
+
+# Action verbs that need something to act on: a request made of only one of them cannot be carried out (R6).
+_DANGLING = frozenset(
+    "open click press type write send move scroll select choose delete close search find drag copy paste "
+    "fill save print download upload play pause".split()
+)
+
+
+def is_dangling_verb(text: str) -> bool:
+    """Return whether a request is only an action verb with nothing to act on (R6)."""
+    parts = text.casefold().strip(" .!?,;:").split()
+    return len(parts) == 1 and parts[0] in _DANGLING

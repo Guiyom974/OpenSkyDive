@@ -171,6 +171,18 @@ class AgentAnswer:
     truncated: bool = False
 
 
+@dataclass(frozen=True)
+class ScreenPicture:
+    """A masked picture of the active window sent with a request, with the controls it shows (R11)."""
+
+    title: str
+    controls: str
+    # PIL image shown on the bar while the owner is asked; never sent as it is.
+    image: Any
+    # JPEG saved to a short-lived file the coding agent reads.
+    jpeg: bytes
+
+
 class AgentRunner(Protocol):
     """Small process-execution interface replaced with fakes in unit tests."""
 
@@ -582,8 +594,10 @@ def _path_inside_root(root: Path, file_path: Path) -> bool:
     return str(file_path).casefold().startswith(prefix)
 
 
-MaySendFn = Callable[[str, str, str, bool, bool, str], Outcome | None]
+MaySendFn = Callable[[str, str, str, bool, bool, str, ScreenPicture | None], Outcome | None]
 SummarizerFn = Callable[[str, str], str]
+ScreenPictureFn = Callable[[], ScreenPicture | None]
+AfterScreenFn = Callable[[], str]
 
 
 class AgentVoiceService:
@@ -599,6 +613,8 @@ class AgentVoiceService:
         find_exe: Callable[[AgentId], Path | None] = find_agent_exe,
         may_send: MaySendFn | None = None,
         summarizer: SummarizerFn | None = None,
+        picture: ScreenPictureFn | None = None,
+        after_screen: AfterScreenFn | None = None,
     ) -> None:
         """Create the service with injected process/consent/summary hooks."""
         self._projects: dict[str, AgentProject] = {k.casefold(): v for k, v in (projects or {}).items()}
@@ -609,6 +625,10 @@ class AgentVoiceService:
         self._find_exe = find_exe
         self._may_send = may_send
         self._summarizer = summarizer
+        # Optional hooks for the visual handoff (R11): one takes the masked active-window picture, one looks briefly
+        # at the screen after the agent finished.
+        self._picture = picture
+        self._after_screen = after_screen
         self._lock = threading.Lock()
         self._consented: set[AgentId] = set()
         self._flag_cache: dict[tuple[AgentId, Path, bool], FlagReport] = {}
@@ -720,9 +740,31 @@ class AgentVoiceService:
                 "failed", f"{title} is not installed as a native executable.", effect=EffectStatus.NOT_DISPATCHED
             ), None
 
-        needs_ask = cmd.agent not in self._consented or cmd.has_web_text or project.agent_write
+        # A masked picture of the active window and the controls it shows go with the request when the hooks allow
+        # it (R11). The owner is always asked anew when a picture is attached.
+        shot: ScreenPicture | None = None
+        if self._picture is not None:
+            try:
+                shot = self._picture()
+            except Exception as exc:  # noqa: BLE001 - no picture is better than no answer
+                log.info("no screen picture for the coding agent: %s", exc)
+                shot = None
+        shot_file: Path | None = None
+        if shot is not None:
+            shot_file = Path(tempfile.gettempdir()) / f"openskydive-screen-{os.getpid()}-{int(time.time() * 1000)}.jpg"
+            control_note = f" Visible controls: {clean(shot.controls, 600)}." if shot.controls else ""
+            prompt = (
+                f'{prompt}\n\nA screenshot of the active window "{clean(shot.title, 120)}" is attached as '
+                f"{shot_file}.{control_note} Blocked windows and password fields are painted over."
+            )
+            if len(prompt) > MAX_PROMPT_CHARS:
+                return Outcome(
+                    "failed", "The prompt is too long to send to the coding agent.", effect=EffectStatus.NOT_DISPATCHED
+                ), None
+
+        needs_ask = cmd.agent not in self._consented or cmd.has_web_text or project.agent_write or shot is not None
         if needs_ask and self._may_send is not None:
-            verdict = self._may_send(title, place, prompt, cmd.has_web_text, project.agent_write, display_project)
+            verdict = self._may_send(title, place, prompt, cmd.has_web_text, project.agent_write, display_project, shot)
             if verdict is not None:
                 return verdict, None
             self._consented.add(cmd.agent)
@@ -750,15 +792,27 @@ class AgentVoiceService:
         if on_progress is not None:
             on_progress(_speak(f"{title} is working on {display_project}", lang))
 
+        if shot is not None and shot_file is not None:
+            try:
+                shot_file.write_bytes(shot.jpeg)
+            except OSError as exc:
+                log.info("could not save the screen picture: %s", exc)
+                shot, shot_file = None, None
+
         started = time.monotonic()
-        run_res = self._runner.run(
-            args,
-            cwd=root,
-            stdin=prompt.encode("utf-8"),
-            timeout_s=float(self._timeout_s),
-            max_output_bytes=self._max_output_bytes,
-            check=check,
-        )
+        try:
+            run_res = self._runner.run(
+                args,
+                cwd=root,
+                stdin=prompt.encode("utf-8"),
+                timeout_s=float(self._timeout_s),
+                max_output_bytes=self._max_output_bytes,
+                check=check,
+            )
+        finally:
+            if shot_file is not None:
+                with contextlib.suppress(OSError):
+                    shot_file.unlink()
         elapsed = time.monotonic() - started
         full_text = mask(run_res.out.strip())
         if not full_text and run_res.err.strip():
@@ -797,6 +851,15 @@ class AgentVoiceService:
             notes.append(_speak(f"{title} hit the time limit and was stopped; showing the partial answer.", lang))
         if run_res.truncated:
             notes.append(_speak("The output was cut at the size limit.", lang))
+        if shot is not None and self._after_screen is not None:
+            # Watch the screen briefly after the agent finishes and say whether it changed (R11).
+            try:
+                watched = self._after_screen().strip()
+            except Exception as exc:  # noqa: BLE001 - a failed look must not lose the answer
+                log.info("screen check after the coding agent failed: %s", exc)
+                watched = ""
+            if watched:
+                notes.append(_speak(watched, lang))
         spoken = f"{' '.join(notes)} {summary}".strip()
         log.info(
             "coding agent %s finished on %s in %.1fs (write=%s, timed_out=%s, truncated=%s, chars=%d)",

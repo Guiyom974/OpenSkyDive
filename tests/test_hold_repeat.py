@@ -1224,7 +1224,7 @@ def test_mcp_task_excludes_hold_and_repeat() -> None:
 
     agent = Agent(_FakePlanner(), _FakeHands(), _FakeGuard(), hidden=lambda _w: False)  # type: ignore[arg-type]  # test fakes
     agent.run("do something")
-    assert seen_excluded == [frozenset({"hold", "repeat"})]
+    assert seen_excluded == [frozenset({"hold", "release", "repeat"})]
 
 
 def test_lookout_requires_describe_window_and_custom_blocked_windows() -> None:

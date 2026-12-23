@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -47,11 +47,12 @@ CAPTURE_EXCLUSION_BUILD = 19041
 
 @dataclass(frozen=True)
 class Finding:
-    """The result of one check."""
+    """The result of one check; ``fix`` is a safe next step or command when something is wrong (R16)."""
 
     level: Level
     subject: str
     text: str
+    fix: str = ""
 
 
 def check_models() -> Iterator[Finding]:
@@ -60,7 +61,12 @@ def check_models() -> Iterator[Finding]:
     wrong = [f["path"] for f in files if _size(f["path"]) != f["size"]]
     if wrong or not SERVER_EXE.exists():
         missing = ", ".join(wrong) or "the model engine"
-        yield Finding("problem", "Models", f"missing or incomplete: {missing}. Run setup.bat")
+        yield Finding(
+            "problem",
+            "Models",
+            f"missing or incomplete: {missing}. Run setup.bat",
+            fix="Run setup.bat to download the missing files",
+        )
     else:
         yield Finding("ok", "Models", f"{len(files)} files, {sum(f['size'] for f in files) / 1e9:.1f} GB")
 
@@ -77,7 +83,12 @@ def check_gpu() -> Iterator[Finding]:
     need = sum(m.vram_mib for m in ALL_MODELS) + VRAM_MARGIN_MIB
     if HOLO not in fits:
         need = HOLO.vram_mib + VRAM_MARGIN_MIB
-        yield Finding("problem", "GPU", f"{free} MiB free, at least {need} needed. Close another app that uses the GPU")
+        yield Finding(
+            "problem",
+            "GPU",
+            f"{free} MiB free, at least {need} needed. Close another app that uses the GPU",
+            fix="Close another app that uses the GPU, then run: openskydive doctor",
+        )
     elif off:
         yield Finding("note", "GPU", f"{free} MiB free, {need} needed for everything; it works without second opinions")
     else:
@@ -94,11 +105,21 @@ def check_audio(config: Config) -> Iterator[Finding]:
         recording = microphone.stop()
         microphone.close()
     except AudioError as exc:
-        yield Finding("problem", "Microphone", f"{exc}. Typing still works")
+        yield Finding(
+            "problem",
+            "Microphone",
+            f"{exc}. Typing still works",
+            fix="Check the microphone under Windows Settings > Privacy & security > Microphone",
+        )
     else:
         # Only what comes after the stream has settled counts; the first block is often empty.
         if len(recording) == 0 or float(np.abs(recording).max()) == 0.0:
-            yield Finding("problem", "Microphone", "delivers only silence. Is it muted or switched off by a key?")
+            yield Finding(
+                "problem",
+                "Microphone",
+                "delivers only silence. Is it muted or switched off by a key?",
+                fix="Unmute the microphone or choose another one in OpenSkyDive Settings",
+            )
         else:
             yield Finding("ok", "Microphone", config.microphone or "Windows default")
     if not speaker:
@@ -135,7 +156,12 @@ def check_guard(config: Config) -> Iterator[Finding]:
         with Guard(config.talk_key):
             yield Finding("ok", "Input guard", f"running; the talk key is {config.talk_key.title()}")
     except GuardDead as exc:
-        yield Finding("problem", "Input guard", f"{exc}. A security program may block keyboard hooks")
+        yield Finding(
+            "problem",
+            "Input guard",
+            f"{exc}. A security program may block keyboard hooks",
+            fix="Allow keyboard and mouse hooks for OpenSkyDive in your security program, then run: openskydive doctor",
+        )
 
 
 def check_rights() -> Iterator[Finding]:
@@ -159,6 +185,7 @@ def check_prompts() -> Iterator[Finding]:
             "problem",
             "Windows prompts",
             f"the desktop that takes input is {shown}, so every action would wait. Run it in your own Windows session",
+            fix="Start OpenSkyDive in your own signed-in Windows session",
         )
 
 
@@ -177,6 +204,7 @@ def check_capture(build: int | None = None) -> Iterator[Finding]:
             "Capture",
             f"Windows build {build} cannot keep the bar and the pointer ring out of screenshots, so the vision model "
             "would see them. Update Windows",
+            fix="Update Windows to version 2004 (build 19041) or newer",
         )
 
 
@@ -192,6 +220,7 @@ def check_ocr(languages: Callable[[], list[ocr.OcrLanguage]] = ocr.available_lan
             "note",
             "OCR",
             "no Windows OCR language packs installed; install English or French in Windows Settings",
+            fix="Install a language pack under Windows Settings > Time & language > Language & region",
         )
         return
     shown = ", ".join(f"{lang.name} [{lang.tag}]" for lang in installed)
@@ -264,7 +293,10 @@ def check_brain(config: Config) -> Iterator[Finding]:
             )
     else:
         yield Finding(
-            "note", "Brain", f"nothing answers at {config.brain_url}; start Magnitude, Holo writes until then"
+            "note",
+            "Brain",
+            f"nothing answers at {config.brain_url}; start Magnitude, Holo writes until then",
+            fix=f"Start Magnitude with its server on {config.brain_url}, or run: openskydive run",
         )
 
 
@@ -498,8 +530,67 @@ def _ask_app_status() -> dict[str, object]:
     return ask_app(pipes.connect, request)
 
 
-def run_checks(config: Config) -> int:
-    """Run all checks, print the findings, and return 1 if something needs fixing."""
+_LEVELS = {"ok": 0, "note": 1, "problem": 2}
+_CATEGORIES = {
+    "Models": "models",
+    "GPU": "gpu",
+    "Microphone": "microphone",
+    "Loudspeaker": "loudspeaker",
+    "Voice": "voice",
+    "Settings": "settings",
+    "Background": "background",
+    "Experience": "experience",
+    "Screens": "screens",
+    "Input guard": "input_guard",
+    "Rights": "rights",
+    "Windows prompts": "windows_prompts",
+    "Capture": "capture",
+    "OCR": "ocr",
+    "Office": "office",
+    "Sandbox": "sandbox",
+    "Brain": "brain",
+    "Memory": "memory",
+    "Line-up": "line_up",
+}
+
+
+def _category(subject: str) -> str:
+    """Return the stable category key of a finding subject, for the readiness snapshot (R16)."""
+    return _CATEGORIES.get(subject, "_".join(subject.casefold().split()) or "check")
+
+
+def readiness_snapshot(findings: Sequence[Finding]) -> dict[str, object]:
+    """Return the categories-only readiness snapshot that an agent may read without learning any content (R16).
+
+    Only category keys and their worst level are kept; problem entries carry the category and the safe fix, never a
+    window title, path or other text from the checks.
+    """
+    categories: dict[str, str] = {}
+    for finding in findings:
+        key = _category(finding.subject)
+        known = categories.get(key)
+        if known is None or _LEVELS[finding.level] > _LEVELS[known]:
+            categories[key] = finding.level
+    problems = [
+        {"category": _category(finding.subject), "fix": finding.fix}
+        for finding in findings
+        if finding.level == "problem"
+    ]
+    return {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "ready": not problems,
+        "categories": categories,
+        "problems": problems,
+    }
+
+
+def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | None = None) -> int:
+    """Run all checks, print the findings, and return 1 if something needs fixing.
+
+    With ``as_json`` one JSON object with the findings (each problem carrying its safe ``fix``) and the readiness
+    snapshot is printed instead of text (R16). When ``snapshot_path`` is given, the categories-only snapshot is written
+    there as ``readiness.json``.
+    """
     checks: tuple[Callable[[], Iterator[Finding]], ...] = (
         check_models,
         check_gpu,
@@ -523,14 +614,32 @@ def run_checks(config: Config) -> int:
         lambda: check_mcp(config),
         lambda: check_coding_agents(config),
     )
-    problems = 0
+    all_findings: list[Finding] = []
     for check in checks:
         try:
-            findings = list(check())
+            all_findings.extend(check())
         except (OSError, ValueError, sd.PortAudioError) as exc:
-            findings = [Finding("problem", "Check", f"{type(exc).__name__}: {exc}")]
-        for finding in findings:
-            print(f"{finding.level.upper():8} {finding.subject}: {finding.text}")
-            problems += finding.level == "problem"
+            all_findings.append(Finding("problem", "Check", f"{type(exc).__name__}: {exc}"))
+    problems = sum(finding.level == "problem" for finding in all_findings)
+    snapshot = readiness_snapshot(all_findings)
+    if snapshot_path is not None:
+        snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+        snapshot_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if as_json:
+        payload = {
+            "ready": not problems,
+            "problems": problems,
+            "findings": [
+                {"level": finding.level, "subject": finding.subject, "text": finding.text, "fix": finding.fix}
+                for finding in all_findings
+            ],
+            "readiness": snapshot,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 1 if problems else 0
+    for finding in all_findings:
+        print(f"{finding.level.upper():8} {finding.subject}: {finding.text}")
+        if finding.fix:
+            print(f"         fix: {finding.fix}")
     print("\nEverything is ready." if not problems else f"\n{problems} thing(s) to fix.")
     return 1 if problems else 0

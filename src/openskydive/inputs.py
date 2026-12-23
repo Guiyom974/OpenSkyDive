@@ -86,6 +86,8 @@ class Inputs:
         self._char_pause = profile.char_pause
         self._drag_pause = profile.drag_pause
         self._drag_step_px = profile.drag_step_px
+        # Keys kept down across actions (hold with keep=yes), released on release, stop, error or exit (R4).
+        self._kept: list[int] = []
 
     def _send(self, events: list[INPUT], since: float) -> None:
         self._guard.confirm_seen(self._inject(events, since), len(events))
@@ -234,13 +236,13 @@ class Inputs:
         down_events = [_key(vk) for vk in codes]
         array = (INPUT * len(down_events))(*down_events)
         # Register before SendInput so the guard process can still release the keys if this process dies mid-call.
-        self._record_held(codes)
+        self._record_held((*self._kept, *codes))
         sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
         if sent != len(down_events):
             if sent > 0:
                 self._let_go(codes[:sent])
-            else:
-                self._record_held(())
+            if self._kept:
+                self._record_held(tuple(self._kept))
             raise InputError("Windows refused the input; the window may run as administrator")
         try:
             self._guard.confirm_seen(before, len(down_events))
@@ -253,8 +255,58 @@ class Inputs:
                 sleep(min(HOLD_SLICE_S, remaining))
         finally:
             released = self._let_go(codes)
+            if released and self._kept:
+                self._record_held(tuple(self._kept))
         if not released:
             raise InputError("Windows did not let me release the key; please press it once yourself")
+
+    def hold_kept(self, chord: Chord, hwnd: int, since: float) -> None:
+        """Press ``chord`` and leave it down across later actions until :meth:`release_kept` (R4).
+
+        Every held key stays in the guard's record together with the keys already kept, so a dead app or guard still
+        lets go of them. A key already kept is left alone.
+
+        Raises:
+            InputError: if ``hwnd`` is not in front, ``SendInput`` fails, or the guard refuses the input.
+        """
+        self._require_foreground(hwnd)
+        codes = tuple(chord.codes)
+        fresh = [vk for vk in codes if vk not in self._kept]
+        if not fresh:
+            return
+        self._guard.check(since)
+        before = self._guard.seen()
+        down_events = [_key(vk) for vk in fresh]
+        array = (INPUT * len(down_events))(*down_events)
+        combined = (*self._kept, *fresh)
+        self._record_held(combined)
+        sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
+        if sent != len(down_events):
+            if sent > 0:
+                self._let_go(fresh[:sent])
+            if self._kept:
+                self._record_held(tuple(self._kept))
+            raise InputError("Windows refused the input; the window may run as administrator")
+        try:
+            self._guard.confirm_seen(before, len(down_events))
+        except BaseException:
+            self._let_go(tuple(fresh))
+            if self._kept:
+                self._record_held(tuple(self._kept))
+            raise
+        self._kept.extend(fresh)
+
+    def release_kept(self) -> bool:
+        """Release every key kept down by :meth:`hold_kept`; never raises, and returns whether Windows took them."""
+        if not self._kept:
+            return True
+        codes = tuple(self._kept)
+        if self._let_go(codes):
+            self._kept.clear()
+            return True
+        # Still recorded, so the guard can try again when the next key is held or the app ends.
+        self._record_held(codes)
+        return False
 
     def type_text(self, text: str, hwnd: int, since: float) -> None:
         """Type ``text`` into window ``hwnd``, one character at a time, so it can stop at once.

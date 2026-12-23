@@ -37,6 +37,9 @@ log = logging.getLogger(__name__)
 
 MOVE_THRESHOLD_PX = 15
 DOUBLE_ESC_S = 0.6
+# Keeping the pointer in a screen corner this long stops the task without the keyboard (R8).
+CORNER_DWELL_S = 0.35
+CORNER_MARGIN_PX = 8
 HEARTBEAT_MS = 100
 STALE_S = 1.0
 MAX_HELD_KEYS = 8
@@ -150,6 +153,18 @@ class _Watcher:
         self._last_move = 0.0
         # The message that lets go of the button last pressed; 0 once it came up.
         self._release = 0
+        # The pointer resting in a screen corner: since when, and whether this stay already stopped the task (R8).
+        self._corner_since = 0.0
+        self._corner_fired = False
+
+    def _in_corner(self, where: tuple[int, int]) -> bool:
+        """Return whether ``where`` is in one of the virtual screen's corners (R8)."""
+        left, top = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+        right, bottom = left + user32.GetSystemMetrics(78) - 1, top + user32.GetSystemMetrics(79) - 1
+        x, y = where
+        return (abs(x - left) <= CORNER_MARGIN_PX or abs(x - right) <= CORNER_MARGIN_PX) and (
+            abs(y - top) <= CORNER_MARGIN_PX or abs(y - bottom) <= CORNER_MARGIN_PX
+        )
 
     def _is_physical(self, injected: int, tag: int) -> bool:
         if tag == OWN_TAG:
@@ -211,6 +226,17 @@ class _Watcher:
                     self._last_move = now
                     if max(abs(where[0] - self._anchor[0]), abs(where[1] - self._anchor[1])) >= MOVE_THRESHOLD_PX:
                         self._shared.last_user = now
+                    # A second way to stop, for when the keyboard is held: rest the pointer in a screen corner (R8).
+                    if self._in_corner(where):
+                        if not self._corner_since:
+                            self._corner_since = now
+                        elif not self._corner_fired and now - self._corner_since >= CORNER_DWELL_S:
+                            self._corner_fired = True
+                            self._shared.stops += 1
+                            self._events.put(("stop", now))
+                    else:
+                        self._corner_since = 0.0
+                        self._corner_fired = False
                 else:
                     self._shared.last_user = now
                     self._shared.turn += 1

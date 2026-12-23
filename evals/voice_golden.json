@@ -1,0 +1,16 @@
+[
+  {"phrase": "click here", "expect": "deixis:click-left"},
+  {"phrase": "double-click here", "expect": "deixis:click-double"},
+  {"phrase": "right click here", "expect": "deixis:click-right"},
+  {"phrase": "what is this?", "expect": "deixis:what"},
+  {"phrase": "hold ctrl for 3 seconds", "expect": "hold:ctrl"},
+  {"phrase": "work in the background", "expect": "background:run"},
+  {"phrase": "ask claude to fix the tests in the billing project", "expect": "agent:AskAgentCommand"},
+  {"phrase": "preview mode", "expect": "modes:mode"},
+  {"phrase": "go ahead", "expect": "modes:go ahead"},
+  {"phrase": "I'm stuck", "expect": "modes:stuck"},
+  {"phrase": "only work in Excel", "expect": "scope:program"},
+  {"phrase": "stay on this screen", "expect": "scope:screen"},
+  {"phrase": "you may use everything", "expect": "scope:everything"},
+  {"phrase": "what is the weather like today", "expect": "none"}
+]

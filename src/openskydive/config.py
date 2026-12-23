@@ -149,6 +149,14 @@ class Config(BaseModel):
     your_name: str = Field(default="", max_length=60)
     # Mail addresses by the name that is said, for example "marek" = "marek@example.com".
     contacts: dict[str, str] = Field(default_factory=dict)
+    # Speech words the ear mishears and how the owner wants them written, for example "cloud" = "Claude" (R5).
+    voice_aliases: dict[str, str] = Field(default_factory=dict)
+    # Speech-detector thresholds by microphone name; "" or "default" is the default microphone (R6).
+    mic_thresholds: dict[str, float] = Field(default_factory=dict)
+    # Seconds after a strict yes before the step runs, so the owner can cancel; 0 turns the pause off (R7).
+    send_grace_s: float = Field(default=3.0, ge=0.0, le=15.0)
+    # Per-screen sight-click corrections in pixels, keyed by monitor device name (R10).
+    aim_offsets: dict[str, list[int]] = Field(default_factory=dict)
     # Models outside of this computer. None is used unless it is listed here.
     helpers: tuple[HelperName, ...] = ()
     coder: Literal["local", "mimo", "claude", "poe"] = "local"
@@ -222,6 +230,37 @@ class Config(BaseModel):
     def _real_addresses(cls, value: dict[str, str]) -> dict[str, str]:
         if wrong := next((name for name, address in value.items() if not is_address(address)), None):
             raise ValueError(f"the mail address of {wrong} is not valid")
+        return value
+
+    @field_validator("voice_aliases")
+    @classmethod
+    def _clean_aliases(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for heard, written in value.items():
+            key, word = heard.strip(), written.strip()
+            if not key or not word:
+                raise ValueError("a spoken name needs both the misheard word and what to write instead")
+            if len(key) > 80 or len(word) > 80:
+                raise ValueError("a spoken name must be at most 80 characters")
+            cleaned[key] = word
+        return cleaned
+
+    @field_validator("mic_thresholds")
+    @classmethod
+    def _sane_mic_thresholds(cls, value: dict[str, float]) -> dict[str, float]:
+        for device, threshold in value.items():
+            if not 0.05 <= threshold <= 0.95:
+                raise ValueError(f"the threshold for {device or 'the default microphone'} must be 0.05 to 0.95")
+        return value
+
+    @field_validator("aim_offsets")
+    @classmethod
+    def _sane_aim_offsets(cls, value: dict[str, list[int]]) -> dict[str, list[int]]:
+        for device, offset in value.items():
+            if len(offset) != 2 or any(not -40 <= part <= 40 for part in offset):
+                raise ValueError(
+                    f"the aim offset for {device or 'the default screen'} must be two numbers between -40 and 40"
+                )
         return value
 
     @model_validator(mode="after")

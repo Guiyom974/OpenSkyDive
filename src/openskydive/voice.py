@@ -12,7 +12,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -27,6 +27,49 @@ from openskydive.paths import MODELS_DIR
 from openskydive.state import words
 
 log = logging.getLogger(__name__)
+
+# Frames of audio kept before speech or the wake word is heard: 20 frames of 32 ms is about 640 ms of pre-roll, so the
+# first quiet syllable is never cut off (R6).
+PREROLL_FRAMES = 20
+
+
+def apply_aliases(text: str, aliases: Mapping[str, str]) -> str:
+    """Replace words the speech engine mishears with the words the owner uses (R5).
+
+    Each alias is matched as whole words, case-insensitively and longest first, so ``"claude = Claude"`` fixes
+    "open cloud" without touching "cloudy". An empty table returns the text unchanged.
+    """
+    if not aliases or not text:
+        return text
+    result = text
+    for heard, written in sorted(aliases.items(), key=lambda item: len(item[0]), reverse=True):
+        key, value = heard.strip(), written.strip()
+        if not key or not value:
+            continue
+
+        def written_word(_match: re.Match[str], word: str = value) -> str:
+            return word
+
+        result = re.sub(rf"(?<!\w){re.escape(key)}(?!\w)", written_word, result, flags=re.IGNORECASE)
+    return result
+
+
+def calibrate_threshold(room: Sequence[float], speech: Sequence[float], default: float = 0.5) -> float:
+    """Pick a speech-probability threshold between a quiet room sample and a speech sample (R6).
+
+    The threshold sits halfway between the room noise high-water mark (95th percentile) and the quietest speech
+    (5th percentile). When the two samples overlap (the room was not quiet, or the speaker was not heard) the default
+    is kept rather than guessing.
+    """
+    if not room or not speech:
+        return default
+    noise_high = float(np.percentile(np.asarray(room, dtype=np.float32), 95))
+    speech_low = float(np.percentile(np.asarray(speech, dtype=np.float32), 5))
+    if speech_low <= noise_high:
+        return default
+    threshold = (noise_high + speech_low) / 2.0
+    return float(min(0.9, max(0.2, threshold)))
+
 
 THREADS = 8
 # Shorter recordings are a slip of the finger, not speech.
@@ -435,7 +478,7 @@ class EarlyEndpoint:
         self._max_samples = int(max_s * RATE)
         self._clock = clock
         self._gen = 0
-        self._preroll: deque[Samples] = deque(maxlen=8)
+        self._preroll: deque[Samples] = deque(maxlen=PREROLL_FRAMES)
         self._frames: list[Samples] = []
         self.reset()
 
@@ -762,7 +805,7 @@ class HandsFreeListener:
         self._capture_idle_s = 0.0
         self._wake_started_at = 0.0
         self._wake_frames: list[Samples] = []
-        self._wake_preroll: deque[Samples] = deque(maxlen=8)
+        self._wake_preroll: deque[Samples] = deque(maxlen=PREROLL_FRAMES)
         self._wake_active = False
         self._wake_last_speech = 0.0
 

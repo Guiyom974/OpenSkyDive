@@ -441,7 +441,13 @@ def test_service_runs_listed_agent_read_only_and_speaks_two_sentence_summary(tmp
     summaries_in: list[str] = []
 
     def may_send(
-        agent: str, place: str, prompt: str, has_web_text: bool, write: bool, project_name: str
+        agent: str,
+        place: str,
+        prompt: str,
+        has_web_text: bool,
+        write: bool,
+        project_name: str,
+        _picture: object = None,
     ) -> Outcome | None:
         asked_questions.append(f"{agent}|{place}|{has_web_text}|{write}|{project_name}")
         return None
@@ -514,7 +520,7 @@ def test_service_refuses_when_consent_declined_and_reasks_for_web_text(tmp_path:
     runner = _FakeRunner(help_text=CLAUDE_HELP)
     prompts: list[bool] = []
 
-    def decline(_a: str, _p: str, _q: str, web: bool, _w: bool, _proj: str) -> Outcome | None:
+    def decline(_a: str, _p: str, _q: str, web: bool, _w: bool, _proj: str, _picture: object = None) -> Outcome | None:
         prompts.append(web)
         return Outcome("declined", "cancelled", effect=EffectStatus.NOT_DISPATCHED)
 
@@ -532,7 +538,9 @@ def test_service_refuses_when_consent_declined_and_reasks_for_web_text(tmp_path:
     # Now allow first call, then ensure web text triggers a fresh question.
     allow_calls: list[bool] = []
 
-    def allow_then_track(_a: str, _p: str, _q: str, web: bool, _w: bool, _proj: str) -> Outcome | None:
+    def allow_then_track(
+        _a: str, _p: str, _q: str, web: bool, _w: bool, _proj: str, _picture: object = None
+    ) -> Outcome | None:
         allow_calls.append(web)
         return None
 

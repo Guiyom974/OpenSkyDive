@@ -207,6 +207,9 @@ class Board:
 class NoInput:
     """Mouse and keyboard that fail the test at once if anything would be sent."""
 
+    def release_kept(self) -> bool:
+        return True
+
     def __getattr__(self, name: str):
         raise AssertionError(f"input would have been sent: {name}")
 
@@ -319,7 +322,15 @@ def fake_world(monkeypatch: pytest.MonkeyPatch, listed, front: int) -> Windows:
     world = Windows(listed, front)
     monkeypatch.setattr(desktop_module, "windows", world)
     monkeypatch.setattr(desktop_module, "screens", Screens())
-    monkeypatch.setattr(desktop_module, "win32", SimpleNamespace(window_text=lambda hwnd: f"window {hwnd}"))
+    monkeypatch.setattr(
+        desktop_module,
+        "win32",
+        SimpleNamespace(
+            window_text=lambda hwnd: f"window {hwnd}",
+            wake_accessibility=lambda _hwnd: False,
+            capture_blocked=lambda _hwnd: False,
+        ),
+    )
     monkeypatch.setattr(desktop_module.apps, "launch", _refuse("start a program"))
     monkeypatch.setattr(desktop_module.apps, "open_url", _refuse("open an address"))
     monkeypatch.setattr(inputs, "user32", SendInputFails())

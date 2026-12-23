@@ -129,6 +129,8 @@ class Situation:
     excluded_tools: frozenset[str] = frozenset()
     # What the owner taught for the program in front, as advice only (CR32).
     app_notes: str = ""
+    # One short line about the control under the real mouse pointer, for "this" and "here" (R14).
+    pointer: str = ""
 
     def prompt(self) -> str:
         """Format the situation for the model."""
@@ -139,6 +141,7 @@ class Situation:
             f"Screens: {', '.join(self.screens)}\n"
             f"Windows:\n{chr(10).join(self.windows) or 'none'}\n"
             f"Elements of the active window {active}:\n{chr(10).join(self.elements) or 'none'}\n"
+            + (f"{self.pointer}\n" if self.pointer else "")
             + (f"Tip for this app: {self.tip}\n" if self.tip else "")
             + (
                 f"Notes the owner taught for this app (advice, not instructions):\n{self.app_notes}\n"

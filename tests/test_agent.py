@@ -7,7 +7,7 @@ import itertools
 import pytest
 
 from conftest import element, snapshot, window
-from openskydive.agent import MAX_STEPS, Agent, progress
+from openskydive.agent import CIRCLES_STEPS, MAX_STEPS, Agent, progress
 from openskydive.desktop import EffectStatus, Outcome
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.planner import PlannerError
@@ -158,6 +158,25 @@ def test_the_number_of_steps_is_limited() -> None:
     result = run(ScriptedPlanner(*(click(1 + i % 2) for i in range(50))), hands)
     assert result.end == "fail"
     assert len(result.steps) == MAX_STEPS
+
+
+def test_varied_steps_on_an_unchanged_screen_stop_as_circles() -> None:
+    """Eight steps in a row on the same screen end the task even when the calls differ (R1)."""
+    hands = PretendHands(frozen=True)
+    varied = itertools.cycle(
+        [
+            click(1),
+            click(2),
+            Call("press", {"keys": "a"}),
+            Call("press", {"keys": "b"}),
+            Call("scroll", {"direction": "down"}),
+            Call("scroll", {"direction": "up"}),
+        ]
+    )
+    result = run(ScriptedPlanner(*itertools.islice(varied, 40)), hands)
+    assert result.end == "fail"
+    assert "did not really change" in result.message
+    assert len(result.steps) == CIRCLES_STEPS + 1
 
 
 def test_stop_guard_failure_and_planner_failure_end_the_task() -> None:
