@@ -1,0 +1,27 @@
+# Configuration
+
+Most settings are in **Settings...** (right-click the bar or the tray icon). This page explains the file behind them, `config.toml`, and the optional extra models. Every key with its default is in [config.example.toml](../config.example.toml).
+
+## The settings file
+
+Copy `config.example.toml` to `config.toml` (or use **Settings…** in the bar/tray menu) to change `talk_key`, `speak`, `voice`, `speech_speed`, `action_speed` (`"deliberate"`, `"balanced"`, or `"fast"`; it also sets how long the pointer ring rests before a click), `background` (`"off"` or `"when-possible"`), `microphone`, `theme`, `bar_size` (`"small"`, `"normal"`, or `"large"`), `pause_minutes`, `mcp_pictures`, `secret_box`, `remote`, `use_decision_model`, `live_words` (`"auto"`, `"on"`, `"off"`), `barge_in`, `hands_free`, `wake_word`, `listen_window_s`, `history_days`, `history_pictures`, `history_picture_days`, `experience` (learn from tasks that worked, on by default), `experience_days` (default 90), `notifications` (`"off"`, `"on-request"`, or `"watch"`, default `"on-request"`), `blocked_windows` (title words or executable names/stems such as `bankapp.exe`), `voice_aliases` (e.g. `cloud = "Claude"`, applied to transcripts before routing), `mic_thresholds` (per-device speech threshold from calibration), `send_grace_s` (seconds to cancel after a strict yes, default 3, 0 turns it off), `aim_offsets` (per-screen sight-click correction in pixels, learned once per screen and editable), or per-app `[tips]`. The mode, the scope and menu-toggled hands-free listening last until you quit (unless `hands_free = true` in `config.toml`).
+
+For mails, `your_name` signs them and `[contacts]` links the names that you say to addresses. For programs and questions to other models there are `helpers`, `coder` and `skills`; see [the guide](GUIDE.md#several-steps-mails-and-programs).
+
+Copy `instructions.example.md` to `instructions.md` to add standing preferences for the planner.
+
+Both files are optional and ignored by git.
+
+## Web search through Poe
+
+The planner can look a question up on the web instead of asking you. This needs a Poe key (`.poe.env` in your user folder, or the environment variable `POE_API_KEY_PRIMARY` or `POE_API_KEY`); without one no search is made and nothing is sent. With a key it is on by default, at most three searches per task. The query goes to Poe, and the answer is untrusted text that only helps the planner choose an action.
+
+- `poe_search_model` (default `claude-haiku-5.5`) is the cheapest web-search model on `api.poe.com/v1/models` (checked 19 December 2026): about 7 Poe points per search.
+- `poe_search_deep_model` (default `gemini-3.8-flash`, about 56 points a search) is used when the planner asks for `how=deep` on open-ended research. Empty: deep searches use the quick model too.
+- Set `poe_search_model = ""` and `poe_search_deep_model = ""` to switch searching off.
+
+## A bigger local model
+
+**A bigger local model (optional).** With `brain = "magnitude"`, texts, macro drafts, request splitting and local programs go to a bigger model on this computer, such as Swift-Qwen4-35B-A3B Uncensored Heretic (the Heretic build) served by [Magnitude](https://magnitude.dev) at `brain_url` (its OpenAI-compatible API lives under `/inference`; `brain = "strata"` is a deprecated name for the same thing and says so once). Holo keeps seeing and clicking. Nothing leaves the computer: the address must be `127.0.0.1` or `[::1]`. If the bigger model stops answering, Holo takes over and the app says so once; it is tried again a minute later. `openskydive doctor` shows which model answers, and the step log records which model served each job. The model is chosen with `brain_model` (`OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS` by default) and installed with `magnitude models pull <brain_model> --drafter <brain_drafter>`; `brain_drafter` picks the drafter: `auto` (the preselected one, DFlash2 for this model), `built-in` (the model's own MTP heads, which the earlier Strata setup ran as `mtp-rt-blk40` with 3 drafted tokens), `none`, or a model id / Hugging Face reference / GGUF path. Measured on 17 December 2026 with Swift-Qwen4-35B-A3B Heretic UD-IQ4_XS beside Holo (on the earlier Strata engine, with its MTP draft head): macro drafts 10 of 10 and 8 of 8 new descriptions (Holo: 6 of 8), request splitting 10 of 10 and 19 of 20, French requests 12 of 12 and macro drafts 8 of 10, about 1.4 s and 0.8 s per draft and split (Holo: 0.8 s and 0.3 s), about 125 tokens a second. Run the evals against it with `--brain http://127.0.0.1:10100`.
+
+**Which models fit together.** Holo comes first, then the brain, then d1-2B: the brain gains more per gigabyte. When d1-2B does not fit beside the brain, the brain also sorts requests into act, answer, look and ask (27 of 28 on the held-out set, d1-2B 24 of 28, but about 0.45 s instead of 27 ms); it never judges pictures, so it can never veto a click by sight. With `brain_start = "auto"` the app starts Magnitude itself after Holo and stops it when it closes; a Magnitude server that was already running is used and never stopped. Every 30 seconds the app reads the free RAM and says once when less than 3 GB of RAM or 4 GB of commit is left; it never stops anything by itself. `openskydive doctor` shows free GPU memory and RAM and the line-up, or the `magnitude memory set --vram-reserve <n>MiB --ram-reserve 8G` to give a Magnitude server that you start yourself so that Holo still fits.

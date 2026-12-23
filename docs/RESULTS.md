@@ -1,0 +1,92 @@
+# Results and limits
+
+What was measured, how, and where OpenSkyDive still falls short.
+
+## Tasks
+
+Splitting requests into steps (`evals/eval_errands.py`), 16 December 2026: 17 of 20 and 18 of 20 new requests right on the first run, in about 0.3 seconds each. Both sets were used for improvements afterwards, so these first numbers are the honest ones. A French set, written before its first run (17 December 2026): 12 of 12 with Holo and 12 of 12 with the brain.
+
+Times from single runs on the same day: news and mail draft 10 seconds, a question answered from Wikipedia 6 seconds, a small script with Claude 48 seconds, a web page with Claude about 3 minutes.
+
+Task benchmark (`evals/live_tasks.py --set new`): 18 short tasks in everyday Windows apps and a test window, results checked by code, two monitors, both GPU models, 15 December 2026, before the drawing features were added.
+
+| | Result |
+| --- | --- |
+| First run, tasks never seen before | 12 of 18 correct |
+| After improving the app on these same tasks | 18 of 18 correct, none wrongly reported as done |
+| Median time per task | 3.6 s |
+| Median time to the first decision | 925 ms |
+
+Expect something closer to the first row on tasks of your own.
+
+## Known limits
+
+- **It can say "done" when the result is wrong.** For a drawing it checks that the planned lines are on the sheet, not that the picture looks right. Look at the result.
+- Drawings come from a library, so every cat looks like the same cat. It cannot copy a photo or a style.
+- "Undo that" takes back the last line of a drawing, not all of it.
+- Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so.
+- Watching compares words; it does not judge whether something is finished. In a browser the watched tab must stay in front of its window, and the window must not be minimized.
+- A routine stops at the first request that fails or needs an answer.
+- Drafts of macros by the small model can be wrong: 5 of 8 new descriptions were right on the first run. Read the summary and say "test it" before you save.
+- Corrections, numbers, routines, macros and watching are understood in English and French only; other languages go to the models, which is slower. Macro descriptions in French are drafted well by the brain (9 of 10 French test cases) but less well by Holo alone (5 of 10).
+- Long or unfamiliar workflows can get stuck. A task ends after 20 steps at the latest and says where it stopped.
+- A preview of a task that opens windows or dialogs is only partial: what needs the new window is listed as "Then: ..." and planned only once it is there. In Guide, the next pointer comes once the screen has held still for 0.3 s (1.5 s after typing), has been read, and the planner has chosen (about 0.7 s per step); how well Guide points has an eval (`uv run python evals/eval_guide.py`, ten cases in Settings and Paint) that has not been run yet.
+- From Google News it reads headlines, sources and times, not the articles.
+- A draft is handed to Gmail inside a web address, so its text also ends up in your browser history.
+- "The program works" means that its last check in the sandbox passed. The model wrote that check too, so try the program before you rely on it.
+- MiMo Flash finished a photo renaming script here but not a tic tac toe page.
+- Schedules only ask; they never run anything unattended.
+- Hands-free wake-word detection uses local Silero VAD + Parakeet on CPU (no extra downloaded wake-word model); live words (`live_words = "auto"`) switch off automatically on battery.
+- Windows running as administrator cannot be controlled when OpenSkyDive runs as a normal user (by design). Games that read raw input or run as administrator will not see injected keys (including held keys).
+
+## Demo: drawing in Paint
+
+| "Draw a sailboat on the water" | "Draw a house with a door, two windows and a sun" |
+| --- | --- |
+| ![A sailboat with two sails and a flag on blue waves in Microsoft Paint](media/01-sailboat.png) | ![A brown house with a door, two windows and a green ground line under a yellow sun](media/02-house-and-sun.png) |
+
+More spoken requests from the same test: a cat next to a Christmas tree, a big whale and three small fish, a lighthouse by the sea with two sailboats, and a dinosaur under a rainbow, followed by "Now draw a rocket", which went into the free space.
+
+![Four drawings made in Paint: cat and tree, whale and fish, lighthouse and boats, rocket and dinosaur with a rainbow](media/03-more-drawings.png)
+
+### How it draws
+
+In the first version the model had to invent every coordinate. A plain house worked, a sailboat became a heap of lines. Small models know what belongs in a picture, but not where a line has to go, so the work is now split:
+
+1. Holo names the things, their number, size, place and colour. Its answer is limited to a fixed form.
+2. Code looks up each thing in a library of 343 line drawings and does the layout: sizes, spacing, ground or water line, and room around what is already on the sheet.
+3. The app chooses the brush and the colours in Paint, draws with the real mouse pointer, and goes on where it stopped if you take the mouse for a moment.
+4. Afterwards it follows every planned line on the screen. Less than 90% there counts as failed.
+
+A thing that is not in the library is improvised by the model. That rarely looks right, and the app says so.
+
+### How well it works
+
+| Check, 16 December 2026 | Result |
+| --- | --- |
+| Pictures planned from requests never tried before, first run, judged by eye | 30 of 36 right |
+| The ten pictures requested by voice in real Paint, after the app was improved on such requests | 10 of 10 right, 6 to 17 seconds each |
+
+The six misses were things drawn twice, boats in the sky, a whale as small as a fish, and improvised things nobody would recognise. The first three kinds are fixed. The requests are in `evals/sketch_cases.json` (sets `final` and `spoken`).
+
+About the captures: the voice was synthetic and fed in where the microphone normally is; recognition, planning, mouse and bar are the real app. Only Holo was running, because there was not enough free GPU memory for d1-2B. Paint's account photo is covered.
+
+## Speed of the local work
+
+Every step also needs local work around the models: reading the screen, building the prompt, checking the result. Measured on 23 December 2026 with `evals/bench_hot_paths.py`, before and after a round of optimization, on made-up data and without any model:
+
+| Stage | Before | After |
+| --- | --- | --- |
+| Checking that a drawing is really there (1600x1000) | 345.7 ms | 56.7 ms |
+| Reading a window with 400 controls | 52.8 ms | 27.2 ms |
+| Checking which way a page scrolled (2560x1600) | 33.5 ms | 16.8 ms |
+| Building the text for one planning step | 3.08 ms | 0.47 ms |
+| 20 s of hands-free listening with live words | 106.7 ms | 13.9 ms |
+
+The results of each stage are the same as before; `tests/test_hot_paths.py` compares them with the old formulas. These numbers leave out the time of the planner model, so they do not say how much shorter a whole task gets: that has not been measured.
+
+The next spoken sentence is now made while the current one plays. The pause that used to be there was as long as the voice model needed for a sentence.
+
+## What the bench covers
+
+**What `openskydive bench` measures, and what it does not.** The bench is offline and deterministic: p50/p95 cover only local work (policy decisions, prompt building, redaction, command parsing, the practice task), and the targets world is synthetic ground truth with a reference locator. No model latency or model accuracy is measured there; numbers quoted from the deep-research report are what those projects report, not measurements of OpenSkyDive. With `mcp_pictures` on, a voice request to a coding agent also carries the masked active-window picture and the visible control names; the strict question shows the exact prompt and picture, and the screen is watched for 2 s after the run.

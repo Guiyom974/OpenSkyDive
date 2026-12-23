@@ -141,7 +141,7 @@ Each macro is one file, `data/macros/<name>.json`. It holds data only: no code a
 | `draft_mail` | `to`, `about`, `facts` | Writes a mail from `about` and `facts` and leaves it as a Gmail draft once Gmail says it saved it. Never sent. `to` must be one mail address |
 | `download` | `click`, `name`, `folder`, `types`, `max_mb` | Clicks a link or button, waits until the browser has finished the file, and moves it into `folder` as `name` plus its own ending. Never overwrites; programs and scripts (`exe`, `msi`, `bat`, `ps1`, `js`, `lnk`, ...) are never filed |
 
-The newer steps (`extract`, `fill`, `draft_mail`, `download`) are drafted from a description only by the bigger local model ([CR1](../README.md#configuration)); Holo drafted worse with them in its context. They can always be added by hand or by recording.
+The newer steps (`extract`, `fill`, `draft_mail`, `download`) are drafted from a description only by the bigger local model ([CR1](CONFIGURATION.md#a-bigger-local-model)); Holo drafted worse with them in its context. They can always be added by hand or by recording.
 
 **Conditions** compare two texts: `is`, `is not`, `contains`, `does not contain`, `is empty`, `is not empty`. Capital letters and extra spaces do not count.
 

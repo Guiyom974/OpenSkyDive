@@ -8,7 +8,7 @@ modules cover the change requests CR1 to CR10 (the brain, the model
 line-up, new macro steps, schedules, local files, long documents, the browser bridge and French). Version 3,
 2026-12-17: section 5.8 and the new modules cover requests with several steps, programs, helper models, routines,
 watching and macros; R8 now allows the optional helpers. Version 2, 2026-12-15. Evidence: measured benchmarks
-in [README.md](../README.md) and `evals/`. Three independent critics reviewed
+in [RESULTS.md](RESULTS.md) and `evals/`. Three independent critics reviewed
 version 1; every finding and what became of it is in [CRITIQUE-LOG.md](CRITIQUE-LOG.md). Threats and controls are in
 [THREAT-MODEL.md](THREAT-MODEL.md).
 
