@@ -186,6 +186,10 @@ class _References:
 class Uia:
     """UI Automation with deadlines."""
 
+    # Fill ``Element.parent_identity``, which only batching (batch.py) needs. It asks the other app once per text field,
+    # so whoever switches batching on switches this on as well.
+    read_parents = False
+
     def __init__(self) -> None:
         """Connect to UI Automation."""
         self._worker = _Worker()
@@ -312,19 +316,21 @@ class Uia:
     def _snapshot(
         self, hwnd: int, popups: list[int], goal: str, beyond: bool
     ) -> tuple[tuple[Element, ...], int, tuple[Rect, ...]]:
-        """Return the chosen controls, how many there were, and where password fields are."""
+        """Return the chosen controls, how many there were, and where password fields are.
+
+        A window can have hundreds of controls and at most a few dozen are kept, while every property read costs
+        microseconds. So all of them are read in outline, which is what choosing needs, and only the chosen in full.
+        """
         found: list[Element] = []
         refs: list[Any] = []
         password_rects: list[Rect] = []
         for root in [*popups, hwnd]:
             frame = _frame_of(root)
             for ref in self._descendants(root):
-                if ref.GetCachedPropertyValue(UIA.UIA_IsPasswordPropertyId):
-                    bounds = ref.GetCachedPropertyValue(UIA.UIA_BoundingRectanglePropertyId)
-                    left, top, width, height = bounds or (0, 0, 0, 0)
-                    if width >= 1 and height >= 1:
-                        password_rects.append(Rect(int(left), int(top), int(left + width), int(top + height)))
-                element = self._read(ref, len(refs), root, in_popup=root != hwnd)
+                # Also when it is disabled, and so never listed: what it shows must stay masked in pictures.
+                if ref.GetCachedPropertyValue(UIA.UIA_IsPasswordPropertyId) and (rect := _visible_rect(ref)):
+                    password_rects.append(rect)
+                element = self._outline(ref, len(refs), root, in_popup=root != hwnd)
                 if element is not None and not _is_corner_menu(element, frame):
                     found.append(element)
                     refs.append(ref)
@@ -346,11 +352,12 @@ class Uia:
             out_of_view = root.FindAllBuildCache(UIA.TreeScope_Subtree, self._hidden_condition, self._request)
             for i in range(min(out_of_view.Length, MAX_HIDDEN)):
                 ref = out_of_view.GetElement(i)
-                element = self._read(ref, len(refs), hwnd)
+                element = self._outline(ref, len(refs), hwnd)
                 if element is not None and element.type in ACTIONABLE:
                     hidden.append(dataclasses.replace(element, offscreen=True))
                     refs.append(ref)
             chosen += unseen(goal, useful, hidden)
+        chosen = [self._completed(e, refs[e.id]) for e in chosen]
         look = self._references.keep({number: refs[e.id] for number, e in enumerate(chosen, 1)})
         numbered = tuple(dataclasses.replace(e, id=n, observation_id=look) for n, e in enumerate(chosen, 1))
         return numbered, len(useful), tuple(dict.fromkeys(password_rects))
@@ -371,16 +378,50 @@ class Uia:
                 return [found.GetElement(i) for i in range(found.Length)]
             time.sleep(0.15)
 
+    def _outline(self, ref: Any, number: int, hwnd: int, *, in_popup: bool = False) -> Element | None:
+        """Read what decides whether a control is listed: place, type, name and focus.
+
+        Everything else keeps its default until :meth:`_completed`. Text fields are read in full at once, because
+        their contents decide as well, and because a read-only one counts as text.
+        """
+
+        def get(prop: int) -> Any:
+            return ref.GetCachedPropertyValue(prop)
+
+        kind = _TYPE_NAMES.get(get(UIA.UIA_ControlTypePropertyId), "Custom")
+        if kind == "Edit":
+            return self._read(ref, number, hwnd, in_popup=in_popup)
+        rect = _visible_rect(ref)
+        if rect is None or not get(UIA.UIA_IsEnabledPropertyId):
+            return None
+        return Element(
+            id=number,
+            type=kind,
+            name=str(get(UIA.UIA_NamePropertyId) or get(UIA.UIA_HelpTextPropertyId) or ""),
+            rect=rect,
+            hwnd=hwnd,
+            focused=bool(get(UIA.UIA_HasKeyboardFocusPropertyId)),
+            in_popup=in_popup,
+        )
+
+    def _completed(self, element: Element, ref: Any) -> Element:
+        """Return a control from :meth:`_outline` with everything that :meth:`_read` tells about it."""
+        if element.type == "Edit":
+            return element
+        whole = self._read(ref, element.id, element.hwnd, in_popup=element.in_popup)
+        # Both come from the same cached copy, so a control that had an outline can be read.
+        assert whole is not None  # noqa: S101 - see above
+        return dataclasses.replace(whole, offscreen=element.offscreen)
+
     def _read(self, ref: Any, number: int, hwnd: int, *, in_popup: bool = False) -> Element | None:
         """Turn a cached UI Automation element into an :class:`Element`; ``None`` if it has no visible area."""
 
         def get(prop: int) -> Any:
             return ref.GetCachedPropertyValue(prop)
 
-        left, top, width, height = get(UIA.UIA_BoundingRectanglePropertyId) or (0, 0, 0, 0)
-        if width < 1 or height < 1 or not get(UIA.UIA_IsEnabledPropertyId):
+        rect = _visible_rect(ref)
+        if rect is None or not get(UIA.UIA_IsEnabledPropertyId):
             return None
-        rect = Rect(int(left), int(top), int(left + width), int(top + height))
         kind = _TYPE_NAMES.get(get(UIA.UIA_ControlTypePropertyId), "Custom")
         patterns = frozenset(name for name, flag in _PATTERN_FLAGS.items() if get(flag))
         name = str(get(UIA.UIA_NamePropertyId) or get(UIA.UIA_HelpTextPropertyId) or "")
@@ -416,7 +457,7 @@ class Uia:
             kind, name = "Text", f"{name}: {value}" if value and value != name else name
         extra_patterns = ({"ReadOnly"} if read_only else set()) | ({"RangeReadOnly"} if range_read_only else set())
         parent_identity: tuple[int, ...] = ()
-        if kind == "Edit" and not password:
+        if self.read_parents and kind == "Edit" and not password:
             # One bounded control-view parent lookup in this worker: a provider that cannot give a stable parent
             # leaves the field ineligible for batching instead of getting a fabricated identity (round 3, R16).
             try:
@@ -924,6 +965,14 @@ def _frame_of(hwnd: int) -> Rect:
     rect = wt.RECT()
     win32.user32.GetWindowRect(hwnd, ctypes.byref(rect))
     return Rect(rect.left, rect.top, rect.right, rect.bottom)
+
+
+def _visible_rect(ref: Any) -> Rect | None:
+    """Return where a cached element is on the desktop, or ``None`` if it has no visible area."""
+    left, top, width, height = ref.GetCachedPropertyValue(UIA.UIA_BoundingRectanglePropertyId) or (0, 0, 0, 0)
+    if width < 1 or height < 1:
+        return None
+    return Rect(int(left), int(top), int(left + width), int(top + height))
 
 
 def _is_corner_menu(element: Element, frame: Rect) -> bool:

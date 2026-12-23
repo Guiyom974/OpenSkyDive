@@ -231,6 +231,8 @@ class Microphone:
         self._length = 0
         self._recording = False
         self._overflowed = False
+        # When the talk key came up; ``None`` while it is held, or when nobody said.
+        self._released_at: float | None = None
         self._on_block: Callable[[Samples], None] | None = None
         self._frame_tail: Samples = np.zeros(0, np.float32)
         # Loudness of the latest block, 0 to 1, for the meter in the bar.
@@ -330,6 +332,7 @@ class Microphone:
         with self._lock:
             self._blocks, self._length = [], 0
             self._overflowed = False  # every utterance starts with a fresh buffer (round 3, R14)
+            self._released_at = None
             self._recording = True
             if on_block is not None:
                 self._on_block = on_block
@@ -362,11 +365,24 @@ class Microphone:
                 self.close()
             self.level = 0.0
 
+    def release(self) -> None:
+        """Note that the talk key came up: the tail that :meth:`stop` still records counts from now."""
+        with self._lock:
+            self._released_at = time.perf_counter()
+
     def stop(self) -> Samples:
-        """End the recording and return it as 16 kHz mono."""
-        time.sleep(TAIL_S)
+        """End the recording and return it as 16 kHz mono.
+
+        The recording goes on for a short tail, because people let go of the key while still speaking. Whatever the
+        caller did since :meth:`release`, such as a first recognition, was recorded too and counts towards it.
+        """
+        with self._lock:
+            released_at = self._released_at
+        passed = 0.0 if released_at is None else time.perf_counter() - released_at
+        time.sleep(max(0.0, TAIL_S - passed))
         with self._lock:
             self._recording = False
+            self._released_at = None
             blocks, self._blocks, self._length = self._blocks, [], 0
             should_stop = self._on_block is None
         if should_stop and self._stream is not None:

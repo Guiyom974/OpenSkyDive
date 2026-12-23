@@ -227,11 +227,21 @@ class Mouth:
         self._voice, self._speed = voice, speed
         self._voice_lock = threading.Lock()
         self._speaker = Loudspeaker()
+        self.on_speaking: Callable[[bool], None] | None = None
+        self._begin()
+
+    def _begin(self) -> None:
+        """Start the two workers: one makes sentences, the other plays them.
+
+        The next sentence is made while the current one plays, so that there is no silence between them. At most
+        two are made ahead (one waits, one is held back), because a hush throws that work away.
+        """
         self._queue: queue.SimpleQueue[tuple[int, str] | None] = queue.SimpleQueue()
+        self._made: queue.Queue[tuple[int, tuple[Samples, int] | None] | None] = queue.Queue(maxsize=1)
         self._turn = 0
         self._idle = threading.Event()
         self._idle.set()
-        self.on_speaking: Callable[[bool], None] | None = None
+        threading.Thread(target=self._make_ahead, name="mouth-maker", daemon=True).start()
         threading.Thread(target=self._work, name="mouth", daemon=True).start()
 
     @property
@@ -293,21 +303,37 @@ class Mouth:
         self.hush()
         self._queue.put(None)
 
-    def _work(self) -> None:
+    def _make_ahead(self) -> None:
+        """Turn queued sentences into sound; ``None`` instead of sound marks the end of what one turn says."""
         while (item := self._queue.get()) is not None:
             turn, sentence = item
             if turn != self._turn:
                 continue
             if not sentence:
+                self._made.put((turn, None))
+                continue
+            try:
+                self._made.put((turn, self.make(sentence)))
+            except (AudioError, RuntimeError, ValueError) as exc:
+                # Everything spoken is also shown as a caption, so silence loses nothing.
+                log.warning("cannot speak: %s", type(exc).__name__)
+        self._made.put(None)
+
+    def _work(self) -> None:
+        """Play what was made, in order, and say when a turn is over."""
+        while (made := self._made.get()) is not None:
+            turn, sound = made
+            if turn != self._turn:
+                continue
+            if sound is None:
                 self._idle.set()
                 if self.on_speaking:
                     self.on_speaking(False)
                 continue
+            samples, rate = sound
             try:
-                samples, rate = self.make(sentence)
                 self._speaker.play(samples, rate, lambda turn=turn: turn == self._turn)  # type: ignore[misc]
             except (AudioError, RuntimeError, ValueError) as exc:
-                # Everything spoken is also shown as a caption, so silence loses nothing.
                 log.warning("cannot speak: %s", type(exc).__name__)
 
 
@@ -440,14 +466,17 @@ class LiveTranscriber:
         self._words = text.split() if text else []
         self._last_run = self._clock()
 
+    def due(self, length: int) -> bool:
+        """Return whether :meth:`step` would run on ``length`` samples now, so a caller need not join them before."""
+        if length < int(RATE * MIN_SECONDS):
+            return False
+        return not self._last_run or self._clock() - self._last_run >= self._step_s
+
     def step(self, recording: Samples, *, force: bool = False) -> str | None:
         """Return an updated hypothesis if ``step_s`` elapsed (or ``force`` is true) and enough audio exists."""
-        if len(recording) < int(RATE * MIN_SECONDS):
+        if len(recording) < int(RATE * MIN_SECONDS) or not (force or self.due(len(recording))):
             return None
-        now = self._clock()
-        if not force and self._last_run and now - self._last_run < self._step_s:
-            return None
-        self._last_run = now
+        self._last_run = self._clock()
         win_samples = int(self._window_s * RATE)
         if len(recording) <= win_samples:
             text = self._recognise(recording).strip()
@@ -501,6 +530,11 @@ class EarlyEndpoint:
     def overflowed(self) -> bool:
         """Return whether this utterance exceeded its complete capture budget."""
         return self._overflowed
+
+    @property
+    def length(self) -> int:
+        """Return how many samples :meth:`audio` would return."""
+        return self._length
 
     def reset(self) -> None:
         """Invalidate all candidates and discard buffered audio."""
@@ -1006,7 +1040,8 @@ class HandsFreeListener:
             if early_text is not None:
                 self._pending_early = (gen, early_text)
             return notify_listening, None, None
-        if self._live_words and self._endpoint.speaking and self._on_partial:
+        # Frames come 31 times a second and live words run 2.5 times: joining all audio so far waits until it is needed.
+        if self._live_words and self._endpoint.speaking and self._on_partial and self._live.due(self._endpoint.length):
             buf = self._endpoint.audio()
             gen = self._reset_gen
             self._lock.release()

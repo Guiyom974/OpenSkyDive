@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 
 import pytest
 
-from openskydive.geometry import Layout, Monitor, Rect
-from openskydive.state import Element, Snapshot, Window
+from openskydive import paths
+
+
+def _use_own_data_folder() -> tempfile.TemporaryDirectory[str]:
+    """Point every path below the app's data folder at a temporary one, and return that folder's owner.
+
+    A session made with default settings writes to the log, deletes logs that it finds too old, and reads the owner's
+    notes. Tests must do none of that to the real folder. The other modules copy these paths when they are imported,
+    so this runs before any of them.
+    """
+    folder = tempfile.TemporaryDirectory(prefix="openskydive-tests-", ignore_cleanup_errors=True)
+    real = paths.DATA_DIR
+    for name, value in list(vars(paths).items()):
+        if isinstance(value, Path) and value.is_relative_to(real):
+            setattr(paths, name, Path(folder.name) / value.relative_to(real))
+    return folder
+
+
+# Kept for as long as the tests run; the folder is deleted with it.
+_DATA_FOLDER = _use_own_data_folder()
+
+from openskydive.geometry import Layout, Monitor, Rect  # noqa: E402 - after the paths are redirected
+from openskydive.state import Element, Snapshot, Window  # noqa: E402 - as above
 
 FONTS = Path("C:/Windows/Fonts")
 

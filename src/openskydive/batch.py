@@ -4,7 +4,8 @@ The evidence lives on the snapshot: eligibility needs a complete value, a stable
 parent identity from the control view, and the window must be an explicitly qualified local form. Binding captures
 every member before the first effect, and rebinding refuses a batch whose field changed, moved to a popup or lost its
 identity. The product configuration keeps the planning limit at one and the form list empty, so no batch activates
-until both are deliberately raised.
+until both are deliberately raised. The parent identity is read only while ``Uia.read_parents`` is on, because it costs
+a question to the other app for every text field: whoever wires batching in switches that on, too.
 """
 
 from __future__ import annotations

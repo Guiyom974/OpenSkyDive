@@ -217,21 +217,6 @@ def action_schema(choices: Choices, *, thought: bool = True, exclude: Collection
 
     Tools that need an element, window or screen are left out when there is none, so the model cannot invent one.
     """
-    options = []
-    for name, tool in TOOLS.items():
-        if name in exclude:
-            continue
-        properties: dict[str, Any] = {"tool": {"const": name}}
-        usable = True
-        for arg, spec in tool.args.items():
-            if source := spec.get("from"):
-                allowed = choices.of(source)
-                usable = usable and bool(allowed)
-                properties[arg] = {"enum": allowed}
-            else:
-                properties[arg] = spec
-        if usable:
-            options.append(_object(properties, required=[arg for arg in properties if arg not in tool.optional]))
     body: dict[str, Any] = {"action": {"anyOf": _usable_actions(choices, exclude)}}
     if thought:
         body = {"thought": {"type": "string", "maxLength": MAX_THOUGHT}, **body}

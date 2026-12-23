@@ -121,6 +121,9 @@ QUESTION_POLL_S = 0.05
 SECRET_WAIT_S = 300.0
 # How long an answer may take before it counts as a new request.
 FOLLOW_UP_S = 90.0
+# Ten seconds of 32 ms microphone frames. The worker that takes them also runs recognition, which can keep it busy
+# for a second or two; a shorter queue would lose words then.
+AUDIO_QUEUE_FRAMES = 312
 ERROR_ALREADY_EXISTS = 183
 _OWN_PIDS = frozenset({os.getpid()})
 # How long switching the agent pipe off may wait for each of its threads (CR11).
@@ -466,7 +469,7 @@ class App:
         self._pending_listen_window = False
         # A bounded queue: when the worker falls behind, frames are dropped and logged instead of piling up
         # (round 3, R14). None is the worker's shutdown sentinel.
-        self._audio_queue: queue.SimpleQueue[Samples | None] = queue.SimpleQueue()
+        self._audio_queue: queue.Queue[Samples | None] = queue.Queue(maxsize=AUDIO_QUEUE_FRAMES)
         self._audio_drops: int = 0
         self._audio_drop_log: float = 0.0
         self._audio_control: AudioController | None = None
@@ -1810,6 +1813,8 @@ class App:
         if was_recording:
             self._audio_controller().talking(False)
         if was_recording:
+            if self._microphone is not None and hasattr(self._microphone, "release"):
+                self._microphone.release()
             early_audio = (
                 self._microphone.snapshot()
                 if held >= TAP_S and self._microphone is not None and hasattr(self._microphone, "snapshot")

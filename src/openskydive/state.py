@@ -23,6 +23,10 @@ _SECRET_FIELD_NAME = re.compile(
 )
 
 
+# Every form needs an angle bracket, which is what clean() looks for first.
+_CHAT_MARKER = re.compile(r"<\s*\|+|\|+\s*>|</?\s*(?:s|think|tool_call|im_start|im_end)\s*>", re.IGNORECASE)
+
+
 def secret_name(name: str) -> bool:
     """Return whether an editable field's name marks it as holding a secret in English or French."""
     return bool(_SECRET_FIELD_NAME.search(name))
@@ -41,9 +45,14 @@ def clean(text: str, limit: int = MAX_NAME) -> str:
     Removes control, zero-width and direction-changing characters, breaks chat-template markers such as ``<|im_end|>``,
     folds whitespace, replaces double quotes (which delimit names in prompts) and shortens the result.
     """
-    text = "".join(" " if c in "\r\n\t" else c for c in text if c in "\r\n\t" or unicodedata.category(c)[0] != "C")
-    text = re.sub(r"<\s*\|+|\|+\s*>|</?\s*(?:s|think|tool_call|im_start|im_end)\s*>", " ", text, flags=re.IGNORECASE)
-    text = re.sub(r"\s+", " ", text).strip().replace('"', "'")
+    # This runs for every name on the screen at every step, so the common case takes only fast built-in calls: Python
+    # calls a character printable unless its category is "C..." (removed here) or a separator other than the space.
+    if not text.isprintable():
+        odd = {c for c in set(text) if not c.isprintable()}
+        text = text.translate({ord(c): " " if c in "\r\n\t" else "" for c in odd if unicodedata.category(c)[0] == "C"})
+    if "<" in text or ">" in text:
+        text = _CHAT_MARKER.sub(" ", text)
+    text = " ".join(text.split()).replace('"', "'")
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 

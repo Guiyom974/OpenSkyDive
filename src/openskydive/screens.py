@@ -10,7 +10,7 @@ from collections.abc import Sequence
 
 import mss
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image, ImageChops, ImageDraw
 
 from openskydive import win32
 from openskydive.geometry import Layout, Monitor, Point, Rect, View
@@ -206,24 +206,51 @@ def drawn_share(before: Image.Image, after: Image.Image, strokes: Sequence[Seque
     A change alone proves little: a stray mark is one, too. So every planned line is followed, and points count only
     where something changed next to them. Where a line runs over older ink, nothing has to change.
     """
-    old, new = np.asarray(before.convert("RGB")).astype(np.int16), np.asarray(after.convert("RGB")).astype(np.int16)
-    changed = np.abs(new - old).max(axis=2) > 40
-    colours, counts = np.unique(old[::7, ::7].reshape(-1, 3), axis=0, return_counts=True)
-    inked = np.abs(old - colours[counts.argmax()]).max(axis=2) > 40
-    reach = ImageFilter.MaxFilter(9)
-    near = np.asarray(Image.fromarray((changed * 255).astype(np.uint8)).filter(reach)) > 0
-    occupied = np.asarray(Image.fromarray((inked * 255).astype(np.uint8)).filter(reach)) > 0
-    hits = total = 0
+    old, new = np.asarray(before.convert("RGB")), np.asarray(after.convert("RGB"))
+    # One number per colour: finding the most common one that way is many times faster than comparing rows of three.
+    sample = old[::7, ::7].reshape(-1, 3).astype(np.uint32)
+    colours, counts = np.unique(sample[:, 0] << 16 | sample[:, 1] << 8 | sample[:, 2], return_counts=True)
+    common = int(colours[counts.argmax()])
+    paper = np.array([common >> 16, common >> 8 & 255, common & 255], dtype=np.uint8)
+    xs: list[int] = []
+    ys: list[int] = []
     for stroke in strokes:
         for start, end in zip(stroke, stroke[1:], strict=False):
             parts = max(1, max(abs(end.x - start.x), abs(end.y - start.y)) // 6)
             for index in range(parts):
                 x = start.x + (end.x - start.x) * index // parts - region.left
                 y = start.y + (end.y - start.y) * index // parts - region.top
-                if 0 <= x < region.width and 0 <= y < region.height and (near[y, x] or not occupied[y, x]):
-                    total += 1
-                    hits += bool(near[y, x])
-    return hits / total if total else 0.0
+                if 0 <= x < region.width and 0 <= y < region.height:
+                    xs.append(x)
+                    ys.append(y)
+    if not xs:
+        return 0.0
+    columns, rows = np.array(xs), np.array(ys)
+    near = _any_around(_differs(new, old), columns, rows)
+    occupied = _any_around(_differs(old, paper), columns, rows)
+    total = int(np.count_nonzero(near | ~occupied))
+    return int(np.count_nonzero(near)) / total if total else 0.0
+
+
+def _differs(pixels: np.ndarray, other: np.ndarray) -> np.ndarray:
+    """Return where any colour channel of 8-bit ``pixels`` is more than 40 away from ``other``."""
+    # The larger minus the smaller stays within 8 bits, so nothing has to be widened first.
+    apart = np.maximum(pixels, other) - np.minimum(pixels, other) > 40
+    return np.asarray(apart[:, :, 0] | apart[:, :, 1] | apart[:, :, 2])
+
+
+def _any_around(flags: np.ndarray, columns: np.ndarray, rows: np.ndarray, reach: int = 4) -> np.ndarray:
+    """Return for each point whether ``flags`` is set within ``reach`` pixels of it, in any direction.
+
+    Running totals answer that with four lookups per point, instead of a filter over the whole picture.
+    """
+    height, width = flags.shape
+    totals = np.zeros((height + 1, width + 1), dtype=np.int32)
+    np.cumsum(np.cumsum(flags, axis=0, dtype=np.int32), axis=1, out=totals[1:, 1:])
+    top, bottom = np.maximum(rows - reach, 0), np.minimum(rows + reach + 1, height)
+    left, right = np.maximum(columns - reach, 0), np.minimum(columns + reach + 1, width)
+    inside = totals[bottom, right] - totals[top, right] - totals[bottom, left] + totals[top, left]
+    return np.asarray(inside > 0)
 
 
 def changed_fraction(before: Image.Image, after: Image.Image) -> float:
@@ -246,12 +273,13 @@ def scroll_direction(before: Image.Image, after: Image.Image) -> str:
     """
     if before.size != after.size or before.width < 8 or before.height < 16:
         return "unknown"
-    a = np.asarray(before.convert("L"), dtype=np.float32)
-    b = np.asarray(after.convert("L"), dtype=np.float32)
-    height, width = a.shape
+    height, width = before.height, before.width
     # Evenly spaced columns, so a fixed sidebar that never scrolls does not drown the moving content.
     columns = [x for x in range(width // 12, width - width // 12, max(1, width // 10))][:9]
-    if not columns or float(a[:, columns].std()) + float(b[:, columns].std()) < 4.0:
+    # Only these columns are ever compared, so only they are kept and turned into numbers to calculate with.
+    a = np.asarray(before.convert("L"))[:, columns].astype(np.float32)
+    b = np.asarray(after.convert("L"))[:, columns].astype(np.float32)
+    if not columns or float(a.std()) + float(b.std()) < 4.0:
         return "unknown"
     stride = max(1, height // 160)
     limit = max(4, height // 2)
@@ -260,9 +288,7 @@ def scroll_direction(before: Image.Image, after: Image.Image) -> str:
         top, bottom = max(0, -shift), min(height, height - shift)
         if bottom - top < height // 4:
             return None
-        rows_a = a[top:bottom:stride][:, columns]
-        rows_b = b[top + shift : bottom + shift : stride][:, columns]
-        return float(np.mean(np.abs(rows_a - rows_b)))
+        return float(np.mean(np.abs(a[top:bottom:stride] - b[top + shift : bottom + shift : stride])))
 
     zero = cost(0)
     if zero is None:
