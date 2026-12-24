@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import ssl
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -16,7 +17,7 @@ import httpx
 
 from openskydive import __version__
 
-RELEASES_URL = "https://api.github.com/repos/openskydive/openskydive/releases/latest"
+RELEASES_URL = "https://api.github.com/repos/Guiyom974/OpenSkyDive/releases/latest"
 TIMEOUT_S = 10.0
 MAX_RESPONSE_BYTES = 256 * 1024
 _VERSION_PART = re.compile(r"\d+")
@@ -122,6 +123,9 @@ def check_for_updates(
         else:
             with (
                 httpx.Client(
+                    # Windows' own certificate store: an antivirus that looks into HTTPS is known only there.
+                    # Certificates are always checked.
+                    verify=ssl.create_default_context(),
                     timeout=timeout,
                     trust_env=True,
                     follow_redirects=False,

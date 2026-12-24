@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import ssl
 import threading
 import time
 from pathlib import Path
@@ -372,6 +373,39 @@ def test_update_check_sends_only_user_agent_and_never_downloads(monkeypatch) -> 
     same = updates.check_for_updates(transport=httpx.MockTransport(untrusted))
     assert same.newer is False
     assert same.notes_url == ""
+
+
+def test_update_check_asks_the_repository_of_this_project() -> None:
+    """An address nobody owns could be registered by somebody else, whose releases would then be shown as ours."""
+    from openskydive import updates
+
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(200, json={"tag_name": "v0.1.0"})
+
+    updates.check_for_updates(transport=httpx.MockTransport(handler))
+    assert asked == ["https://api.github.com/repos/Guiyom974/OpenSkyDive/releases/latest"]
+
+
+def test_update_check_verifies_certificates_with_the_store_of_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Antivirus programs that look into HTTPS put their certificate only there; checking is never switched off."""
+    from openskydive import updates
+
+    options: dict[str, object] = {}
+
+    def client(**given: object) -> httpx.Client:
+        options.update(given)
+        raise httpx.ConnectError("no network in tests")
+
+    monkeypatch.setattr(updates.httpx, "Client", client)
+    with pytest.raises(updates.UpdateError, match="could not reach"):
+        updates.check_for_updates()
+    context = options.get("verify")
+    assert isinstance(context, ssl.SSLContext)
+    assert context.verify_mode is ssl.CERT_REQUIRED
+    assert context.check_hostname
 
 
 def test_update_check_rejects_oversized_streams_errors_redirects_bad_json_and_invalid_tags() -> None:
