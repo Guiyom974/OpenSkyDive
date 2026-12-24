@@ -148,7 +148,7 @@ uv run python evals/bench_hot_paths.py         # local work around the models, o
 uv run python evals/live_tasks.py --repeat 2   # live: also prints how much faster the replayed tasks were
 ```
 
-Last full run, 24 December 2026: 3,186 unit tests passed, 16 were skipped and 6 failed. The 6 are in `tests/test_remote.py`: the antivirus on the test computer replaces the certificate of local HTTPS connections, which those tests check. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
+Last full run, 24 December 2026: 3,229 unit tests passed, 16 were skipped and 6 failed. The 6 are in `tests/test_remote.py`: the antivirus on the test computer replaces the certificate of local HTTPS connections, which those tests check. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
 
 ## Models and licences
 

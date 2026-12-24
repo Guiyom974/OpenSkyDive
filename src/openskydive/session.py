@@ -28,6 +28,7 @@ from openskydive import (
     agents_voice,
     apps,
     deixis,
+    direct,
     documents,
     experience,
     files,
@@ -1852,6 +1853,9 @@ class Session:
             return self._watch_action(action_wish, hands, policy, interface)
         record = self._recorder(on_step)
         hear_ms = getattr(self, "_current_hear_ms", 0.0)
+        # A phone or another agent passes its own words as ``said``; the window's text stays at this PC.
+        if goal == said and not self._request_origin and (at_once := direct.run(goal, hands, record, hear_ms)):
+            return at_once
         if goal == said and (wish := deixis.understand(goal)):
             # "Click here" and "what is this?" are about the real mouse pointer, so they skip the planner (R14).
             return self._deixis(wish, goal, hands, record, hear_ms)

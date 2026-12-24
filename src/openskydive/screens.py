@@ -6,7 +6,9 @@ import ctypes
 import ctypes.wintypes as wt
 import io
 import math
-from collections.abc import Sequence
+import os
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 
 import mss
 import numpy as np
@@ -22,6 +24,12 @@ from openskydive.win32 import shcore, user32
 PATCH = 32
 MIN_PIXELS = 1024 * PATCH * PATCH
 MAX_PIXELS = 1280 * PATCH * PATCH
+
+# Pillow and NumPy let go of the interpreter lock while they work, so plain threads use more cores. Below this many
+# source pixels the hand-over costs more than it saves.
+PARALLEL_PIXELS = 1_000_000
+_PARTS = max(1, min(8, (os.cpu_count() or 1) // 2))
+_POOL = ThreadPoolExecutor(_PARTS, thread_name_prefix="pictures")
 
 
 def read_layout() -> Layout:
@@ -77,8 +85,53 @@ def fit(image: Image.Image, region: Rect) -> tuple[Image.Image, View]:
         max(1, whole(image.height * factor / PATCH)) * PATCH,
     )
     if size != image.size:
-        image = image.resize(size, Image.Resampling.LANCZOS)
+        image = resized(image, size)
     return image, View(region, image.width, image.height)
+
+
+def resized(image: Image.Image, size: tuple[int, int]) -> Image.Image:
+    """Return ``image.resize(size, LANCZOS)``, byte for byte the same, computed on several cores.
+
+    A resize is two passes, one per axis. The width pass treats every row on its own and the height pass every column,
+    so each pass may be cut into bands across the other axis without any filter reaching over a cut. Pillow does the
+    height pass first when the height shrinks by more than twice as many pixels as the width does (``Resample.c``);
+    the same order is needed, because each pass rounds. ``tests/test_parallel_pictures.py`` compares with Pillow, so
+    that a new Pillow with another rule is noticed.
+    """
+    width, height = image.size
+    if _PARTS < 2 or width * height < PARALLEL_PIXELS or image.mode not in ("RGB", "L"):
+        return image.resize(size, Image.Resampling.LANCZOS)
+    shrunk_height, shrunk_width = height - size[1], width - size[0]
+    for axis in (1, 0) if shrunk_height > 0 and shrunk_height > shrunk_width * 2 else (0, 1):
+        if image.size[axis] != size[axis]:
+            image = _one_pass(image, axis, size[axis])
+    return image
+
+
+def _one_pass(image: Image.Image, axis: int, length: int) -> Image.Image:
+    """Resize ``image`` along one axis (0 = width) in bands that run along that axis."""
+    across = image.size[1 - axis]
+    step = -(-across // _PARTS)
+    starts = range(0, across, step)
+
+    def band(start: int) -> Image.Image:
+        stop = min(across, start + step)
+        box = (0, start, image.width, stop) if axis == 0 else (start, 0, stop, image.height)
+        shape = (length, stop - start) if axis == 0 else (stop - start, length)
+        return image.crop(box).resize(shape, Image.Resampling.LANCZOS)
+
+    whole = Image.new(image.mode, (length, across) if axis == 0 else (across, length))
+    for start, part in zip(starts, _POOL.map(band, starts), strict=True):
+        whole.paste(part, (0, start) if axis == 0 else (start, 0))
+    return whole
+
+
+def _both[T](work: Callable[[Image.Image], T], first: Image.Image, second: Image.Image) -> tuple[T, T]:
+    """Return ``work`` of two pictures, done side by side when they are large."""
+    if _PARTS < 2 or first.width * first.height < PARALLEL_PIXELS:
+        return work(first), work(second)
+    other = _POOL.submit(work, second)
+    return work(first), other.result()
 
 
 def to_jpeg(image: Image.Image, quality: int = 90) -> bytes:
@@ -258,7 +311,7 @@ def changed_fraction(before: Image.Image, after: Image.Image) -> float:
     if before.size != after.size:
         return 1.0
     small = (max(1, before.width // 4), max(1, before.height // 4))
-    difference = ImageChops.difference(before.convert("L").resize(small), after.convert("L").resize(small))
+    difference = ImageChops.difference(*_both(lambda picture: picture.convert("L").resize(small), before, after))
     histogram = difference.histogram()
     return sum(histogram[16:]) / (small[0] * small[1])
 
@@ -277,8 +330,7 @@ def scroll_direction(before: Image.Image, after: Image.Image) -> str:
     # Evenly spaced columns, so a fixed sidebar that never scrolls does not drown the moving content.
     columns = [x for x in range(width // 12, width - width // 12, max(1, width // 10))][:9]
     # Only these columns are ever compared, so only they are kept and turned into numbers to calculate with.
-    a = np.asarray(before.convert("L"))[:, columns].astype(np.float32)
-    b = np.asarray(after.convert("L"))[:, columns].astype(np.float32)
+    a, b = _both(lambda picture: np.asarray(picture.convert("L"))[:, columns].astype(np.float32), before, after)
     if not columns or float(a.std()) + float(b.std()) < 4.0:
         return "unknown"
     stride = max(1, height // 160)

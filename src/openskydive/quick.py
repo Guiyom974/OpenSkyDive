@@ -21,6 +21,38 @@ from openskydive.recent import Recent
 from openskydive.state import ACTIONABLE, Element, Snapshot, word_list
 from openskydive.tools import Call
 
+# Fixed addresses of Windows' own Settings app. Nothing the user says becomes part of an address.
+SETTINGS_PAGES = {
+    "accessibility": "ms-settings:easeofaccess",
+    "apps": "ms-settings:appsfeatures",
+    "battery": "ms-settings:powersleep",
+    "bluetooth": "ms-settings:bluetooth",
+    "camera": "ms-settings:privacy-webcam",
+    "date and time": "ms-settings:dateandtime",
+    "default apps": "ms-settings:defaultapps",
+    "display": "ms-settings:display",
+    "language": "ms-settings:regionlanguage",
+    "microphone": "ms-settings:privacy-microphone",
+    "mouse": "ms-settings:mousetouchpad",
+    "network": "ms-settings:network-status",
+    "night light": "ms-settings:nightlight",
+    "notification": "ms-settings:notifications",
+    "notifications": "ms-settings:notifications",
+    "personalization": "ms-settings:personalization",
+    "power": "ms-settings:powersleep",
+    "printer": "ms-settings:printers",
+    "printers": "ms-settings:printers",
+    "sound": "ms-settings:sound",
+    "startup apps": "ms-settings:startupapps",
+    "storage": "ms-settings:storagesense",
+    "update": "ms-settings:windowsupdate",
+    "vpn": "ms-settings:network-vpn",
+    "wi-fi": "ms-settings:network-wifi",
+    "wifi": "ms-settings:network-wifi",
+    "windows update": "ms-settings:windowsupdate",
+}
+
+_SETTINGS = re.compile(r"(?:open|show|go to)(?: me)?(?: the)?(?: windows(?= (?!update)))? (.+?) settings(?: page)?")
 _POLITE = re.compile(
     r"^(?:(?:please|now|ok|okay|hey|can you|could you|would you)\s+)+|\s+(?:please|now|for me|a bit|a little)$"
 )
@@ -118,6 +150,8 @@ def quick_call(
             return _explain("The numbers are gone.")
     if site := _web_site(request, is_app):
         return site
+    if page := settings_command(text):
+        return Quick(Call("open_app", {"name": f"{page} settings"}), f"The {page} settings are open.")
     if opening := re.fullmatch(r"(?:open|start|launch) (?:the )?(.+?)(?: app)?", text):
         name = opening[1]
         # An app that is already open should come to the front instead of starting twice; the planner knows the windows.
@@ -125,6 +159,12 @@ def quick_call(
         if is_app(name) and not running:
             return Quick(Call("open_app", {"name": name}), f"{name[0].upper()}{name[1:]} is open.")
     return None
+
+
+def settings_command(text: str) -> str | None:
+    """Return the Settings page that the plain, lower-case command ``text`` asks for, or ``None``."""
+    found = _SETTINGS.fullmatch(text)
+    return found[1] if found and found[1] in SETTINGS_PAGES else None
 
 
 def _plain(text: str) -> str:

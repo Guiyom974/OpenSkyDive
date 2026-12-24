@@ -55,6 +55,7 @@ from openskydive.pages import (
     wants_sign_in,
 )
 from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict, is_secret_field
+from openskydive.quick import SETTINGS_PAGES
 from openskydive.recent import Recent, worth_a_number
 from openskydive.scope import Scope
 from openskydive.sketch import Figure, arrange, find_drawing, free_area, is_house_part, unknown_things
@@ -2067,6 +2068,14 @@ class Desktop:
 
     def _do_open_app(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         wanted = call.args["name"]
+        page = wanted.casefold().removesuffix(" settings")
+        if page != wanted.casefold() and (address := SETTINGS_PAGES.get(page)):
+            if stop := self._approve(self._policy.open_app(wanted, address)):
+                return stop
+            if not self._background:
+                self._wait_for_user()
+            # A fixed address from our own table, so nothing from the request reaches the shell.
+            return self._start(lambda: os.startfile(address), "Settings")  # noqa: S606
         app = apps.match(wanted, self._installed)
         if app is None:
             return failed(f'no installed app matches "{clean(wanted)}"')

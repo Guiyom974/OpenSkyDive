@@ -19,6 +19,17 @@ Task benchmark (`evals/live_tasks.py --set new`): 18 short tasks in everyday Win
 
 Expect something closer to the first row on tasks of your own.
 
+On 24 December 2026 the picture work was spread over several processor cores with identical output. Old and new code taking turns in one process, random-noise pictures, 24-thread laptop, no model running:
+
+| Local work | Before | After |
+| --- | --- | --- |
+| Preparing a 2560x1600 screen for the model | 116.5 ms | 54.3 ms |
+| Preparing a 4K screen for the model | 187.5 ms | 66.8 ms |
+| Measuring what changed (2560x1600) | 40.0 ms | 21.4 ms |
+| Checking which way a page scrolled (2560x1600) | 47.9 ms | 38.5 ms |
+
+The laptop's speed varies about twofold between runs, so only figures measured side by side compare. A step also waits for the model, which these numbers leave out.
+
 ## Known limits
 
 - **It can say "done" when the result is wrong.** For a drawing it checks that the planned lines are on the sheet, not that the picture looks right. Look at the result.

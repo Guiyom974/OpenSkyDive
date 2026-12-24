@@ -55,6 +55,11 @@ Everything you can say, press and click, in full. New here? Start with the [READ
 - **Apps without UI Automation (local OCR)**: In Electron apps without accessibility, canvas tools, games and remote desktop windows (fewer than 6 named UI Automation controls, or on demand via `look`), OpenSkyDive reads visible text locally via offline `Windows.Media.Ocr` (cached per window until a 64x36 thumbnail changes), lists words as `Text "Export" [o12]`, clicks their box centre (with accent/case folding and edit distance 1 for 5+ letter OCR misreads), judges OCR clicks strictly by their words (risky words like "Delete" ask; unknown words ask, strictly in browsers/mail/chat), never types after clicking an OCR label matching "password", "mot de passe" or "PIN", and never captures blocked windows. `openskydive doctor` lists installed Windows OCR language packs.
 - **Calmer waiting and stronger stops**: `wait` ends as soon as the screen has held still for 0.5 s (a video that keeps moving runs to the asked time); scrolling says whether the content moved the way you asked or the other way (probably the end); the task stops when it has gone in circles for 8 steps on an unchanged screen; resting the mouse in a screen corner for 0.35 s stops the current task. A spoken yes never approves while hands-free, a strict yes waits `send_grace_s` (3 s by default) before sending so Esc twice can still cancel, and a blocked executable is refused whatever its window title says.
 
+- **Settings pages**: "open Bluetooth settings" (also display, sound, Wi-Fi, network, Windows Update, printers, apps and others) opens that page of Windows Settings without waiting for a model.
+- **Read aloud**: "read this page" or "read the window to me" reads the text of the window in front, up to about a minute and a half. Blocked windows are refused. Only for you at the PC, not the phone or another agent.
+- **Dictate**: click into a text field and say "dictate: see you at five". The words are added as heard, without a model, and nothing is sent or submitted. Only for you at the PC.
+- **Keys in the settings file**: `openskydive doctor` says if `config.toml` holds something that looks like a key.
+
 ## Drawing
 
 - **Pictures**: Draw things and whole scenes in colour in MS Paint (`sketch`), such as "a lighthouse by the sea with two sailboats".

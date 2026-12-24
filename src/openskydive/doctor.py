@@ -34,7 +34,8 @@ from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
 from openskydive.lineup import brain_reserve, memory_mib, plan_lineup
 from openskydive.loopback import brain_base_url, local_client
 from openskydive.mcp_server import NOT_RUNNING, ask_app
-from openskydive.paths import EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
+from openskydive.paths import CONFIG_PATH, EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
+from openskydive.redact import holds_key
 from openskydive.skills import find_skills
 from openskydive.voice import live_words_enabled
 
@@ -383,6 +384,26 @@ def check_bridge(
         yield Finding("ok", "Browser bridge", f"{label} {version}; asks before it starts its own profile")
 
 
+def check_config_keys(path: Path = CONFIG_PATH) -> Iterator[Finding]:
+    """Report a key or token written into ``config.toml``, which is easily copied or shown; never print it."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (OSError, UnicodeDecodeError):
+        yield Finding("note", "Keys", "config.toml could not be read")
+        return
+    if holds_key(text):
+        yield Finding(
+            "problem",
+            "Keys",
+            "config.toml holds something that looks like a key or a token",
+            fix="Move the key to .poe.env in your user folder or an environment variable, then delete it",
+        )
+    else:
+        yield Finding("ok", "Keys", "no key or token in config.toml")
+
+
 def check_settings(config: Config, marker: Path = SETUP_DONE_PATH) -> Iterator[Finding]:
     """Report active theme, bar size, talk key, speech speed, and first-run setup status (CR19)."""
     setup_state = "done" if marker.exists() else "pending (runs on next start)"
@@ -597,6 +618,7 @@ def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | N
         lambda: check_audio(config),
         lambda: check_voice(config),
         lambda: check_settings(config),
+        check_config_keys,
         lambda: check_background(config),
         lambda: check_experience(config),
         check_screens,
