@@ -121,6 +121,8 @@ QUESTION_POLL_S = 0.05
 SECRET_WAIT_S = 300.0
 # How long an answer may take before it counts as a new request.
 FOLLOW_UP_S = 90.0
+# A question that comes with a list or a preview takes time to read before it can be answered.
+FOLLOW_UP_LIST_S = 300.0
 # Ten seconds of 32 ms microphone frames. The worker that takes them also runs recognition, which can keep it busy
 # for a second or two; a shorter queue would lose words then.
 AUDIO_QUEUE_FRAMES = 312
@@ -409,6 +411,8 @@ class OpenQuestion(NamedTuple):
     question: str
     # ``time.monotonic()`` when it was asked.
     asked: float
+    # How many seconds the next words still count as the answer.
+    lasts: float = FOLLOW_UP_S
 
 
 class App:
@@ -444,6 +448,7 @@ class App:
         self.session.bar_rect = self._bar_rect
         self.session.on_news = lambda text: self._relay.soon.emit(lambda: self._news(text))
         self.session.on_due = self._due
+        self.session.on_later = self._later
         self.session.on_agent_result = lambda answer: self._relay.soon.emit(lambda: self._open_agent_result(answer))
         self._remote: RemoteService | None = None
         # The newest request given to the task worker; what an older one still reports is not shown (round 3, R04).
@@ -2138,7 +2143,7 @@ class App:
         elif self.session.is_mode_command(text):
             # "Go ahead", "no", "preview mode" or "only work in Excel" stand on their own (CR12).
             self._open_question = None
-        elif self._open_question and time.monotonic() - self._open_question.asked < FOLLOW_UP_S:
+        elif self._open_question and time.monotonic() - self._open_question.asked < self._open_question.lasts:
             before = self._open_question.request
             goal = f'{before.goal}. (You asked: "{self._open_question.question}" The user answered: "{text}")'
             said = f"{before.said} {text}".strip()
@@ -2354,9 +2359,11 @@ class App:
                 )
             )
         elif result.end == "ask":
-            self._open_question = OpenQuestion(self._earlier, result.message, time.monotonic())
+            lasts = FOLLOW_UP_LIST_S if result.detail else FOLLOW_UP_S
+            self._open_question = OpenQuestion(self._earlier, result.message, time.monotonic(), lasts)
             hint = f"Hold {self._active_talk_key().title()} to answer, or tap it to type."
-            self._show(Display("ready", text, hint), hide_after=30)
+            detail = f"{result.detail}\n\n{hint}" if result.detail else hint
+            self._show(Display("ready", text, detail), hide_after=lasts if result.detail else 30)
         else:
             mode: Mode = "done" if result.end == "done" else "failed"
             reading_time = 4 + len(text) / 14 + len(result.detail) / 20
@@ -2502,15 +2509,27 @@ class App:
             self.session.on_news(f'"{due.schedule.name}" is due: {due.reason}.')
             return True
 
+        question = Question(
+            f'Run "{due.schedule.name}" now?', f"it is scheduled {due.schedule.when.text()}, and {due.reason}", True
+        )
+        self._offer(question, due.schedule.request)
+        return True
+
+    def _later(self, question: str, request: str) -> bool:
+        """Called from a job's watcher: ask whether to go on with ``request``. Never while a task is open."""
+        if self._running or self._pending is not None or self._agent_working():
+            return False
+        self._offer(Question(question, "you asked me to watch for this", True), request)
+        return True
+
+    def _offer(self, question: Question, request: str) -> None:
+        """Ask from a thread of its own, and start ``request`` after a physical yes."""
+
         def ask() -> None:
-            question = Question(
-                f'Run "{due.schedule.name}" now?', f"it is scheduled {due.schedule.when.text()}, and {due.reason}", True
-            )
             if self._agreed(question):
-                self._relay.soon.emit(lambda: self._start_scheduled(due.schedule.request))
+                self._relay.soon.emit(lambda: self._start_scheduled(request))
 
         threading.Thread(target=ask, name="scheduled", daemon=True).start()
-        return True
 
     def _start_scheduled(self, request: str) -> None:
         """Start an approved schedule as a request of its own, never as a correction of another task.

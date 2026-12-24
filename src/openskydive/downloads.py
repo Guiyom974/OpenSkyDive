@@ -52,6 +52,11 @@ def downloads_folder() -> Path:
     return _known_folder("374DE290-123F-4565-9164-39C4925E467B") or Path.home() / "Downloads"
 
 
+def pictures_folder() -> Path:
+    """Return the user's Pictures folder."""
+    return _known_folder("33E28130-4E1E-4676-835A-98395C3BC3BB") or Path.home() / "Pictures"
+
+
 def default_roots() -> list[Path]:
     """Return Documents, Downloads and Desktop."""
     documents = _known_folder("FDD39AD0-238F-46AF-ADB4-6C85480369C7") or Path.home() / "Documents"

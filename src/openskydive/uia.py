@@ -62,6 +62,8 @@ _AREA_ROLES = frozenset("navigation banner contentinfo search complementary head
 # Read for information even though nobody clicks them.
 _READABLE = frozenset({"Text", "Image", "HeaderItem"})
 _LISTED = ACTIONABLE | _READABLE
+# What a job may look for by name: controls, and the rows and entries that pages build from plain parts.
+_NAMED_PARTS = ACTIONABLE | {"Custom", "Group"}
 # A one-line field is about 30 px high at 100% scaling; anything much taller takes several lines.
 _MULTILINE_PX = 90
 
@@ -597,6 +599,48 @@ class Uia:
                     areas.append(Area(role, element.rect))
             look = self._references.keep(refs)
             return tuple(dataclasses.replace(link, observation_id=look) for link in links), tuple(areas)
+
+        return self._call(read, SNAPSHOT_TIMEOUT_S)
+
+    def controls(self, hwnd: int) -> tuple[tuple[Element, ...], frozenset[int]]:
+        """Read every control and row of the page in front, or of the whole window if it shows no page.
+
+        Unlike :meth:`snapshot`, nothing is ranked or left out, because a job looks for controls by their exact name.
+        They can be used with :meth:`activate` and :meth:`scroll_into_view`.
+
+        Returns:
+            The controls in the order of the page, and the numbers of those that a form marks as required.
+
+        Raises:
+            UiaError: if the window cannot be read in time.
+        """
+
+        def read() -> tuple[tuple[Element, ...], frozenset[int]]:
+            root = self._front_page(hwnd) or self._automation.ElementFromHandle(hwnd)
+            request = self._automation.CreateCacheRequest()
+            for prop in (*_PROPERTIES, UIA.UIA_IsRequiredForFormPropertyId):
+                request.AddProperty(prop)
+            found = root.FindAllBuildCache(UIA.TreeScope_Subtree, self._automation.CreateTrueCondition(), request)
+            listed: list[Element] = []
+            refs: dict[int, Any] = {}
+            required: set[int] = set()
+            for i in range(found.Length):
+                ref = found.GetElement(i)
+                if _TYPE_NAMES.get(ref.CachedControlType, "") not in _NAMED_PARTS:
+                    continue
+                element = self._read(ref, len(listed) + 1, hwnd)
+                if element is None or element.type not in _NAMED_PARTS:
+                    continue
+                if not element.name.strip() and element.type not in {"Edit", "ComboBox", "Document"}:
+                    continue
+                listed.append(element)
+                refs[element.id] = ref
+                if ref.GetCachedPropertyValue(UIA.UIA_IsRequiredForFormPropertyId):
+                    required.add(element.id)
+                if len(listed) >= MAX_PIECES:
+                    break
+            look = self._references.keep(refs)
+            return tuple(dataclasses.replace(e, observation_id=look) for e in listed), frozenset(required)
 
         return self._call(read, SNAPSHOT_TIMEOUT_S)
 

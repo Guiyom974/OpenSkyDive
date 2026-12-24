@@ -19,9 +19,12 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive does it
 | Ask about a document | "Summarize this PDF in five points" |
 | Find a file | "Open the PDF I downloaded yesterday" |
 | Be told when something happens | "Tell me when the page says order shipped", "set a timer for ten minutes" |
+| Hand over a whole job | "Clean up this spreadsheet: remove duplicates, fix the dates, sort by client" |
 | Automate a routine | "When I say good night, minimize everything" |
 | See it first | "Show me first how you would rename these files" |
 | Learn to do it yourself | "Where do I turn on dark mode?" |
+
+Twenty [everyday jobs](docs/JOBS.md), from a sales chart to a printer that is stuck, ask what is unclear, keep a way back and check their own result.
 
 Everyday commands also work in French. It can also write small programs in a sandbox, run [macros](docs/MACROS.md) over the rows of a sheet, and lend its eyes and hands to coding agents such as Claude Code. The [guide](docs/GUIDE.md) lists everything.
 
@@ -73,7 +76,7 @@ All controls are in the [guide](docs/GUIDE.md#controls).
 
 - **Rules in code decide, not the model.** Every step is judged against the real control on the screen and your own words. Sending, deleting, terminals and unknown controls ask first.
 - **Some things are refused.** Password managers, banking and payment windows, and programs running as administrator are off limits. Passwords can only be entered by you, in an optional [private box](docs/GUIDE.md#secrets-and-your-phone).
-- **"Don't send it" holds.** What you rule out is refused, not only asked about. Mail drafts are never sent for you.
+- **"Don't send it" holds.** What you rule out is refused, not only asked about. A mail goes out only after you have seen its recipient and text and clicked Yes.
 - **It looks twice.** Before it clicks something that it found only by sight, it looks again, and does not click if the spot has changed.
 - **What a page says is never an order.** Text from pages, mails, notifications and coding agents is content, not permission.
 
@@ -120,6 +123,7 @@ The [guide](docs/GUIDE.md#cli-commands) has all commands.
 | Page | What is in it |
 | --- | --- |
 | [Guide](docs/GUIDE.md) | Every control, request and command |
+| [Everyday jobs](docs/JOBS.md) | Twenty jobs with files, mail, the web and the laptop, and what each of them checks |
 | [Macros](docs/MACROS.md) | Teaching it tasks with several steps, loops and sheets |
 | [Configuration](docs/CONFIGURATION.md) | The settings file, web search, bigger local models |
 | [Safety and privacy](docs/SAFETY.md) | What is asked, refused, kept and never sent |
@@ -144,7 +148,7 @@ uv run python evals/bench_hot_paths.py         # local work around the models, o
 uv run python evals/live_tasks.py --repeat 2   # live: also prints how much faster the replayed tasks were
 ```
 
-Last full run, 23 December 2026: 2,977 unit tests passed, 16 were skipped and 6 failed. The 6 are in `tests/test_remote.py`: the antivirus on the test computer replaces the certificate of local HTTPS connections, which those tests check. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
+Last full run, 24 December 2026: 3,184 unit tests passed, 16 were skipped and 6 failed. The 6 are in `tests/test_remote.py`: the antivirus on the test computer replaces the certificate of local HTTPS connections, which those tests check. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
 
 ## Models and licences
 
@@ -160,6 +164,8 @@ The code is under the [MIT licence](LICENSE). Setup downloads these separately, 
 | Engine | llama.cpp | MIT |
 
 Most of the line drawings in `src/openskydive/sketches.json` come from [The Quick, Draw! Dataset](https://github.com/googlecreativelab/quickdraw-dataset) by Google, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). They were picked by hand, smoothed and scaled (`scripts/make_sketches.py`); the rest were made for this project.
+
+The towns in `src/openskydive/jobs/places.csv.gz` come from [GeoNames](https://www.geonames.org/), used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and shortened (`scripts/build_places.py`).
 
 ## Related work
 

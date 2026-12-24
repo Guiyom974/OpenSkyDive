@@ -67,6 +67,7 @@ from openskydive.grounder import Grounder
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
 from openskydive.helpers import ClaudeHelper, Helper, LocalHelper, MimoHelper, PoeHelper
 from openskydive.inbox import PlanSuperseded, TaskControl
+from openskydive.jobs.runner import JobRunner
 from openskydive.limits import Constraints
 from openskydive.lineup import (
     BrainDecider,
@@ -380,6 +381,9 @@ class Session:
         self.macro_running = False
         # Called from another thread with a sentence for the user when something they wait for has happened.
         self.on_news: Callable[[str], None] = lambda text: log.info("nobody listens for news")
+        # Called from another thread with a question and the request that a yes starts; returns whether the
+        # interface took it. For what follows something that was waited for, such as the end of a build.
+        self.on_later: Callable[[str, str], bool] = lambda _question, _request: False
         self._ocr: Ocr | None = None
         self.lookout = lookout.Lookout(
             self._window_text,
@@ -445,6 +449,20 @@ class Session:
     def execution(self) -> ExecutionLease:
         """Who may change the desktop now (round 3, R06). The constructor sets it; tests build sessions without one."""
         return ExecutionLease()
+
+    @cached_property
+    def jobs(self) -> JobRunner:
+        """The jobs with several steps and checks, such as cleaning up a spreadsheet."""
+        return JobRunner(self)
+
+    def controls(self) -> Uia:
+        """Return the reader of controls that tasks use."""
+        assert self._uia is not None  # noqa: S101 - start() came first
+        return self._uia
+
+    def recorded(self, interface: Interface) -> _Recorded:
+        """Return ``interface`` with every confirmation recorded, as the hands use it."""
+        return _Recorded(interface, self.audit, self.waiver)
 
     def start(self) -> Session:
         """Load the models and the app list, and warm the models up.
@@ -839,6 +857,15 @@ class Session:
             self.audit.result(result, time.perf_counter() - started)
             return result
         self.last_mode = "act"
+        # An answer comes with the request it belongs to, and the job then starts again with it.
+        if alone or "(You asked:" in goal:
+            words = goal if said is None else said
+            by_job = self.jobs.handle(goal, words, interface, tell, nested_carry_out, origin)
+            if by_job is not None:
+                if by_job.end == "done":
+                    self._finished.append(None)  # a routine cannot repeat a job
+                self.audit.result(by_job, time.perf_counter() - started)
+                return by_job
         about_schedules = (self._schedule(goal) or self._open_file(goal, interface)) if alone else None
         about_macros = self._macro(goal, interface, on_step, tell) if alone and not about_schedules else None
         command = (
@@ -902,6 +929,8 @@ class Session:
         :meth:`run_task` as it was said, never combined with an earlier request as a correction or an answer.
         """
         wish = modes.understand(text)
+        if wish is not None and wish.kind in {"go ahead", "yes", "drop", "no"} and self.jobs.waiting:
+            return False  # it answers what the job asked
         bg_wish = bg.understand(text)
         notif_cmd = notifications.understand(text)
         return (
@@ -1409,7 +1438,7 @@ class Session:
         """Return whether ``request`` runs a saved macro or routine, which are the only things that may be scheduled."""
         macro_names = list(self.macros.store.load()) if self.macros else []
         said = macro_words.understand(request, macro_names)
-        if said is not None and said.kind == "run":
+        if (said is not None and said.kind == "run") or self.jobs.knows_report(request):
             return True
         bare = re.sub(r"^(?:run|start|do)\s+(?:the\s+|my\s+)?(?:routine\s+)?", "", request, flags=re.IGNORECASE)
         found = routines.understand(bare, list(self.routines.load()))
@@ -1811,6 +1840,7 @@ class Session:
             notif_center = getattr(self, "notifications", None)
             if notif_center is not None:
                 count += notif_center.stop_watches()
+            count += self.jobs.stop_watching()
             return Result("done", "I stopped watching." if count else "I was not watching anything.")
         policy = self.policy(said)
         # Passes every question on; during a replay a strict one stops the step instead (CR18).
@@ -2177,6 +2207,8 @@ class Session:
     def close(self) -> None:
         """Stop the models and the accessibility worker. A brain is only stopped if this session started it."""
         self.lookout.stop()
+        if "jobs" in self.__dict__:
+            self.jobs.close()
         if hasattr(self, "notifications"):
             self.notifications.close()
         self._memory_watch.stop()
