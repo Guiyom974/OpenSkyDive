@@ -39,6 +39,7 @@ RESTART_REQUIRED_KEYS: frozenset[str] = frozenset(
     {
         "talk_key",
         "microphone",
+        "mic_thresholds",
         "hands_free",
         "use_decision_model",
         "brain",

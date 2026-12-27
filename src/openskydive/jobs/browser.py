@@ -277,6 +277,8 @@ class JobDesk(WebDesk):
         outcome: Outcome = self.perform(
             Call("write", {"element": fields[0].id, "text": text, "mode": "replace"}), whole, name
         )  # noqa: E501
+        if outcome.requires_review:
+            raise StepError(outcome.text, fatal=True, requires_review=True)
         if outcome.status == "declined":
             _need(outcome)
         if outcome.status == "failed":

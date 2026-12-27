@@ -59,6 +59,8 @@ class HistoryStep:
     react_ms: float
     check_ms: float
     picture: str = ""
+    effect: str = ""
+    channel: str = ""
 
     def describe(self, lang: str = "en") -> str:
         """Return a plain-words description in ``en`` or ``fr``."""
@@ -86,18 +88,26 @@ class TaskRecord:
     hear_ms: float
     steps: tuple[HistoryStep, ...]
     source_file: Path
-    # ``"mcp:<client>"`` when another agent asked for the task (CR11); its words are not the user's.
+    # ``"mcp:<client>"`` for another agent or ``"remote:<id>"`` for a paired phone (CR11, CR25, CR57).
     origin: str = ""
+    outcome_kind: str = ""
+    requires_review: bool = False
 
     @property
     def by_agent(self) -> str:
-        """The name of the agent that asked for this task, or ``""`` for the user's own request (CR11)."""
-        return self.origin.removeprefix("mcp:").strip() if self.origin else ""
+        """The name of the agent that asked for this task, or ``""`` for the user's own or phone requests (CR11)."""
+        if not self.origin or self.origin.startswith("remote:"):
+            return ""
+        return self.origin.removeprefix("mcp:").strip()
 
     @property
     def by_note(self) -> str:
-        """``" (by Claude Code)"`` after the request of another agent's task, so nobody takes it for the user's own."""
-        return f" (by {self.by_agent or 'an agent'})" if self.origin else ""
+        """Human-readable origin suffix: ``" (via Phone)"`` for remote phones, ``" (by <agent>)"`` for MCP (CR57)."""
+        if not self.origin:
+            return ""
+        if self.origin.startswith("remote:"):
+            return " (via Phone)"
+        return f" (by {self.by_agent or 'an agent'})"
 
     def total_clocks(self) -> tuple[float, float, float, float, float]:
         """Return ``(hear, plan, act, react, check)`` sums in milliseconds for this task."""
@@ -297,17 +307,29 @@ def _describe_tool(
             return f"Appuyé sur {shown}" if shown else "Appuyé sur une touche"
         return f"Pressed {shown}" if shown else "Pressed keys"
     if tool == "hold":
-        shown = _format_keys(str(args.get("keys") or keys))
+        raw_keys = keys or str(args.get("keys") or "")
+        shown = "" if _parse_char_count(raw_keys) is not None else _format_keys(raw_keys)
         sec = str(args.get("seconds") or "")
         if fr:
             return f"Maintenu {shown} pendant {sec} s".strip() if shown else f"Maintenu une touche pendant {sec} s"
         return f"Held {shown} for {sec} s".strip() if shown else f"Held key for {sec} s"
+    if tool == "release":
+        return "Relâché les touches maintenues" if fr else "Released held keys"
     if tool == "repeat":
-        target = clean(str(args.get("target") or ""), 60)
-        action = clean(str(args.get("action") or ""), 60)
+        raw_target = str(args.get("target") or "")
+        target = "" if _parse_char_count(raw_target) is not None else clean(raw_target, 60)
+        raw_action = str(args.get("action") or "")
+        action = "" if _parse_char_count(raw_action) is not None else clean(raw_action, 60)
         if fr:
-            return f"Répété {action} {target}".strip()
-        return f"Repeated {action} {target}".strip()
+            return f"Répété {action} {target}".strip() or "Répété une action"
+        return f"Repeated {action} {target}".strip() or "Repeated action"
+    if tool == "office":
+        op = clean(str(args.get("op") or "").replace("_", " "), 60)
+        if fr:
+            return f"Office : {op}" if op else "Action Office"
+        return f"Office: {op}" if op else "Ran Office action"
+    if tool == "search_web":
+        return "Recherché sur le web" if fr else "Searched the web"
     if tool == "scroll":
         direction = str(args.get("direction") or "")
         if fr:
@@ -527,6 +549,8 @@ class HistoryStore:
                     steps=steps,
                     source_file=path,
                     origin=str(meta.get("origin") or end_entry.get("origin") or "")[:80],
+                    outcome_kind=str(end_entry.get("outcome_kind") or ""),
+                    requires_review=bool(end_entry.get("requires_review", False)),
                 )
             )
         return records
@@ -543,6 +567,8 @@ class HistoryStore:
             react_ms=_safe_float(ev.get("react_ms"), 0.0),
             check_ms=_safe_float(ev.get("check_ms"), 0.0),
             picture=str(ev.get("picture") or ""),
+            effect=str(ev.get("effect") or ""),
+            channel=str(ev.get("channel") or ""),
         )
 
     def delete_task(self, task: TaskRecord) -> WipeResult:

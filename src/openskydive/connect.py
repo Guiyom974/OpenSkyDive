@@ -11,8 +11,12 @@ Entry points: :func:`connect`, :func:`config_path`, :class:`ConnectError`.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import sys
+import tempfile
+import tomllib
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,9 +93,14 @@ def _toml_file(path: Path, command: Sequence[str]) -> tuple[str, bool]:
     """Add or replace the ``[mcp_servers.openskydive]`` table of a Codex settings file."""
     block = client_config("codex", list(command)).rstrip("\n").splitlines()
     text = path.read_text(encoding="utf-8") if path.exists() else ""
+    if text.strip():
+        try:
+            tomllib.loads(text)
+        except ValueError as exc:
+            raise ConnectError(f"{path} is not valid TOML ({exc}); it was left untouched") from exc
     lines = text.splitlines()
-    header = f"[mcp_servers.{SERVER_NAME}]"
-    start = next((i for i, line in enumerate(lines) if line.strip() == header), None)
+    header_re = re.compile(rf"^\s*\[mcp_servers\.{re.escape(SERVER_NAME)}\]\s*(?:#.*)?$")
+    start = next((i for i, line in enumerate(lines) if header_re.match(line)), None)
     end = len(lines)
     if start is None:
         existing_table = None
@@ -104,7 +113,26 @@ def _toml_file(path: Path, command: Sequence[str]) -> tuple[str, bool]:
         merged = [*lines, *([""] if lines and lines[-1].strip() else []), *block]
     else:
         merged = [*lines[:start], *block, *lines[end:]]
-    return "\n".join(merged).rstrip("\n") + "\n", True
+    out = "\n".join(merged).rstrip("\n") + "\n"
+    try:
+        tomllib.loads(out)
+    except ValueError as exc:
+        raise ConnectError(f"updated TOML for {path} is invalid ({exc}); original left untouched") from exc
+    return out, True
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write ``text`` atomically via a sibling temporary file so crashes never corrupt settings (CR52)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}-", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def connect(agent: str, command: Sequence[str] | None = None, *, home: Path | None = None) -> Connected:
@@ -126,7 +154,8 @@ def connect(agent: str, command: Sequence[str] | None = None, *, home: Path | No
     backup: Path | None = None
     if path.exists():
         backup = path.with_name(path.name + ".bak")
-        shutil.copy2(path, backup)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8", newline="\n")
+        # Preserve an existing original backup instead of clobbering it on repeated updates (CR52).
+        if not backup.exists():
+            shutil.copy2(path, backup)
+    _write_atomic(path, text)
     return Connected(agent, path, backup, True)

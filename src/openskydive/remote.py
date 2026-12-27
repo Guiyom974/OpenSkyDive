@@ -135,8 +135,38 @@ def private_lan_address() -> str:
     return candidates[0]
 
 
+def _restrict_windows_acl(path: Path) -> None:
+    """Apply an owner-only NTFS DACL to ``path`` on Windows (best effort, alongside chmod 0600) (CR51)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        from openskydive import pipes
+
+        sid = pipes.current_user_sid()
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        sddl = f"D:P(A;;FA;;;{sid})"
+        sd = ctypes.c_void_p()
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, ctypes.byref(sd), None):
+            return
+        try:
+            dacl = ctypes.c_void_p()
+            present = wt.BOOL()
+            defaulted = wt.BOOL()
+            if adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)):
+                # SE_FILE_OBJECT=1, DACL_SECURITY_INFORMATION=4, PROTECTED_DACL_SECURITY_INFORMATION=0x80000000
+                adv.SetNamedSecurityInfoW(str(path), 1, 0x80000004, None, None, dacl, None)
+        finally:
+            k32.LocalFree(sd)
+    except Exception:  # noqa: BLE001 - best-effort NTFS hardening; chmod(0o600) still runs
+        return
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
-    """Write a private file atomically and restrict its permissions where the platform supports them."""
+    """Write a private file atomically and restrict its permissions (owner-only DACL on Windows + chmod 0600)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -144,7 +174,9 @@ def _atomic_write(path: Path, data: bytes) -> None:
             stream.write(data)
         temporary_path = Path(temporary)
         temporary_path.chmod(0o600)
+        _restrict_windows_acl(temporary_path)
         temporary_path.replace(path)
+        _restrict_windows_acl(path)
     finally:
         temporary_path = Path(temporary)
         if temporary_path.exists():
@@ -235,8 +267,8 @@ class DeviceStore:
             if not hmac.compare_digest(signature, expected):
                 raise RemoteError(401, "invalid request signature")
             used = self._nonces.setdefault(device, {})
-            for old_nonce, seen in list(used.items()):
-                if now - seen > TIMESTAMP_WINDOW_S:
+            for old_nonce, expires_at in list(used.items()):
+                if now > expires_at:
                     del used[old_nonce]
             if nonce in used:
                 raise RemoteError(401, "replayed request nonce")
@@ -246,7 +278,8 @@ class DeviceStore:
             if len(recent) >= RATE_PER_MINUTE:
                 raise RemoteError(429, "device request rate limit reached")
             recent.append(now)
-            used[nonce] = now
+            # Keep every nonce until its signed timestamp would itself fail the freshness window (CR51).
+            used[nonce] = max(float(stamp), now) + TIMESTAMP_WINDOW_S
 
     def unpair_all(self) -> int:
         """Revoke every device and clear all replay/rate state; return the number removed."""
@@ -287,9 +320,25 @@ class RemoteService:
         self._results: list[dict[str, object]] = []
         self._question: dict[str, object] | None = None
 
+    def _certificate_valid_for(self, host: str) -> bool:
+        """Return whether the existing certificate is valid for ``host`` with >14 days left before expiry (CR51)."""
+        if not self.certificate_path.exists() or not self.private_key_path.exists():
+            return False
+        try:
+            cert = x509.load_pem_x509_certificate(self.certificate_path.read_bytes())
+            now = dt.datetime.now(dt.UTC)
+            not_after = cert.not_valid_after_utc
+            if not_after - now < dt.timedelta(days=14):
+                return False
+            san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+            ips = san.get_values_for_type(x509.IPAddress)
+            return ipaddress.ip_address(host) in ips
+        except Exception:  # noqa: BLE001 - corrupt or mismatched cert triggers clean regeneration
+            return False
+
     def _certificate(self, host: str) -> None:
         """Create or reuse a self-signed certificate and private key with the listener in its SAN."""
-        if not self.certificate_path.exists() or not self.private_key_path.exists():
+        if not self._certificate_valid_for(host):
             # P-384: current minimum for certificate keys; P-256 is rejected by the project's crypto policy.
             key = ec.generate_private_key(ec.SECP384R1())
             subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "OpenSkyDive Remote")])
@@ -352,7 +401,9 @@ class RemoteService:
         server.daemon_threads = True
         server.block_on_close = False
         try:
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            # Defer TLS handshake into each worker thread with a bounded timeout so a stalled TCP peer cannot hang
+            # accept() or server.shutdown() (CR51).
+            server.socket = context.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
             thread = threading.Thread(target=server.serve_forever, name="phone-remote", daemon=True)
             thread.start()
         except Exception:
@@ -504,6 +555,33 @@ class _PhoneHandler(BaseHTTPRequestHandler):
     service: RemoteService
     server_version = "OpenSkyDive"
     sys_version = ""
+
+    def setup(self) -> None:
+        """Perform the deferred TLS handshake with a bounded timeout before reading the request (CR51)."""
+        self._handshake_failed = False
+        self.request.settimeout(5.0)
+        if isinstance(self.request, ssl.SSLSocket):
+            try:
+                self.request.do_handshake()
+            except (ssl.SSLError, TimeoutError, OSError):
+                self._handshake_failed = True
+                return
+        super().setup()
+
+    def handle(self) -> None:
+        """Ignore half-open or aborted TLS handshakes cleanly without noisy tracebacks."""
+        if getattr(self, "_handshake_failed", False):
+            return
+        try:
+            super().handle()
+        except (ssl.SSLError, TimeoutError, OSError):
+            return
+
+    def finish(self) -> None:
+        """Skip rfile/wfile teardown when setup exited early on a failed TLS handshake."""
+        if getattr(self, "_handshake_failed", False):
+            return
+        super().finish()
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib name
         """Serve a packaged file or authenticated state."""

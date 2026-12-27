@@ -36,6 +36,8 @@ KEEP_DAYS = 182
 GRACE = dt.timedelta(hours=1)
 IDLE_BEFORE_ASKING_S = 5.0
 CHECK_EVERY_S = 5.0
+# Flush ``last_seen`` to disk at most this often while idle so schedule.json is not rewritten every 5 seconds (CR54).
+LAST_SEEN_FLUSH_S = 120.0
 
 DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 Every = Literal["day", "weekday", "week", "month"]
@@ -208,6 +210,8 @@ class ScheduleStore:
         """Use ``path``."""
         self._path = path
         self._lock = threading.Lock()
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_data: tuple[list[Schedule], dt.datetime | None] = ([], None)
 
     def load(self) -> list[Schedule]:
         """Return the schedules; a damaged file counts as none, and the log says so."""
@@ -219,31 +223,50 @@ class ScheduleStore:
 
     def _read(self) -> tuple[list[Schedule], dt.datetime | None]:
         with self._lock:
-            if not self._path.exists():
+            try:
+                st = self._path.stat()
+            except OSError:
+                self._cache_stat = None
+                self._cache_data = ([], None)
                 return [], None
+            stat_key = (st.st_mtime_ns, st.st_size)
+            if self._cache_stat == stat_key:
+                return list(self._cache_data[0]), self._cache_data[1]
             try:
                 data = json.loads(self._path.read_text(encoding="utf-8"))
                 found = [Schedule.model_validate(item) for item in data.get("schedules", [])][:MAX_SCHEDULES]
                 seen = data.get("last_seen")
-                return found, dt.datetime.fromisoformat(seen) if seen else None
+                seen_dt = dt.datetime.fromisoformat(seen) if seen else None
+                self._cache_stat = stat_key
+                self._cache_data = (list(found), seen_dt)
+                return found, seen_dt
             except (OSError, ValueError, ValidationError) as exc:
                 log.warning("the schedules cannot be read: %s", exc)
+                self._cache_stat = None
+                self._cache_data = ([], None)
                 return [], None
 
     def save(self, schedules: list[Schedule], last_seen: dt.datetime | None = None) -> None:
         """Write all schedules at once."""
         if len(schedules) > MAX_SCHEDULES:
             raise ScheduleError(f"There are {MAX_SCHEDULES} schedules already. Delete one first")
-        seen = last_seen or self.last_seen()
+        seen = last_seen if last_seen is not None else self.last_seen()
+        seen_iso = seen.isoformat(timespec="seconds") if seen else None
         data = {
             "schedules": [s.model_dump(mode="json") for s in schedules],
-            "last_seen": seen.isoformat(timespec="seconds") if seen else None,
+            "last_seen": seen_iso,
         }
         with self._lock:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self._path.with_suffix(".tmp")
             temporary.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             temporary.replace(self._path)
+            try:
+                st = self._path.stat()
+                self._cache_stat = (st.st_mtime_ns, st.st_size)
+                self._cache_data = (list(schedules), dt.datetime.fromisoformat(seen_iso) if seen_iso else None)
+            except OSError:
+                self._cache_stat = None
 
     def add(self, request: str, when: When, today: dt.date) -> Schedule:
         """Add a schedule for ``request`` and return it; one with the same request and time replaces the old one."""
@@ -361,6 +384,8 @@ class Scheduler:
         self._was_locked = False
         self._seen_files: dict[str, set[str]] = {}
         self._expired_told: set[str] = set()
+        self._last_saved_at: dt.datetime | None = None
+        self._pending_seen: dt.datetime | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -377,13 +402,18 @@ class Scheduler:
         for schedule in schedules:
             if due := next_due(schedule.when, since):
                 self._next[f"{schedule.name}|{schedule.when.text()}"] = due
-        self._store.save(schedules, now)
+        if schedules:
+            self._store.save(schedules, now)
+            self._last_saved_at = now
         return late
 
     def check(self) -> None:
         """Look once: what is due, which events happened, which schedules expired."""
+        all_schedules = self._store.load()
+        schedules = [s for s in all_schedules if not s.paused]
+        if not schedules and not self._pending:
+            return
         now = self._now()
-        schedules = [s for s in self._store.load() if not s.paused]
         locked = self._locked()
         unlocked, self._was_locked = self._was_locked and not locked, locked
         for schedule in schedules:
@@ -400,7 +430,12 @@ class Scheduler:
             key, due = next(iter(self._pending.items()))
             if self._on_due(due):
                 del self._pending[key]
-        self._store.save(self._store.load(), now)
+        self._pending_seen = now
+        if self._last_saved_at is None or abs((now - self._last_saved_at).total_seconds()) >= LAST_SEEN_FLUSH_S:
+            # Reload (stat-cached) so schedules added/edited while _on_due ran are never clobbered.
+            self._store.save(self._store.load(), now)
+            self._last_saved_at = now
+            self._pending_seen = None
 
     def _reason(self, schedule: Schedule, key: str, now: dt.datetime, unlocked: bool) -> str:
         when = schedule.when
@@ -428,8 +463,19 @@ class Scheduler:
         self._thread.start()
 
     def stop(self) -> None:
-        """End the checks."""
+        """End the checks and flush any throttled ``last_seen`` timestamp."""
         self._stop.set()
+        if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        if self._pending_seen is not None:
+            try:
+                all_schedules = self._store.load()
+                if all_schedules:
+                    self._store.save(all_schedules, self._pending_seen)
+                    self._last_saved_at = self._pending_seen
+            except (OSError, ValueError) as exc:
+                log.debug("could not flush schedule last_seen on stop: %s", exc)
+            self._pending_seen = None
 
     def _loop(self) -> None:
         while not self._stop.wait(CHECK_EVERY_S):

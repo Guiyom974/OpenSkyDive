@@ -192,15 +192,19 @@ class Engine:
         self._job = self._job or _JobObject()
         self._job.add(process)
 
-    def start(self, wanted: tuple[ModelSpec, ...] = ALL_MODELS) -> Engine:
+    def start(self, wanted: tuple[ModelSpec, ...] = ALL_MODELS, *, free_mib: int | None = None) -> Engine:
         """Start every wanted model that fits in free GPU memory, in parallel.
+
+        Args:
+            wanted: Model specifications requested for this run.
+            free_mib: Pre-measured free GPU memory in MiB to avoid running ``nvidia-smi`` twice at startup (CR54).
 
         Raises:
             EngineError: if Holo, without which nothing works, cannot run.
         """
         if not SERVER_EXE.exists():
             raise EngineError("the model engine is not installed; run setup.bat")
-        free = free_vram_mib()
+        free = free_vram_mib() if free_mib is None else free_mib
         fits, off = plan_models(free)
         chosen = [s for s in fits if s in wanted]
         self.off = [s.name for s in off if s in wanted]

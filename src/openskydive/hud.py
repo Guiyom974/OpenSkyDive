@@ -292,6 +292,7 @@ class Bar(Strap):
         self._apply_dimensions()
         self._apply_palette_styles()
         self._deadline = 0.0
+        self._last_hint_key: tuple[int, bool, bool] | None = None
         self._timer = QTimer(self, interval=theme.FRAME_MS)
         self._timer.timeout.connect(self._tick)
 
@@ -387,6 +388,7 @@ class Bar(Strap):
         for button in (self.continue_, self.stop):
             button.setVisible(display.mode == "paused")
         self._deadline = time.monotonic() + display.seconds
+        self._last_hint_key = None
         self._layout_labels(asking)
         badge = self.badge.text()
         self.badge.setVisible(bool(badge))
@@ -409,7 +411,7 @@ class Bar(Strap):
         for label in (self.title, self.detail, self.queued, self.hint):
             label.setMinimumWidth(0)
             if asking and label is self.hint:
-                self._update_hint()
+                self._update_hint(force=True)
             lines = label.text().splitlines() if label.isVisibleTo(self) else []
             natural = max((QFontMetrics(label.font()).horizontalAdvance(line) + 4 for line in lines), default=0)
             most = self._scaled(theme.LIST_WIDTH_PX) if len(lines) > 2 else self._scaled(theme.TEXT_WIDTH_PX)
@@ -476,9 +478,18 @@ class Bar(Strap):
         """Show how loud the microphone hears the user."""
         self.dial.level = 0.6 * self.dial.level + 0.4 * level
 
-    def _update_hint(self) -> None:
+    def _update_hint(self, *, force: bool = False) -> None:
         left = max(0, math.ceil(self._deadline - time.monotonic()))
-        how = "Click, or hold the talk key and press Enter." if self.dial.display.strict else "Click, or say yes or no."
+        key = (left, self.dial.display.strict, self.dial.hands_free)
+        if not force and key == getattr(self, "_last_hint_key", None):
+            return
+        self._last_hint_key = key
+        if self.dial.display.strict:
+            how = "Click, or hold the talk key and press Enter."
+        elif self.dial.hands_free:
+            how = "Click, or say yes or no."
+        else:
+            how = "Click, or hold the talk key and say yes or no."
         self.hint.setText(f"{how} Counts as no in {left} s.")
 
     def _tick(self) -> None:
@@ -722,14 +733,15 @@ class AnnotationOverlay(QWidget):
         self.hide()
 
     def _expire(self) -> None:
-        """One 100 ms tick: drop what is due, hide when nothing is left (round 3, R17)."""
+        """One 100 ms tick: drop what is due, repaint only on change, hide when nothing is left (R17, CR54)."""
         board = self._board
         if board is None:
             self._tick.stop()
             return
-        board.expire()
+        changed = board.expire()
         if board.items():
-            self.update()
+            if changed:
+                self.update()
             return
         self._tick.stop()
         self._numbers.clear()

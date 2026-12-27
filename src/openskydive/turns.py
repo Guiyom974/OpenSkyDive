@@ -56,6 +56,14 @@ _OPEN_ENDS = frozenset(
 
 _STOP = frozenset({"stop", "arrete", "arretez", "halte", "stoppe", "abandonne"})
 
+# Multilingual emergency stop / cancel utterances recognized by is_stop() (CR56).
+_STOP_LATIN = frozenset(
+    "stop cancel abort arrete arretez arreter stoppe halte annule annulez annuler abandonne "
+    "para parar detente cancela cancelar halt stopp abbrechen ferma fermati pare zatrzymaj anuluj".split()
+)
+_STOP_NON_LATIN = frozenset({"停止", "取消", "止めて", "やめて", "멈춰", "취소", "стоп", "отмена", "توقف", "إلغاء"})
+_STOP_POLITE = frozenset({"please", "now", "stp", "svp", "bitte", "por", "favor", "per", "favore", "merci"})
+
 _NAMED_STOP = re.compile(
     r"(?:stop|arrete|arretez|stoppe)\s+"
     r"(?:(?:the|my|this|le|la|les|mon|ma|ce|cette)\s+)?"
@@ -92,27 +100,59 @@ def wait_for(text: str, *, live: bool = True) -> float:
     return NORMAL_S
 
 
+def is_stop(text: str) -> bool:
+    """Return whether ``text`` is an emergency stop/cancel command in any supported language (CR56)."""
+    stripped = re.sub(r"[.!?,;:¡¿。！？،]+", " ", text.casefold()).strip()
+    if not stripped:
+        return False
+    raw_tokens = stripped.split()
+    if any(tok in _STOP_NON_LATIN for tok in raw_tokens):
+        return len(raw_tokens) <= 2
+    folded_tokens = normalize(text).split()
+    if not folded_tokens:
+        return False
+    if _NAMED_STOP.fullmatch(" ".join(folded_tokens)):
+        return False
+    return any(tok in _STOP_LATIN for tok in folded_tokens) and all(
+        tok in _STOP_LATIN or tok in _STOP_POLITE for tok in folded_tokens
+    )
+
+
+_STOP_PREFIX = _STOP | frozenset("abort stopp para parar detente halt ferma fermati pare zatrzymaj".split())
+
+
 def stop_prefix(text: str) -> bool:
     """Return whether the utterance begins with a possible stop command."""
+    stripped = re.sub(r"[.!?,;:¡¿。！？،]+", " ", text.casefold()).strip()
+    raw_tokens = stripped.split()
+    if raw_tokens and raw_tokens[0] in _STOP_NON_LATIN:
+        return True
     tokens = normalize(text).split()
-    return bool(tokens and tokens[0] in _STOP)
+    return bool(tokens and tokens[0] in _STOP_PREFIX)
 
 
 def stops_task(text: str, *, running: bool) -> bool:
     """Classify a complete stop utterance without executing any trailing words."""
-    if not running or not stop_prefix(text):
+    if not running:
         return False
-    return _NAMED_STOP.fullmatch(normalize(text)) is None
+    norm = normalize(text)
+    tokens = norm.split()
+    if len(tokens) == 1 and tokens[0] in _STOP_LATIN:
+        return True
+    if not stop_prefix(text):
+        return False
+    return _NAMED_STOP.fullmatch(norm) is None
 
 
-# Action verbs that need something to act on: a request made of only one of them cannot be carried out (R6).
+# Action verbs that need something to act on: a request made of only one of them cannot be carried out (R6, CR56).
 _DANGLING = frozenset(
     "open click press type write send move scroll select choose delete close search find drag copy paste "
-    "fill save print download upload play pause".split()
+    "fill save print download upload play pause "
+    "ouvre clique tape ecris envoie ferme supprime cherche lis mets va montre appelle".split()
 )
 
 
 def is_dangling_verb(text: str) -> bool:
-    """Return whether a request is only an action verb with nothing to act on (R6)."""
-    parts = text.casefold().strip(" .!?,;:").split()
+    """Return whether a request is only an action verb with nothing to act on (R6, CR56)."""
+    parts = fold(text.casefold()).strip(" .!?,;:").split()
     return len(parts) == 1 and parts[0] in _DANGLING

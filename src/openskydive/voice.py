@@ -21,7 +21,7 @@ import onnx_asr
 import onnxruntime as ort
 import psutil
 
-from openskydive import language, turns
+from openskydive import approval, language, turns
 from openskydive.audio import RATE, AudioError, Loudspeaker, Samples
 from openskydive.paths import MODELS_DIR
 from openskydive.state import words
@@ -91,12 +91,17 @@ _YES = language.words_for("yes") | frozenset("si sí ja sim tak ano".split())
 _NO = (
     language.words_for("no")
     | language.words_for("cancel")
-    | frozenset("nein não nie abbrechen cancela annulla".split())
+    | frozenset("nein não nie abbrechen cancela cancelar annulla".split())
 )
-_STOP = language.words_for("stop") | frozenset("stopp para parar ferma fermati".split())
-_CANCEL = language.words_for("cancel") | frozenset("abbrechen cancela annulla".split())
+_STOP = language.words_for("stop") | frozenset(
+    "stopp para parar detente halt ferma fermati pare abort zatrzymaj".split()
+)
+_STOP_NON_LATIN = frozenset({"停止", "取消", "止めて", "やめて", "멈춰", "취소", "стоп", "отмена", "توقف", "إلغاء"})
+_CANCEL = language.words_for("cancel") | frozenset("abbrechen cancela cancelar annulla anuluj".split())
 # Words that may stand next to one of the above without changing it.
-_POLITE = frozenset("please do it go ahead now that thanks thank you merci bitte fais le la vas y i said".split())
+_POLITE = frozenset(
+    "please do it go ahead now that thanks thank you merci bitte por favor per favore fais le la vas y i said".split()
+)
 
 # The language decides how text is pronounced. A few very common words are enough to tell these apart.
 _LANGUAGES: dict[str, tuple[str, str, frozenset[str]]] = {
@@ -116,12 +121,18 @@ def understand_reply(text: str) -> Reply:
     """Sort a spoken reply to a question into yes, no, stop or something else.
 
     Only a reply that consists of nothing but agreement counts as yes: "yes but not the second one" is something else.
+    Polite thanks ("ok thanks", "merci") never count as spoken approval (CR56).
     """
+    raw_tokens = re.sub(r"[.!?,;:¡¿。！？،]+", " ", text.casefold()).split()
+    if raw_tokens and len(raw_tokens) <= 2 and any(tok in _STOP_NON_LATIN for tok in raw_tokens):
+        return "stop"
     said = words(re.sub(r"\b(don['’]?t|do not)\b", "dont", text.casefold()))
     if said & _STOP and len(said - _POLITE - _STOP) == 0:
         return "stop"
     if said & _NO and len(said) <= 4:
         return "no"
+    if approval.is_polite_non_approval(text):
+        return "other"
     if said & _YES and not said - _YES - _POLITE:
         return "yes"
     return "other"
@@ -149,6 +160,16 @@ def _options() -> ort.SessionOptions:
     options.intra_op_num_threads = THREADS
     options.inter_op_num_threads = 1
     # Spinning threads would keep eight cores busy between requests.
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    options.log_severity_level = 3
+    return options
+
+
+def _vad_options() -> ort.SessionOptions:
+    """Single-threaded ONNX options for tiny 32 ms Silero VAD frames (CR53)."""
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     options.log_severity_level = 3
     return options
@@ -238,11 +259,19 @@ class Mouth:
         """
         self._queue: queue.SimpleQueue[tuple[int, str] | None] = queue.SimpleQueue()
         self._made: queue.Queue[tuple[int, tuple[Samples, int] | None] | None] = queue.Queue(maxsize=1)
+        self._turn_lock = threading.Lock()
         self._turn = 0
         self._idle = threading.Event()
         self._idle.set()
         threading.Thread(target=self._make_ahead, name="mouth-maker", daemon=True).start()
         threading.Thread(target=self._work, name="mouth", daemon=True).start()
+
+    def _current_turn(self) -> int:
+        lock = getattr(self, "_turn_lock", None)
+        if lock is None:
+            return self._turn
+        with lock:
+            return self._turn
 
     @property
     def speaking(self) -> bool:
@@ -279,16 +308,22 @@ class Mouth:
         parts = sentences(text)
         if not parts:
             return
+        turn = self._current_turn()
         self._idle.clear()
         if self.on_speaking:
             self.on_speaking(True)
         for sentence in parts:
-            self._queue.put((self._turn, sentence))
-        self._queue.put((self._turn, ""))
+            self._queue.put((turn, sentence))
+        self._queue.put((turn, ""))
 
     def hush(self) -> None:
         """Fall silent now and forget what was left to say."""
-        self._turn += 1
+        lock = getattr(self, "_turn_lock", None)
+        if lock is not None:
+            with lock:
+                self._turn += 1
+        else:
+            self._turn += 1
         was_busy = not self._idle.is_set()
         self._idle.set()
         if was_busy and self.on_speaking:
@@ -302,12 +337,15 @@ class Mouth:
         """End the background work."""
         self.hush()
         self._queue.put(None)
+        close_speaker = getattr(self._speaker, "close", None)
+        if callable(close_speaker):
+            close_speaker()
 
     def _make_ahead(self) -> None:
         """Turn queued sentences into sound; ``None`` instead of sound marks the end of what one turn says."""
         while (item := self._queue.get()) is not None:
             turn, sentence = item
-            if turn != self._turn:
+            if turn != self._current_turn():
                 continue
             if not sentence:
                 self._made.put((turn, None))
@@ -323,16 +361,19 @@ class Mouth:
         """Play what was made, in order, and say when a turn is over."""
         while (made := self._made.get()) is not None:
             turn, sound = made
-            if turn != self._turn:
+            if turn != self._current_turn():
                 continue
             if sound is None:
+                end_turn = getattr(self._speaker, "end_turn", None)
+                if callable(end_turn):
+                    end_turn()
                 self._idle.set()
                 if self.on_speaking:
                     self.on_speaking(False)
                 continue
             samples, rate = sound
             try:
-                self._speaker.play(samples, rate, lambda turn=turn: turn == self._turn)  # type: ignore[misc]
+                self._speaker.play(samples, rate, lambda turn=turn: turn == self._current_turn())  # type: ignore[misc]
             except (AudioError, RuntimeError, ValueError) as exc:
                 log.warning("cannot speak: %s", type(exc).__name__)
 
@@ -362,7 +403,7 @@ class SileroStream:
 
     def __init__(self, model_path: Path = MODELS_DIR / "vad/silero_vad.onnx") -> None:
         """Load ``silero_vad.onnx`` with recurrent state for 16 kHz mono frames."""
-        self._session = ort.InferenceSession(str(model_path), _options(), providers=["CPUExecutionProvider"])
+        self._session = ort.InferenceSession(str(model_path), _vad_options(), providers=["CPUExecutionProvider"])
         self._lock = threading.Lock()
         self._state = np.zeros((2, 1, 128), dtype=np.float32)
         self._context = np.zeros((1, VAD_CONTEXT), dtype=np.float32)
@@ -508,7 +549,7 @@ class EarlyEndpoint:
         self._clock = clock
         self._gen = 0
         self._preroll: deque[Samples] = deque(maxlen=PREROLL_FRAMES)
-        self._frames: list[Samples] = []
+        self._buf: Samples = np.empty(0, dtype=np.float32)
         self.reset()
 
     @property
@@ -539,7 +580,8 @@ class EarlyEndpoint:
     def reset(self) -> None:
         """Invalidate all candidates and discard buffered audio."""
         self._gen += 1
-        self._frames.clear()
+        # Replace backing array so any slice already handed to a background recogniser remains immutable (CR53).
+        self._buf = np.empty(0, dtype=np.float32)
         self._preroll.clear()
         self._length = 0
         self._speaking = False
@@ -560,17 +602,25 @@ class EarlyEndpoint:
     def _append(self, frame: Samples) -> None:
         if self._overflowed:
             return
-        if self._length + len(frame) >= self._max_samples:
+        n = len(frame)
+        if self._length + n >= self._max_samples:
             self._overflowed = True
             self._early_at = None
             self._gen += 1
-            self._frames.clear()
+            self._buf = np.empty(0, dtype=np.float32)
             self._length = 0
             return
 
-        copied = frame.copy()
-        self._frames.append(copied)
-        self._length += len(copied)
+        need = self._length + n
+        if need > len(self._buf):
+            # Geometric growth gives O(1) amortized append and O(1) zero-copy audio() slicing (CR53).
+            cap = min(self._max_samples, max(need, len(self._buf) * 2, RATE * 4))
+            grown = np.empty(cap, dtype=np.float32)
+            if self._length:
+                grown[: self._length] = self._buf[: self._length]
+            self._buf = grown
+        self._buf[self._length : need] = frame
+        self._length = need
 
     def seed(
         self,
@@ -595,8 +645,15 @@ class EarlyEndpoint:
                 break
 
     def audio(self) -> Samples:
-        """Return an independent audio buffer suitable for recognition."""
-        return np.concatenate(self._frames) if self._frames else np.zeros(0, np.float32)
+        """Return an immutable audio slice suitable for recognition in O(1) time (CR53)."""
+        return self._buf[: self._length] if self._length else np.zeros(0, np.float32)
+
+    def tail(self, samples: int) -> Samples:
+        """Return at most the trailing ``samples`` of buffered speech in O(1) time (CR53)."""
+        if not self._length or samples <= 0:
+            return np.zeros(0, np.float32)
+        start = max(0, self._length - samples)
+        return self._buf[start : self._length]
 
     def feed(self, frame: Samples, *, is_speech: bool) -> tuple[int, Samples] | None:
         """Process one audio frame and optionally request speculative transcription."""
@@ -740,20 +797,33 @@ class BargeInDetector:
             p_env = _rms_envelope(echo_ref)
             if len(m_env) == 0 or len(p_env) < len(m_env):
                 return True
-            m_norm = float(np.linalg.norm(m_env)) + 1e-12
+            m_norm2 = float(np.dot(m_env, m_env))
+            m_norm = float(np.sqrt(m_norm2)) + 1e-12
             max_alpha = min(1.2, self._echo_gain * 1.8) if self._echo_gain is not None else 1.2
-            for lag in range(len(p_env) - len(m_env) + 1):
-                p_slice = p_env[lag : lag + len(m_env)]
-                p_norm2 = float(np.dot(p_slice, p_slice))
-                if p_norm2 < 1e-10:
-                    continue
-                alpha = max(0.0, float(np.dot(m_env, p_slice)) / p_norm2)
-                cos = float(np.dot(m_env, p_slice)) / (m_norm * (float(np.sqrt(p_norm2)) + 1e-12))
-                sym_res = float(np.linalg.norm(m_env - alpha * p_slice)) / m_norm
-                if cos >= self._corr_cutoff and sym_res < self._residual_cutoff and alpha <= max_alpha:
+            # Vectorize lag correlation and windowed norms in C via np.correlate + cumulative sum (CR53).
+            m_len = len(m_env)
+            dots = np.correlate(p_env.astype(np.float64), m_env.astype(np.float64), mode="valid")
+            p_sq = p_env.astype(np.float64) ** 2
+            csum = np.empty(len(p_sq) + 1, dtype=np.float64)
+            csum[0] = 0.0
+            np.cumsum(p_sq, out=csum[1:])
+            p_norm2s = csum[m_len:] - csum[:-m_len]
+            valid = p_norm2s >= 1e-10
+            if np.any(valid):
+                safe_p2 = np.where(valid, p_norm2s, 1.0)
+                alphas = np.maximum(0.0, dots / safe_p2)
+                coses = dots / (m_norm * (np.sqrt(safe_p2) + 1e-12))
+                res2 = np.maximum(0.0, m_norm2 - 2.0 * alphas * dots + (alphas * alphas) * safe_p2)
+                sym_res = np.sqrt(res2) / m_norm
+                hits = np.flatnonzero(
+                    valid & (coses >= self._corr_cutoff) & (sym_res < self._residual_cutoff) & (alphas <= max_alpha)
+                )
+                if hits.size > 0:
+                    first = int(hits[0])
                     self._non_echo_streak = 0
-                    if sym_res < 0.28 and alpha <= 1.0:
-                        self._echo_gain = alpha if self._echo_gain is None else 0.7 * self._echo_gain + 0.3 * alpha
+                    if float(sym_res[first]) < 0.28 and float(alphas[first]) <= 1.0:
+                        a0 = float(alphas[first])
+                        self._echo_gain = a0 if self._echo_gain is None else 0.7 * self._echo_gain + 0.3 * a0
                     return False
             self._non_echo_streak += 1
             return self._non_echo_streak >= 2
@@ -1022,6 +1092,10 @@ class HandsFreeListener:
                     return False, None, None
 
         early = self._endpoint.feed(frame, is_speech=is_speech)
+        if self._endpoint.overflowed:
+            # Continuous noise past MAX_SECONDS fills the capture buffer; leave capture cleanly instead of hanging.
+            self._reset_locked()
+            return False, None, None
         if self._pending_early is not None:
             gen, text = self._pending_early
             committed = self._endpoint.accept_early(gen, text)

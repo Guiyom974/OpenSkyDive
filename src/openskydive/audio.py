@@ -7,10 +7,12 @@ ever recorded outside of that. Recordings stay in memory and are dropped after t
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import logging
 import threading
 import time
+import weakref
 from collections.abc import Callable
 from typing import Any, Final
 
@@ -148,7 +150,7 @@ class _Library:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.devices = default_devices()
-        self.users: list[Callable[[], None]] = []
+        self.users: list[Callable[[], None] | weakref.WeakMethod[Callable[[], None]]] = []
 
     def refresh(self) -> None:
         """Restart PortAudio if the default devices changed; every open stream is closed first."""
@@ -156,8 +158,18 @@ class _Library:
             now = default_devices()
             if now == self.devices:
                 return
-            for close in self.users:
-                close()
+            alive: list[Callable[[], None] | weakref.WeakMethod[Callable[[], None]]] = []
+            for entry in list(self.users):
+                if isinstance(entry, weakref.WeakMethod):
+                    close = entry()
+                    if close is None:
+                        continue
+                    alive.append(entry)
+                    close()
+                else:
+                    alive.append(entry)
+                    entry()
+            self.users[:] = alive
             sd._terminate()
             sd._initialize()
             self.devices = now
@@ -339,10 +351,25 @@ class Microphone:
                 self._frame_tail = np.zeros(0, np.float32)
         self._start_stream()
 
-    def snapshot(self) -> Samples:
-        """Return a copy of the audio buffered so far during an active recording."""
+    def snapshot(self, last: int | None = None) -> Samples:
+        """Return a copy of the audio buffered so far during an active recording (or only the last ``last`` samples)."""
+        if last is not None and last <= 0:
+            return np.zeros(0, np.float32)
         with self._lock:
-            return np.concatenate(self._blocks) if self._blocks else np.zeros(0, np.float32)
+            if not self._blocks:
+                return np.zeros(0, np.float32)
+            if last is None or self._length <= last:
+                return np.concatenate(self._blocks)
+            picked: list[Samples] = []
+            needed = last
+            for block in reversed(self._blocks):
+                if len(block) >= needed:
+                    picked.append(block[-needed:])
+                    break
+                picked.append(block)
+                needed -= len(block)
+            picked.reverse()
+            return np.concatenate(picked) if len(picked) > 1 else picked[0].copy()
 
     def start_listening(self, on_block: Callable[[Samples], None]) -> None:
         """Stream 32 ms frames to ``on_block`` without buffering an utterance (for barge-in or hands-free)."""
@@ -427,9 +454,18 @@ class Loudspeaker:
         """Nothing is opened until something is played."""
         self._library = _shared_library()
         self._lock = threading.Lock()
-        self._echo: Samples = np.zeros(0, np.float32)
+        self._stream_lock = threading.Lock()
+        self._stream: sd.OutputStream | None = None
+        self._stream_rate = 0
+        self._stream_device = -1
+        self._max_echo = int(0.6 * RATE)
+        self._echo_buf: Samples = np.zeros(self._max_echo, np.float32)
+        self._echo_pos = 0
+        self._echo_len = 0
         self._echo_at = 0.0
         self._playing = False
+        if hasattr(self._library, "users"):
+            self._library.users.append(weakref.WeakMethod(self.close))
 
     @property
     def is_playing(self) -> bool:
@@ -438,11 +474,106 @@ class Loudspeaker:
 
     def echo_window(self, seconds: float = 0.4) -> Samples:
         """Return the trailing ``seconds`` of 16 kHz playback audio for echo comparison."""
-        keep = max(1, int(seconds * RATE))
+        keep = max(1, min(self._max_echo, int(seconds * RATE)))
         with self._lock:
-            if len(self._echo) == 0 or time.perf_counter() - self._echo_at > max(seconds, 0.5):
+            if self._echo_len == 0 or time.perf_counter() - self._echo_at > max(seconds, 0.5):
                 return np.zeros(0, np.float32)
-            return self._echo[-keep:].copy()
+            take = min(keep, self._echo_len)
+            start = (self._echo_pos - take) % self._max_echo
+            if start + take <= self._max_echo:
+                return self._echo_buf[start : start + take].copy()
+            first = self._max_echo - start
+            out = np.empty(take, np.float32)
+            out[:first] = self._echo_buf[start:]
+            out[first:] = self._echo_buf[: take - first]
+            return out
+
+    def _write_echo(self, chunk: Samples) -> None:
+        """Append ``chunk`` into the fixed-size ring buffer without allocating per block (CR54)."""
+        n = len(chunk)
+        if n == 0:
+            return
+        max_echo = self._max_echo
+        if n >= max_echo:
+            self._echo_buf[:] = chunk[-max_echo:]
+            self._echo_pos = 0
+            self._echo_len = max_echo
+        else:
+            end = self._echo_pos + n
+            if end <= max_echo:
+                self._echo_buf[self._echo_pos : end] = chunk
+            else:
+                first = max_echo - self._echo_pos
+                self._echo_buf[self._echo_pos :] = chunk[:first]
+                self._echo_buf[: n - first] = chunk[first:]
+            self._echo_pos = end % max_echo
+            self._echo_len = min(max_echo, self._echo_len + n)
+        self._echo_at = time.perf_counter()
+
+    def _ensure_stream(self, rate: int) -> sd.OutputStream:
+        """Reuse an open WASAPI output stream across consecutive sentences of a turn (CR54).
+
+        Always acquires ``_library.lock`` before ``_stream_lock`` when refreshing PortAudio so
+        ``_Library.refresh()`` calling ``self.close()`` can never self-deadlock or invert lock order.
+        """
+        with self._stream_lock:
+            if self._stream is not None and self._stream_rate == rate:
+                return self._stream
+        lib_lock = getattr(self._library, "lock", None)
+        cm = lib_lock if lib_lock is not None else contextlib.nullcontext()
+        with cm:
+            self._library.refresh()
+            with self._stream_lock:
+                if self._stream is not None and self._stream_rate == rate:
+                    return self._stream
+                self._close_stream_locked()
+                device = _wasapi_device("output")
+                stream = sd.OutputStream(
+                    device=device,
+                    samplerate=rate,
+                    channels=1,
+                    dtype="float32",
+                    extra_settings=sd.WasapiSettings(auto_convert=True),
+                )
+                if hasattr(stream, "start"):
+                    stream.start()
+                elif hasattr(stream, "__enter__"):
+                    stream.__enter__()
+                self._stream = stream
+                self._stream_rate = rate
+                self._stream_device = device
+                return stream
+
+    def _close_stream_locked(self, *, abort: bool = False) -> None:
+        stream, self._stream = self._stream, None
+        self._stream_rate = 0
+        self._stream_device = -1
+        if stream is not None:
+            try:
+                if abort and hasattr(stream, "abort"):
+                    try:
+                        stream.abort(ignore_errors=True)
+                    except TypeError:
+                        stream.abort()
+                if hasattr(stream, "close"):
+                    try:
+                        stream.close(ignore_errors=True)
+                    except TypeError:
+                        stream.close()
+                elif hasattr(stream, "__exit__"):
+                    stream.__exit__(None, None, None)
+            except Exception as exc:  # noqa: BLE001 - best-effort audio teardown
+                log.debug("audio output stream close ignored: %s", exc)
+
+    def end_turn(self) -> None:
+        """Close the persistent output stream once a spoken turn completes (CR54)."""
+        with self._stream_lock:
+            self._close_stream_locked()
+
+    def close(self) -> None:
+        """Immediately abort and close any active output stream."""
+        with self._stream_lock:
+            self._close_stream_locked(abort=True)
 
     def play(self, samples: Samples, rate: int, wanted: Callable[[], bool] = lambda: True) -> bool:
         """Play ``samples`` and wait until they are over.
@@ -458,34 +589,29 @@ class Loudspeaker:
         Raises:
             AudioError: if there is no loudspeaker.
         """
-        self._library.refresh()
         echo_full = _resample_to_16k(samples, rate)
-        max_echo = int(0.6 * RATE)
         self._playing = True
         try:
-            with sd.OutputStream(
-                device=_wasapi_device("output"),
-                samplerate=rate,
-                channels=1,
-                dtype="float32",
-                extra_settings=sd.WasapiSettings(auto_convert=True),
-            ) as stream:
-                # 20 ms blocks so barge-in and hush() stop playback well within 150 ms.
-                step = max(1, rate // 50)
-                for start in range(0, len(samples), step):
-                    if not wanted():
-                        stream.abort()
+            stream = self._ensure_stream(rate)
+            # 20 ms blocks so barge-in and hush() stop playback well within 150 ms.
+            step = max(1, rate // 50)
+            for start in range(0, len(samples), step):
+                if not wanted():
+                    self.close()
+                    return False
+                chunk = samples[start : start + step]
+                e_start = round(start * RATE / rate)
+                e_end = round((start + len(chunk)) * RATE / rate)
+                e_chunk = echo_full[e_start:e_end]
+                with self._lock:
+                    self._write_echo(e_chunk)
+                with self._stream_lock:
+                    active = self._stream
+                    if active is None or active is not stream:
                         return False
-                    chunk = samples[start : start + step]
-                    e_start = round(start * RATE / rate)
-                    e_end = round((start + len(chunk)) * RATE / rate)
-                    e_chunk = echo_full[e_start:e_end]
-                    with self._lock:
-                        combined = np.concatenate((self._echo, e_chunk)) if len(self._echo) else e_chunk
-                        self._echo = combined[-max_echo:].copy()
-                        self._echo_at = time.perf_counter()
-                    stream.write(chunk.reshape(-1, 1))
+                    active.write(chunk.reshape(-1, 1))
         except sd.PortAudioError as exc:
+            self.close()
             raise AudioError("I cannot use the loudspeaker") from exc
         finally:
             self._playing = False

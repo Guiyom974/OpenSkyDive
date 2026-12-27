@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 from openskydive.agent import Result, Watch
 from openskydive.desktop import NeedsFreshLookError
@@ -269,6 +270,8 @@ class MacroRunner:
                 else:
                     self._step(step, run, None)
         except StepError as exc:
+            if getattr(exc, "requires_review", False):
+                run.result = replace(run.result, requires_review=True)
             end, run.why_ended = "fail", str(exc)
         except MacroError as exc:
             end, run.why_ended = "fail", str(exc)
@@ -331,8 +334,13 @@ class MacroRunner:
                 self._step(step, scope, row)
         except (StepError, MacroError) as exc:
             log.info("turn %d failed", index)
-            return Turn(index, number, "failed", str(exc)), getattr(exc, "fatal", False)
+            needs_review = bool(getattr(exc, "requires_review", False) or scope.result.requires_review)
+            if needs_review:
+                run.result = replace(run.result, requires_review=True)
+            return Turn(index, number, "failed", str(exc)), bool(getattr(exc, "fatal", False) or needs_review)
         finally:
+            if scope.result.requires_review:
+                run.result = replace(run.result, requires_review=True)
             if not run.dry:
                 self._close_tabs(before)
         if run.dry:
@@ -463,7 +471,7 @@ class MacroRunner:
             url = _address(step.address, values, row.table if row else None, row.number if row else 0)
             if url is None:
                 raise StepError(f'"{clean(fill(step.address, values), 60)}" is not an address that I may open')
-            step = OpenPage(address=url)
+            step = OpenPage(address=url, expect_host=step.expect_host, expect_text=step.expect_text)
         shown = _resolved(step, values)
         if run.dry:
             run.plan.append(shown)
@@ -498,11 +506,44 @@ class MacroRunner:
         shown = {name: f"[{name.replace('.', ' ')}]" for name in PAGE_VALUES}
         return {**run.values, **(shown if run.dry else self._patiently(self._desk.page_values))}
 
+    def _check_expectation(self, expect_host: str, expect_text: str, values: dict[str, str]) -> None:
+        """Verify optional post-navigation host and text guards so redirects stop instead of filling forms (CR57)."""
+        if not expect_host.strip() and not expect_text.strip():
+            return
+        wanted_host = fill(expect_host, values).strip().rstrip(".").casefold().removeprefix("www.")
+        wanted_text = fill(expect_text, values).strip()
+        if expect_host.strip() and not wanted_host:
+            raise StepError("expected host placeholder expanded to empty; stopping for safety")
+        if expect_text.strip() and not wanted_text:
+            raise StepError("expected text placeholder expanded to empty; stopping for safety")
+        page = self._desk.page_values()
+        if wanted_host:
+            raw_addr = str(page.get("page.address") or "")
+            try:
+                parts = urlsplit(raw_addr)
+                live_host = (parts.hostname or "").rstrip(".").casefold().removeprefix("www.")
+            except ValueError as exc:
+                raise StepError(f'expected host "{wanted_host}", but landed on an invalid address') from exc
+            if (
+                parts.scheme not in {"http", "https"}
+                or parts.username
+                or parts.password
+                or not live_host
+                or live_host != wanted_host
+            ):
+                raise StepError(f'expected host "{wanted_host}", but landed on "{live_host or "unknown"}"')
+        if wanted_text:
+            haystack = f"{page.get('page.title', '')}\n{page.get('page.text', '')}".casefold()
+            if wanted_text.casefold() not in haystack:
+                raise StepError(f'expected text "{clean(wanted_text, 60)}" was not found on the page')
+
     def _do(self, step: MacroStep, run: _Run, row: _Row | None, values: dict[str, str]) -> None:
         if isinstance(step, OpenPage):
             self._desk.open_address(step.address)
+            self._check_expectation(step.expect_host, step.expect_text, values)
         elif isinstance(step, ClickResult):
             self._desk.click_result(fill(step.name, values))
+            self._check_expectation(step.expect_host, step.expect_text, values)
         elif isinstance(step, Wait):
             self._wait(step, values)
         elif isinstance(step, WriteField):
@@ -601,9 +642,9 @@ class MacroRunner:
         result = self._agent(request)
         run.result.steps += result.steps
         if result.requires_review:
-            # A computer step whose effect is unknown stops the macro; the flag travels out with the result (R09).
+            # A computer step whose effect is unknown stops the macro fatally; the flag travels out (R09, CR52).
             run.result = replace(run.result, requires_review=True)
-            raise StepError(result.message.rstrip(". "))
+            raise StepError(result.message.rstrip(". "), fatal=True, requires_review=True)
         if result.end == "stopped":
             raise Stopped("stopped by the user")
         if result.end != "done":

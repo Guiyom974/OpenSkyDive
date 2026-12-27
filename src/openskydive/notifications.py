@@ -46,6 +46,8 @@ POLL_S = 1.0
 READ_IT_WINDOW_S = 5 * 60.0
 LISTENER_TIMEOUT_S = 2.5
 ACCESS_TIMEOUT_S = 15.0
+# Wait this long before re-probing a denied or unavailable WinRT listener during polling (CR54).
+DENIED_BACKOFF_S = 60.0
 MAX_TEXT_LEN = 300
 MAX_SEEN_IDS = 500
 # Windows HRESULT returned when the calling thread already initialized COM in the other apartment.
@@ -301,7 +303,8 @@ def _fields_blocked(fields: str, blocked_windows: Sequence[str]) -> bool:
         return False
     for keyword in blocked_windows:
         needle = _fold(keyword)
-        if needle and needle in fields:
+        stem = needle.removesuffix(".exe").strip()
+        if (needle and needle in fields) or (stem and stem in fields):
             return True
     return any(stem and stem in fields for stem in _SECRET_APP_STEMS)
 
@@ -724,12 +727,23 @@ class UiaToastSource:
 class FallbackNotificationSource:
     """Uses ``UserNotificationListener`` when allowed, falling back to UI Automation on toast windows."""
 
-    def __init__(self, primary: NotificationSource, fallback: NotificationSource) -> None:
+    def __init__(
+        self,
+        primary: NotificationSource,
+        fallback: NotificationSource,
+        *,
+        clock: Callable[[], float] = time.monotonic,
+        backoff_s: float = DENIED_BACKOFF_S,
+    ) -> None:
         self._primary = primary
         self._fallback = fallback
+        self._clock = clock
+        self._backoff_s = backoff_s
         # Probe lazily on first fetch/status call so notifications="off" never spawns a WinRT worker thread.
         self._active: NotificationSource = fallback
         self._asked_once = False
+        self._last_status: AccessStatus | None = None
+        self._next_probe_at = 0.0
 
     @property
     def source_name(self) -> str:
@@ -739,6 +753,8 @@ class FallbackNotificationSource:
     def status(self) -> AccessStatus:
         """Return primary listener status so doctor can explain permission state."""
         status = self._primary.status()
+        self._last_status = status
+        self._next_probe_at = self._clock() + self._backoff_s if status in {"denied", "unavailable"} else 0.0
         self._active = self._primary if status == "allowed" else self._fallback
         return status
 
@@ -746,14 +762,25 @@ class FallbackNotificationSource:
         """Forward permission request to primary once."""
         self._asked_once = True
         status = self._primary.request_access()
+        self._last_status = status
+        self._next_probe_at = self._clock() + self._backoff_s if status in {"denied", "unavailable"} else 0.0
         self._active = self._primary if status == "allowed" else self._fallback
         return status
 
     def fetch(self) -> list[RawNotification]:
-        """Read from primary when allowed; request once if unspecified; fall back on denial or error."""
+        """Read from primary when allowed; request once if unspecified; fall back with backoff on denial."""
+        now = self._clock()
+        if self._last_status in {"denied", "unavailable"} and now < self._next_probe_at:
+            self._active = self._fallback
+            return self._fallback.fetch()
         status = self._primary.status()
+        self._last_status = status
         if status == "unspecified" and not self._asked_once:
             status = self.request_access()
+        elif status in {"denied", "unavailable"}:
+            self._next_probe_at = now + self._backoff_s
+        else:
+            self._next_probe_at = 0.0
         if status == "allowed":
             try:
                 items = self._primary.fetch()

@@ -37,7 +37,7 @@ RESUME_AFTER_S = 1.5
 
 RepeatAction = Literal["click", "press", "scroll"]
 StopKind = Literal["gone", "text", "count", "time"]
-RepeatEnd = Literal["condition", "gone", "count", "time", "declined", "refused", "failed", "stopped", "limit"]
+RepeatEnd = Literal["condition", "gone", "count", "time", "declined", "refused", "failed", "stopped", "limit", "review"]
 
 _NUMBER_WORDS: dict[str, int] = {
     "a": 1,
@@ -376,9 +376,23 @@ def find_target(name: str, seen: Snapshot) -> Element | None:
 
     exact = [e for e in usable if normalise_control_name(e.name) == wanted]
     if exact:
-        return exact[0]
+        first = exact[0]
+        if any(
+            first.rect.area > 0 and other.rect.area > 0 and first.rect.intersect(other.rect).area == 0
+            for other in exact[1:]
+        ):
+            return None
+        return first
     fuzzy = [e for e in usable if e.ocr and words_match(wanted, normalise_control_name(e.name), allow_fuzzy=True)]
-    return fuzzy[0] if fuzzy else None
+    if fuzzy:
+        first = fuzzy[0]
+        if any(
+            first.rect.area > 0 and other.rect.area > 0 and first.rect.intersect(other.rect).area == 0
+            for other in fuzzy[1:]
+        ):
+            return None
+        return first
+    return None
 
 
 def _snapshot_text(seen: Snapshot) -> str:
@@ -587,6 +601,8 @@ class RepeatRunner:
                 if saved_ui is not None:
                     self._hands._ui = saved_ui  # type: ignore[attr-defined]  # restore original _ui hook on hands
 
+            if outcome.requires_review:
+                return RepeatResult(rounds, "review", outcome.text)
             if outcome.limit:
                 return RepeatResult(rounds, "limit", f"Stopped after {_plural(rounds)}: {outcome.limit}.")
             if outcome.refused:

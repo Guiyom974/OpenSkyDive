@@ -77,13 +77,16 @@ class Board:
             self._marks.pop(self._order.pop(0), None)
         return mark_id
 
-    def expire(self) -> None:
-        """Remove every mark whose own lifetime has ended."""
+    def expire(self) -> bool:
+        """Remove every mark whose own lifetime has ended; return whether any mark was removed."""
         now = self._clock()
         expired = [mark_id for mark_id in self._order if self._marks[mark_id].expires_at <= now]
+        if not expired:
+            return False
         for mark_id in expired:
             self._marks.pop(mark_id, None)
             self._order.remove(mark_id)
+        return True
 
     def items(self) -> tuple[Mark, ...]:
         """Return the still-live marks in insertion order, dropping what its own clock has ended."""

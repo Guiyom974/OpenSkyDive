@@ -27,6 +27,8 @@ CONTINUE_PROMPT = (
 )
 # A cut-off answer is continued at most this many times, so a model that never stops cannot fill the chat.
 MAX_CONTINUATIONS = 3
+# Bound retained in-memory turns so long sessions never accumulate unbounded RAM (CR52).
+MAX_HISTORY_CHARS = BIG.prompt * 2
 SYSTEM = (
     "You are the assistant in the chat window of OpenSkyDive, running entirely on the user's own computer. "
     "You cannot see the screen or act on the computer from this chat; you only talk. "
@@ -42,7 +44,12 @@ class Conversation:
     """The messages of one chat, and the requests that continue it."""
 
     def __init__(
-        self, client: httpx.Client, budget_chars: int = BIG.prompt, answer_tokens: int = ANSWER_TOKENS
+        self,
+        client: httpx.Client,
+        budget_chars: int = BIG.prompt,
+        answer_tokens: int = ANSWER_TOKENS,
+        *,
+        model: str = "",
     ) -> None:
         """Start an empty conversation.
 
@@ -50,8 +57,10 @@ class Conversation:
             client: Loopback client of the brain server.
             budget_chars: The most characters of history sent with a request.
             answer_tokens: The most tokens of one reply.
+            model: Optional model identifier to include in OpenAI-compatible requests (CR52).
         """
         self._client, self._budget, self._answer = client, budget_chars, answer_tokens
+        self._model = model
         self._turns: list[dict[str, str]] = []
         self._lock = threading.Lock()
 
@@ -107,12 +116,14 @@ class Conversation:
                     nonlocal finish
                     finish = reason
 
-                body = {
+                body: dict[str, object] = {
                     "messages": messages,
                     "max_tokens": self._answer,
                     # Qwen4 thinks before answering unless told not to; a chat wants the answer.
                     "reasoning_effort": "none",
                 }
+                if self._model:
+                    body["model"] = self._model
                 part = chat(self._client, body, check, piece, on_finish=heard)
                 reply += part
                 # An answer cut off at the output limit is continued where it stopped (CR35), a bounded number of
@@ -138,7 +149,19 @@ class Conversation:
             reply = "".join(written)
         with self._lock:
             self._turns.append({"role": "assistant", "content": reply})
+            self._trim_history_locked()
         return reply
+
+    def _trim_history_locked(self) -> None:
+        """Drop oldest turn pairs when stored history exceeds :data:`MAX_HISTORY_CHARS`."""
+        total = sum(len(turn["content"]) for turn in self._turns)
+        cap = max(MAX_HISTORY_CHARS, self._budget * 2)
+        while len(self._turns) > 2 and total > cap:
+            removed = self._turns.pop(0)
+            total -= len(removed["content"])
+        while len(self._turns) > 1 and self._turns[0]["role"] != "user":
+            removed = self._turns.pop(0)
+            total -= len(removed["content"])
 
     def _take_back(self) -> None:
         with self._lock:

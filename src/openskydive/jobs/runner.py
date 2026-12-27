@@ -246,7 +246,7 @@ class JobRunner:
 
 def _front(desk: JobDesk) -> Front:
     window = desk.observe("", beyond=False).active
-    if window is None:
+    if window is None or desk._policy.is_sensitive(window):
         return Front()
     try:
         address = desk.front_address()

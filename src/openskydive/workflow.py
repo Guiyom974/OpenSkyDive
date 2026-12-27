@@ -21,6 +21,7 @@ from openskydive.documents import DocumentError
 from openskydive.errands import Errand, ErrandError, Mail, Note, Writer, in_user_words, may_have_parts
 from openskydive.guard import GuardDead, Interrupted, Stopped
 from openskydive.helpers import Helper, HelperError
+from openskydive.limits import Constraints
 from openskydive.pages import SITES, Page, Site, headlines, is_address
 from openskydive.sandbox import SandboxError
 from openskydive.state import clean, words
@@ -281,6 +282,19 @@ class Workflow:
 
     def _mail(self, args: dict[str, str], work: _Progress, desk: Desk, plan: Callable[[str], None]) -> Outcome:
         to = args["to"].strip()
+        if to and (excluded := Constraints().update(work.said).excluded_targets):
+            from openskydive import language
+
+            folded_to = language.fold(to).casefold()
+            for blocked in excluded:
+                folded_b = language.fold(blocked).casefold().strip()
+                if folded_b and re.search(rf"(?<!\w){re.escape(folded_b)}(?!\w)", folded_to):
+                    return Outcome(
+                        "failed",
+                        f'you said not to send or address anything to "{clean(blocked, 40)}"',
+                        refused=True,
+                        effect=EffectStatus.NOT_DISPATCHED,
+                    )
         if not words(to) <= words(work.said):
             # A name that the user never said can only come from a page or from the model's imagination.
             log.warning("left out a recipient that the user did not name")

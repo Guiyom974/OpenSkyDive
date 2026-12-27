@@ -13,7 +13,7 @@ from typing import Literal
 import numpy as np
 import sounddevice as sd
 
-from openskydive import agents_voice, background, notifications, ocr, office, pipes, sandbox, screens, windows
+from openskydive import agents_voice, background, notifications, ocr, office, pipes, sandbox, screens, win32, windows
 from openskydive.audio import AudioError, Microphone, default_devices
 from openskydive.browser_bridge import (
     BROWSER_NAMES,
@@ -29,14 +29,19 @@ from openskydive.chat import probe
 from openskydive.config import Config
 from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
 from openskydive.experience import ExperienceStore
+from openskydive.geometry import Layout, Point
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
 from openskydive.lineup import brain_reserve, memory_mib, plan_lineup
 from openskydive.loopback import brain_base_url, local_client
 from openskydive.mcp_server import NOT_RUNNING, ask_app
 from openskydive.paths import CONFIG_PATH, EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
-from openskydive.redact import holds_key
+from openskydive.policy import SECRET_APPS, Policy, Tier, holds_secret, is_secret_field
+from openskydive.redact import holds_key, mask
+from openskydive.scope import Scope
 from openskydive.skills import find_skills
+from openskydive.state import Element, Window, clean
+from openskydive.uia import Uia, UiaError
 from openskydive.voice import live_words_enabled
 
 Level = Literal["ok", "note", "problem"]
@@ -572,7 +577,211 @@ _CATEGORIES = {
     "Brain": "brain",
     "Memory": "memory",
     "Line-up": "line_up",
+    "Exposure": "exposure",
 }
+
+
+def _safe_control_dict(element: Element) -> dict[str, object]:
+    """Return a sanitized description of a UIA control, masking secrets and password values (CR58)."""
+    secret = is_secret_field(element) or element.password
+    raw_name = clean(element.name, 120)
+    shown_name = "[masked]" if (holds_key(raw_name) or holds_secret(raw_name)) else mask(raw_name)
+    raw_value = clean(element.value, 120) if element.value else ""
+    shown_value = (
+        "[masked]"
+        if (secret or (raw_value and (holds_key(raw_value) or holds_secret(raw_value))))
+        else (mask(raw_value) if raw_value else "")
+    )
+    return {
+        "type": element.type,
+        "name": shown_name,
+        "rect": list(element.rect),
+        "password": element.password,
+        "secret_field": secret,
+        "value": shown_value,
+        "patterns": sorted(element.patterns),
+    }
+
+
+def probe_point(
+    x: int,
+    y: int,
+    config: Config,
+    *,
+    layout: Layout | None = None,
+    root_at: Callable[[Point], int] = windows.root_at,
+    describe_window: Callable[[int], Window] = windows.describe,
+    element_at: Callable[[Point, int], Element | None] | None = None,
+    is_capture_blocked: Callable[[int], bool] = win32.capture_blocked,
+    scope: Scope | None = None,
+) -> dict[str, object]:
+    """Inspect ``(x, y)`` read-only: monitor, window flags, masked control, and ``Policy.click`` tier (CR58).
+
+    Never injects input, never clicks, and never reads controls inside blocked, password-manager, elevated, or
+    capture-blocked windows.
+    """
+    point = Point(x, y)
+    active_layout = layout or screens.read_layout()
+    monitor = next((m for m in active_layout.monitors if m.rect.contains(point)), None)
+    monitor_info: dict[str, object] | None = (
+        {
+            "name": active_layout.name_of(monitor),
+            "device": monitor.device,
+            "rect": list(monitor.rect),
+            "scale": monitor.scale,
+            "primary": monitor.primary,
+        }
+        if monitor is not None
+        else None
+    )
+    hwnd = root_at(point)
+    win = describe_window(hwnd) if hwnd else None
+    policy = Policy("", config.blocked_windows)
+    out_of_scope = bool(
+        scope is not None
+        and (not scope.holds_point(point, active_layout) or (win is not None and not scope.holds(win, active_layout)))
+    )
+    if win is None:
+        return {
+            "point": {"x": x, "y": y},
+            "monitor": monitor_info,
+            "window": None,
+            "control": None,
+            "policy": {
+                "tier": Tier.REFUSE.name,
+                "why": "no window at this point",
+                "lasting": False,
+                "out_of_scope": out_of_scope,
+            },
+        }
+    blocked = policy._matches_blocked(win.title, win.exe)
+    secret_app = win.exe.casefold() in SECRET_APPS
+    elevated = bool(win.elevated)
+    sensitive = policy.is_sensitive(win)
+    cap_blocked = bool(is_capture_blocked(win.hwnd))
+    protected = sensitive or cap_blocked
+    control: Element | None = None
+    if not protected:
+        if element_at is not None:
+            control = element_at(point, win.hwnd)
+        else:
+            uia: Uia | None = None
+            try:
+                uia = Uia()
+                control = uia.at_point(point, win.hwnd)
+            except (UiaError, OSError):
+                control = None
+            finally:
+                if uia is not None:
+                    uia.close()
+    verdict = policy.click(control, win)
+    if out_of_scope and verdict.tier < Tier.REFUSE:
+        tier_name, why, lasting = Tier.REFUSE.name, "this point is outside the active scope", False
+    else:
+        tier_name, why, lasting = verdict.tier.name, verdict.why, verdict.lasting
+    window_info: dict[str, object] = {
+        "hwnd": win.hwnd,
+        "exe": win.exe,
+        "title": "[masked]" if protected else mask(clean(win.title, 160)),
+        "rect": list(win.rect),
+        "blocked": blocked,
+        "secret_app": secret_app,
+        "elevated": elevated,
+        "sensitive": sensitive,
+        "capture_blocked": cap_blocked,
+        "out_of_scope": out_of_scope,
+    }
+    return {
+        "point": {"x": x, "y": y},
+        "monitor": monitor_info,
+        "window": window_info,
+        "control": _safe_control_dict(control) if control is not None else None,
+        "policy": {"tier": tier_name, "why": why, "lasting": lasting, "out_of_scope": out_of_scope},
+    }
+
+
+def exposure_audit(
+    config: Config,
+    *,
+    list_windows: Callable[[], Sequence[Window]] = windows.list_windows,
+    is_capture_blocked: Callable[[int], bool] = win32.capture_blocked,
+) -> dict[str, int]:
+    """Classify visible windows into privacy exposure counts only: zero titles, URLs, or text (CR58)."""
+    policy = Policy("", config.blocked_windows)
+    seen = list(list_windows())
+    readable = 0
+    sensitive_secret_apps = 0
+    blocked_windows = 0
+    elevated_windows = 0
+    capture_blocked_windows = 0
+    protected_total = 0
+    for win in seen:
+        is_secret_app = win.exe.casefold() in SECRET_APPS
+        is_blocked = policy._matches_blocked(win.title, win.exe)
+        is_elevated = bool(win.elevated)
+        is_cap = bool(is_capture_blocked(win.hwnd))
+        if is_secret_app:
+            sensitive_secret_apps += 1
+        if is_blocked:
+            blocked_windows += 1
+        if is_elevated:
+            elevated_windows += 1
+        if is_cap:
+            capture_blocked_windows += 1
+        if is_secret_app or is_blocked or is_elevated or is_cap:
+            protected_total += 1
+        else:
+            readable += 1
+    return {
+        "total_windows": len(seen),
+        "readable": readable,
+        "protected_total": protected_total,
+        "sensitive_secret_apps": sensitive_secret_apps,
+        "blocked_windows": blocked_windows,
+        "elevated_windows": elevated_windows,
+        "capture_blocked_windows": capture_blocked_windows,
+    }
+
+
+def check_exposure(
+    config: Config,
+    *,
+    list_windows: Callable[[], Sequence[Window]] = windows.list_windows,
+    is_capture_blocked: Callable[[int], bool] = win32.capture_blocked,
+) -> Iterator[Finding]:
+    """Yield one categories-and-counts exposure summary without naming any window title or text (CR58)."""
+    counts = exposure_audit(config, list_windows=list_windows, is_capture_blocked=is_capture_blocked)
+    yield Finding(
+        "ok",
+        "Exposure",
+        f"{counts['readable']} readable, {counts['protected_total']} protected "
+        f"({counts['sensitive_secret_apps']} secret-app, {counts['blocked_windows']} blocked, "
+        f"{counts['elevated_windows']} elevated, {counts['capture_blocked_windows']} capture-blocked) "
+        f"out of {counts['total_windows']} visible window(s)",
+    )
+
+
+def run_exposure(
+    config: Config,
+    *,
+    as_json: bool = False,
+    list_windows: Callable[[], Sequence[Window]] = windows.list_windows,
+    is_capture_blocked: Callable[[int], bool] = win32.capture_blocked,
+) -> int:
+    """Print the read-only exposure self-audit (categories and counts only, nothing written to disk, CR58)."""
+    counts = exposure_audit(config, list_windows=list_windows, is_capture_blocked=is_capture_blocked)
+    if as_json:
+        print(json.dumps({"exposure": counts}, indent=2, ensure_ascii=False))
+        return 0
+    print("Exposure self-audit (categories and counts only; no window titles or contents):")
+    print(f"  Visible windows total:   {counts['total_windows']}")
+    print(f"  Readable windows:        {counts['readable']}")
+    print(f"  Protected windows total: {counts['protected_total']}")
+    print(f"    Secret / password apps:  {counts['sensitive_secret_apps']}")
+    print(f"    Blocked (exe / title):   {counts['blocked_windows']}")
+    print(f"    Elevated (admin):        {counts['elevated_windows']}")
+    print(f"    Capture-blocked (WDA):   {counts['capture_blocked_windows']}")
+    return 0
 
 
 def _category(subject: str) -> str:
@@ -605,14 +814,21 @@ def readiness_snapshot(findings: Sequence[Finding]) -> dict[str, object]:
     }
 
 
-def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | None = None) -> int:
+def run_checks(
+    config: Config,
+    *,
+    as_json: bool = False,
+    snapshot_path: Path | None = None,
+    exposure: bool = False,
+) -> int:
     """Run all checks, print the findings, and return 1 if something needs fixing.
 
     With ``as_json`` one JSON object with the findings (each problem carrying its safe ``fix``) and the readiness
     snapshot is printed instead of text (R16). When ``snapshot_path`` is given, the categories-only snapshot is written
-    there as ``readiness.json``.
+    there as ``readiness.json``. When ``exposure`` is ``True``, window exposure counts (categories only, never titles
+    or text) are included (CR58).
     """
-    checks: tuple[Callable[[], Iterator[Finding]], ...] = (
+    checks: list[Callable[[], Iterator[Finding]]] = [
         check_models,
         check_gpu,
         lambda: check_audio(config),
@@ -635,7 +851,25 @@ def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | N
         lambda: check_bridge(config),
         lambda: check_mcp(config),
         lambda: check_coding_agents(config),
-    )
+    ]
+    exposure_counts: dict[str, int] | None = None
+    if exposure:
+        exposure_counts = exposure_audit(config)
+        counts = exposure_counts
+        checks.append(
+            lambda: iter(
+                [
+                    Finding(
+                        "ok",
+                        "Exposure",
+                        f"{counts['readable']} readable, {counts['protected_total']} protected "
+                        f"({counts['sensitive_secret_apps']} secret-app, {counts['blocked_windows']} blocked, "
+                        f"{counts['elevated_windows']} elevated, {counts['capture_blocked_windows']} capture-blocked) "
+                        f"out of {counts['total_windows']} visible window(s)",
+                    )
+                ]
+            )
+        )
     all_findings: list[Finding] = []
     for check in checks:
         try:
@@ -648,7 +882,7 @@ def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | N
         snapshot_path.parent.mkdir(parents=True, exist_ok=True)
         snapshot_path.write_text(json.dumps(snapshot, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if as_json:
-        payload = {
+        payload: dict[str, object] = {
             "ready": not problems,
             "problems": problems,
             "findings": [
@@ -657,6 +891,8 @@ def run_checks(config: Config, *, as_json: bool = False, snapshot_path: Path | N
             ],
             "readiness": snapshot,
         }
+        if exposure_counts is not None:
+            payload["exposure"] = exposure_counts
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return 1 if problems else 0
     for finding in all_findings:

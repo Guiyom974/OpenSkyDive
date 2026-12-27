@@ -210,12 +210,22 @@ def opener_of(path: Path) -> str:
     return PureWindowsPath(buffer.value).name.casefold()
 
 
+def is_unsafe_windows_path(raw: str) -> bool:
+    """Return whether ``raw`` contains NUL bytes, a UNC share (``\\\\server\\...``), or a Windows device path."""
+    if not raw or "\x00" in raw:
+        return True
+    normalized = raw.replace("/", "\\")
+    return normalized.startswith("\\\\")
+
+
 def open_file(path: Path, roots: list[Path]) -> None:
     """Open ``path`` with its usual program.
 
     Raises:
-        PermissionError: for programs and scripts, and for anything outside the user's folders.
+        PermissionError: for unsafe UNC/device/NUL paths, programs and scripts, or anything outside user folders.
     """
+    if is_unsafe_windows_path(str(path)):
+        raise PermissionError("UNC, device, and NUL-bearing paths are not allowed")
     real = path.resolve()
     if real.suffix.lower().lstrip(".") in BLOCKED_TYPES:
         raise PermissionError("programs and scripts are not opened by name")

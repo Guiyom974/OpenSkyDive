@@ -222,7 +222,10 @@ def _is_reparse_or_link(path: Path) -> bool:
 
 
 def _has_network_or_device_prefix(raw: str) -> bool:
-    return raw.startswith(_NETWORK_PREFIXES) or raw.startswith(("\\\\?\\", "\\\\.\\"))
+    if "\x00" in raw:
+        return True
+    normalized = raw.replace("/", "\\")
+    return normalized.startswith("\\\\")
 
 
 def _check_no_links_in_chain(path: Path, *, stop_at: Path | None = None) -> None:
@@ -414,20 +417,41 @@ class SubprocessAgentRunner:
         truncated = False
         err_truncated = False
         err_cap = min(max_output_bytes, MAX_STDERR_BYTES)
-        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        with tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as out:
             src.write(stdin)
             src.seek(0)
+            err_buf = bytearray()
+            err_state = {"truncated": False}
+
+            def _drain_stderr(stream: Any) -> None:
+                try:
+                    while True:
+                        chunk = stream.read(_DRAIN_CHUNK)
+                        if not chunk:
+                            break
+                        room = err_cap - len(err_buf)
+                        if room > 0:
+                            err_buf.extend(chunk[:room])
+                            if len(chunk) > room:
+                                err_state["truncated"] = True
+                        else:
+                            err_state["truncated"] = True
+                except OSError:
+                    return
+
             try:
                 proc = subprocess.Popen(
                     args,
                     stdin=src,
                     stdout=out,
-                    stderr=err,
+                    stderr=subprocess.PIPE,
                     cwd=cwd,
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
             except OSError as exc:
                 return AgentRunResult(out="", err=f"{Path(args[0]).stem} could not be started: {exc}", code=-1)
+            err_reader = threading.Thread(target=_drain_stderr, args=(proc.stderr,), name="agent-stderr", daemon=True)
+            err_reader.start()
             deadline = time.monotonic() + timeout_s
             try:
                 while True:
@@ -439,27 +463,22 @@ class SubprocessAgentRunner:
                     if _file_size(out) >= max_output_bytes:
                         truncated = True
                         break
-                    if _file_size(err) > err_cap:
-                        # Chatty debug/progress stderr must not abort a stdout answer: keep only the first err_cap
-                        # bytes, drop the rest, and let the run continue with bounded disk use.
-                        err_truncated = True
-                        _drain_past(err, err_cap)
                     if time.monotonic() > deadline:
                         timed_out = True
                         break
             finally:
                 if proc.poll() is None:
                     _kill_tree(proc)
+                err_reader.join(timeout=1.0)
+                if proc.stderr is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stderr.close()
             if _file_size(out) > max_output_bytes:
                 truncated = True
-            if _file_size(err) > err_cap:
-                # The process may have written past the cap between the last poll and the kill/exit.
-                err_truncated = True
-                _drain_past(err, err_cap)
+            err_truncated = err_state["truncated"]
             out.seek(0)
-            err.seek(0)
             raw_out = out.read(max_output_bytes)
-            raw_err = err.read(err_cap)
+            raw_err = bytes(err_buf)
             code = proc.returncode if proc.returncode is not None else -1
             return AgentRunResult(
                 out=raw_out.decode("utf-8", errors="replace"),
@@ -750,22 +769,57 @@ class AgentVoiceService:
                 log.info("no screen picture for the coding agent: %s", exc)
                 shot = None
         shot_file: Path | None = None
+        base_prompt = prompt
         if shot is not None:
-            shot_file = Path(tempfile.gettempdir()) / f"openskydive-screen-{os.getpid()}-{int(time.time() * 1000)}.jpg"
+            try:
+                from openskydive.paths import DATA_DIR
+                from openskydive.remote import _restrict_windows_acl
+
+                private_tmp = DATA_DIR / "tmp"
+                private_tmp.mkdir(parents=True, exist_ok=True)
+                with contextlib.suppress(OSError):
+                    private_tmp.chmod(0o700)
+                _restrict_windows_acl(private_tmp)
+                with tempfile.NamedTemporaryFile(
+                    prefix="openskydive-screen-", suffix=".jpg", dir=private_tmp, delete=False
+                ) as temp_shot:
+                    temp_shot.write(shot.jpeg)
+                    shot_file = Path(temp_shot.name)
+                with contextlib.suppress(OSError):
+                    shot_file.chmod(0o600)
+                _restrict_windows_acl(shot_file)
+            except OSError as exc:
+                log.info("could not save the screen picture: %s", exc)
+                shot, shot_file = None, None
+        if shot is not None and shot_file is not None:
             control_note = f" Visible controls: {clean(shot.controls, 600)}." if shot.controls else ""
             prompt = (
-                f'{prompt}\n\nA screenshot of the active window "{clean(shot.title, 120)}" is attached as '
+                f'{base_prompt}\n\nA screenshot of the active window "{clean(shot.title, 120)}" is attached as '
                 f"{shot_file}.{control_note} Blocked windows and password fields are painted over."
             )
             if len(prompt) > MAX_PROMPT_CHARS:
+                with contextlib.suppress(OSError):
+                    shot_file.unlink()
                 return Outcome(
                     "failed", "The prompt is too long to send to the coding agent.", effect=EffectStatus.NOT_DISPATCHED
+                ), None
+            # Re-run secret detection after appending window title and control names so screen text never leaks keys.
+            if holds_secret(prompt) or mask(prompt) != prompt:
+                with contextlib.suppress(OSError):
+                    shot_file.unlink()
+                return Outcome(
+                    "failed",
+                    "The screen title or controls look like they contain a key, so I did not send it.",
+                    effect=EffectStatus.NOT_DISPATCHED,
                 ), None
 
         needs_ask = cmd.agent not in self._consented or cmd.has_web_text or project.agent_write or shot is not None
         if needs_ask and self._may_send is not None:
             verdict = self._may_send(title, place, prompt, cmd.has_web_text, project.agent_write, display_project, shot)
             if verdict is not None:
+                if shot_file is not None:
+                    with contextlib.suppress(OSError):
+                        shot_file.unlink()
                 return verdict, None
             self._consented.add(cmd.agent)
         elif needs_ask:
@@ -778,6 +832,9 @@ class AgentVoiceService:
             if report.ok:
                 self._flag_cache[cache_key] = report
         if not report.ok:
+            if shot_file is not None:
+                with contextlib.suppress(OSError):
+                    shot_file.unlink()
             missing = ", ".join(report.missing)
             return (
                 Outcome(
@@ -791,13 +848,6 @@ class AgentVoiceService:
         args = build_command(cmd.agent, exe, root, write=project.agent_write, flags=report)
         if on_progress is not None:
             on_progress(_speak(f"{title} is working on {display_project}", lang))
-
-        if shot is not None and shot_file is not None:
-            try:
-                shot_file.write_bytes(shot.jpeg)
-            except OSError as exc:
-                log.info("could not save the screen picture: %s", exc)
-                shot, shot_file = None, None
 
         started = time.monotonic()
         try:

@@ -51,10 +51,11 @@ SHEETS_TITLE = re.compile(r"\s+-\s+Google (?:Drive|Sheets)\b.*$")
 class StepError(RuntimeError):
     """A step of a macro did not work. ``fatal`` means that going on with the next row makes no sense."""
 
-    def __init__(self, text: str, *, fatal: bool = False) -> None:
+    def __init__(self, text: str, *, fatal: bool = False, requires_review: bool = False) -> None:
         """Keep the reason, which the user will hear."""
         super().__init__(text)
-        self.fatal = fatal
+        self.fatal = fatal or requires_review
+        self.requires_review = requires_review
 
 
 def _need(stop: Outcome | None) -> None:
@@ -401,6 +402,7 @@ class WebDesk(Desktop):
             except BridgeError as exc:
                 raise StepError(str(exc)) from exc
         window = self._front_browser()
+        _need(self._approve(self._policy.read(window)))
         address = self._uia.address(window.hwnd)
         links, areas = self._uia.links(window.hwnd)
         if problem := page_problem("", [link.value for link in links]):
@@ -483,6 +485,8 @@ class WebDesk(Desktop):
         if len(fields) != 1:
             return False
         outcome = self.perform(Call("write", {"element": fields[0].id, "text": text, "mode": mode}), seen, name)
+        if outcome.requires_review:
+            raise StepError(outcome.text, fatal=True, requires_review=True)
         if outcome.status == "declined":
             _need(outcome)
         if outcome.status == "failed":
@@ -641,8 +645,20 @@ def _mark_of(table: Table, row: int, letter: str) -> str | None:
 
 
 def _called(name: str, links: tuple[Element, ...]) -> Element | None:
-    """Return the first link with exactly this name, or else the first whose name contains it."""
+    """Return the unique link with this name, or fail if several distinct links share the same name (CR52)."""
     wanted = word_list(name)
     exact = [link for link in links if word_list(link.name) == wanted]
     part = [link for link in links if wanted and set(wanted) <= set(word_list(link.name))]
-    return next(iter(exact or part), None)
+    candidates = exact or part
+    if not candidates:
+        return None
+    if len(candidates) > 1:
+        # Two distinct destinations or non-overlapping rects with the same label are ambiguous; never click blindly.
+        first = candidates[0]
+        if any(
+            (other.value and first.value and other.value != first.value)
+            or (first.rect.area > 0 and other.rect.area > 0 and first.rect.intersect(other.rect).area == 0)
+            for other in candidates[1:]
+        ):
+            raise StepError(f'there are {len(candidates)} different links called "{clean(name, 60)}"')
+    return candidates[0]

@@ -258,22 +258,36 @@ class Reminders:
         """Keep the items in ``path``."""
         self._path = path
         self.damaged = False
+        self._cache_stat: tuple[int, int] | None = None
+        self._cache_items: list[Item] = []
 
     # --- the file ---
 
     def load(self) -> list[Item]:
         """Return the items. A damaged file is set aside and reported once through :attr:`damaged`."""
-        if not self._path.exists():
+        try:
+            st = self._path.stat()
+        except OSError:
+            self._cache_stat = None
+            self._cache_items = []
             return []
+        stat_key = (st.st_mtime_ns, st.st_size)
+        if self._cache_stat == stat_key:
+            return list(self._cache_items)
         try:
             data = json.loads(self._path.read_text(encoding="utf-8"))
-            return [Item(**entry) for entry in data["items"]]
+            items = [Item(**entry) for entry in data["items"]]
+            self._cache_stat = stat_key
+            self._cache_items = list(items)
+            return items
         except (OSError, ValueError, KeyError, TypeError) as exc:
             aside = self._path.with_suffix(f".damaged-{int(dt.datetime.now().timestamp())}")
             try:
                 self._path.replace(aside)
             except OSError:
                 log.warning("the reminders file cannot be set aside: %s", type(exc).__name__)
+            self._cache_stat = None
+            self._cache_items = []
             self.damaged = True
             return []
 
@@ -283,6 +297,13 @@ class Reminders:
         temporary = self._path.with_suffix(".tmp")
         temporary.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         temporary.replace(self._path)
+        try:
+            st = self._path.stat()
+            self._cache_stat = (st.st_mtime_ns, st.st_size)
+            self._cache_items = list(items)
+        except OSError:
+            self._cache_stat = None
+            self._cache_items = []
 
     def _add(self, item: Item) -> None:
         items = self.load()
@@ -294,9 +315,15 @@ class Reminders:
         """Delete everything and return how many items were removed (used by "wipe my data")."""
         count = len(self.load())
         self._path.unlink(missing_ok=True)
+        self._cache_stat = None
+        self._cache_items = []
         return count
 
     # --- what is due ---
+
+    def has_due(self, now: dt.datetime) -> bool:
+        """Return whether any untold item is due at ``now`` using the stat-validated cache (CR54)."""
+        return any(not i.told and i.left(now) <= 0 for i in self.load())
 
     def due(self, now: dt.datetime) -> list[Item]:
         """Return the items that are due and were not told yet, and mark them told."""

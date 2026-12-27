@@ -25,7 +25,7 @@ from PIL import Image, ImageChops
 from openskydive import screens
 from openskydive.geometry import Rect
 from openskydive.language import fold
-from openskydive.state import clean, word_list
+from openskydive.state import clean, secret_name, word_list
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -160,8 +160,9 @@ def phrase_clusters(lines: Sequence[OcrLine], words: Sequence[OcrWord] = ()) -> 
 
 
 def is_password_label(label: str) -> bool:
-    """Return whether ``label`` names a password or PIN field ("password", "mot de passe", "PIN")."""
-    return bool(_PASSWORD_LABEL_RE.search(fold(label)))
+    """Return whether ``label`` names a password, PIN, key, token, or secret field."""
+    folded = fold(label)
+    return bool(_PASSWORD_LABEL_RE.search(folded)) or secret_name(label) or secret_name(folded)
 
 
 def _edit_distance_le_1(first: str, second: str) -> bool:

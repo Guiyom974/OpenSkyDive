@@ -10,14 +10,17 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
-from urllib.parse import urlunsplit
+from urllib.parse import urlencode, urlunsplit
 
 from openskydive.config import Config
 from openskydive.guard import TALK_KEYS
 from openskydive.keys import UnknownKeyError, parse
 from openskydive.language import fold
 from openskydive.ocr import words_match
+from openskydive.pages import BROWSERS as _BROWSERS
+from openskydive.policy import holds_secret
 from openskydive.recent import Recent
+from openskydive.redact import holds_key
 from openskydive.state import ACTIONABLE, Element, Snapshot, word_list
 from openskydive.tools import Call
 
@@ -54,20 +57,34 @@ SETTINGS_PAGES = {
 
 _SETTINGS = re.compile(r"(?:open|show|go to)(?: me)?(?: the)?(?: windows(?= (?!update)))? (.+?) settings(?: page)?")
 _POLITE = re.compile(
-    r"^(?:(?:please|now|ok|okay|hey|can you|could you|would you)\s+)+|\s+(?:please|now|for me|a bit|a little)$"
+    r"^(?:(?:please|now|ok|okay|hey|can you|could you|would you)[,\s]+)+|\s+(?:please|now|for me|a bit|a little)$",
+    re.IGNORECASE,
 )
 _SHORTCUTS = {
     "undo": "ctrl+z", "undo that": "ctrl+z", "undo it": "ctrl+z", "redo": "ctrl+y", "redo that": "ctrl+y",
-    "copy": "ctrl+c", "copy that": "ctrl+c", "copy this": "ctrl+c", "select all": "ctrl+a",
-    "select everything": "ctrl+a",
-    "zoom in": "ctrl+plus", "zoom out": "ctrl+minus", "go back": "alt+left", "go forward": "alt+right",
+    "copy": "ctrl+c", "copy that": "ctrl+c", "copy this": "ctrl+c",
+    "cut": "ctrl+x", "cut that": "ctrl+x", "cut this": "ctrl+x",
+    "select all": "ctrl+a", "select everything": "ctrl+a",
+    "print": "ctrl+p", "print this": "ctrl+p", "print the page": "ctrl+p", "print page": "ctrl+p",
+    "new window": "ctrl+n", "open a new window": "ctrl+n", "open new window": "ctrl+n",
+    "zoom in": "ctrl+plus", "zoom out": "ctrl+minus",
+    "reset zoom": "ctrl+0", "actual size": "ctrl+0", "default zoom": "ctrl+0",
+    "find on page": "ctrl+f", "find in page": "ctrl+f", "search on page": "ctrl+f",
+    "go back": "alt+left", "go forward": "alt+right",
     "page down": "pagedown", "page up": "pageup", "show the desktop": "win+d", "show desktop": "win+d",
 }  # fmt: skip
 _IN_BROWSER = {
-    "new tab": "ctrl+t", "open a new tab": "ctrl+t", "next tab": "ctrl+tab", "refresh": "f5", "refresh the page": "f5",
-    "reload": "f5", "reload the page": "f5", "previous tab": "ctrl+shift+tab", "last tab": "ctrl+9",
-    "close tab": "ctrl+w", "close the tab": "ctrl+w", "close this tab": "ctrl+w", "reopen tab": "ctrl+shift+t",
-    "reopen the tab": "ctrl+shift+t", "reopen the last tab": "ctrl+shift+t", "reopen the closed tab": "ctrl+shift+t",
+    "new tab": "ctrl+t", "open a new tab": "ctrl+t", "next tab": "ctrl+tab",
+    "refresh": "f5", "refresh the page": "f5", "reload": "f5", "reload the page": "f5",
+    "hard refresh": "ctrl+shift+r", "hard reload": "ctrl+shift+r", "force refresh": "ctrl+shift+r",
+    "previous tab": "ctrl+shift+tab", "last tab": "ctrl+9",
+    "close tab": "ctrl+w", "close the tab": "ctrl+w", "close this tab": "ctrl+w",
+    "reopen tab": "ctrl+shift+t", "reopen the tab": "ctrl+shift+t", "reopen closed tab": "ctrl+shift+t",
+    "reopen the last tab": "ctrl+shift+t", "reopen the closed tab": "ctrl+shift+t",
+    "open history": "ctrl+h", "show history": "ctrl+h", "browser history": "ctrl+h",
+    "open downloads": "ctrl+j", "show downloads": "ctrl+j", "downloads": "ctrl+j",
+    "bookmark this page": "ctrl+d", "bookmark page": "ctrl+d", "bookmark this": "ctrl+d", "add bookmark": "ctrl+d",
+    "focus address bar": "ctrl+l", "address bar": "ctrl+l", "copy address": "ctrl+l", "select address bar": "ctrl+l",
 }  # fmt: skip
 # In a browser these keys open bookmarks, page information or the source text instead.
 _IN_EDITOR = {
@@ -75,7 +92,6 @@ _IN_EDITOR = {
     "italic": "ctrl+i", "make it italic": "ctrl+i", "make that italic": "ctrl+i", "make this italic": "ctrl+i",
     "underline": "ctrl+u", "underline it": "ctrl+u", "underline that": "ctrl+u", "underline this": "ctrl+u",
 }  # fmt: skip
-_BROWSERS = frozenset({"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe"})
 
 _AGAIN = frozenset({"again", "once more", "one more time", "do it again", "do that again", "repeat that", "repeat"})
 _MORE = frozenset({"more", "a little more", "a bit more", "some more", "further", "keep going", "keep scrolling"})
@@ -115,6 +131,27 @@ _FILE_ENDINGS = frozenset(
 # A spoken site name becomes <name>.com, which the policy accepts only because the user said that name.
 _SITE_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,40}")
 
+# Unambiguous web properties opened directly without a model call (CR56). Desktop apps still win if installed
+# locally unless explicitly qualified ("website" / "in a new tab").
+WEB_PROPERTIES: dict[str, tuple[str, str]] = {
+    "gmail": ("https://mail.google.com", "Gmail"),
+    "youtube": ("https://youtube.com", "YouTube"),
+    "github": ("https://github.com", "GitHub"),
+    "google docs": ("https://docs.google.com", "Google Docs"),
+    "google drive": ("https://drive.google.com", "Google Drive"),
+    "google calendar": ("https://calendar.google.com", "Google Calendar"),
+    "google maps": ("https://maps.google.com", "Google Maps"),
+    "wikipedia": ("https://en.wikipedia.org", "Wikipedia"),
+    "chatgpt": ("https://chatgpt.com", "ChatGPT"),
+    "claude": ("https://claude.ai", "Claude"),
+    "notion": ("https://www.notion.so", "Notion"),
+    "reddit": ("https://reddit.com", "Reddit"),
+}
+_WEB_SEARCH = re.compile(
+    r"^(?:google|search (?:google|the web|web) for|cherche(?:r)? sur google|recherche(?:r)? sur google)\s+(?P<q>.+)$",
+    re.IGNORECASE,
+)
+
 
 class Quick(NamedTuple):
     """A command recognised without a model."""
@@ -124,6 +161,35 @@ class Quick(NamedTuple):
     message: str
     # Whether the planner may look for another way if this does not work.
     plan_if_failed: bool = True
+
+
+def window_quick_call(
+    request: str, seen: Snapshot, is_app: Callable[[str], bool], recent: Recent | None = None
+) -> Quick | None:
+    """Recognise quick commands that need only window metadata and zero UIA controls (CR54).
+
+    Skips label/number clicks that depend on UIA elements so callers can bypass UIA completely for shortcuts,
+    scrolling, web addresses, Windows Settings pages, and launching unopened apps.
+    """
+    text = _plain(re.sub(r"[.!?,]+", " ", request.casefold()))
+    recent = recent or Recent()
+    if seen.active is not None:
+        for recognise in (_keys, _movement):
+            if found := recognise(text, seen, recent):
+                return found
+    # Let "show me <control>" fall through to UIA _label/_POINT before opening websites or Settings (Critic A M3).
+    if text.startswith("show me "):
+        return None
+    if site := _web_site(request, is_app):
+        return site
+    if page := settings_command(text):
+        return Quick(Call("open_app", {"name": f"{page} settings"}), f"The {page} settings are open.")
+    if opening := re.fullmatch(r"(?:open|start|launch) (?:the )?(.+?)(?: app)?", text):
+        name = opening[1]
+        running = any(name in w.title.casefold() for w in seen.windows)
+        if is_app(name) and not running:
+            return Quick(Call("open_app", {"name": name}), f"{name[0].upper()}{name[1:]} is open.")
+    return None
 
 
 def quick_call(
@@ -203,11 +269,24 @@ def first_site(request: str) -> str | None:
 
 
 def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
-    """Recognise a request to open one web site, by its address or by a one-word name with "site" or "in a new tab".
+    """Recognise a request to open one web site, known web property, or direct web search (CR56).
 
     The dots of an address must survive, so this reads the request with only the punctuation around words removed.
-    A bare "open LinkedIn" stays with the planner: it may be an installed app or an open window.
+    Installed desktop apps still take priority for ambiguous names unless explicitly web-qualified.
     """
+    raw = request.strip().rstrip(".!?")
+    plain_raw = _plain(raw)
+    if search_match := _WEB_SEARCH.fullmatch(plain_raw):
+        query = " ".join(search_match["q"].split())
+        if query:
+            if holds_secret(query) or holds_key(query):
+                return Quick(
+                    Call("fail", {"message": "I will not search the web for something that looks like a secret."}),
+                    "",
+                    plan_if_failed=False,
+                )
+            url = urlunsplit(("https", "www.google.com", "/search", urlencode({"q": query}), ""))
+            return Quick(Call("open_url", {"url": url}), f"I searched Google for {query[:60]}.")
     text = _plain(re.sub(r"[!?,]+|\.(?=\s|$)", " ", request.casefold()).replace(" dot ", "."))
     found = _WEB.fullmatch(text)
     if found is None:
@@ -216,6 +295,9 @@ def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
     if (address := _ADDRESS.fullmatch(site)) and site.rpartition(".")[2].split("/")[0] not in _FILE_ENDINGS:
         url = site if "://" in site else _https_url(site)
         return Quick(Call("open_url", {"url": url}), f"I opened {address[0].split('://')[-1].split('/')[0]}.")
+    if site in WEB_PROPERTIES and (found["named"] or found["tab"] or not is_app(site)):
+        url, label = WEB_PROPERTIES[site]
+        return Quick(Call("open_url", {"url": url}), f"I opened {label}.")
     if (found["named"] or found["tab"]) and _SITE_NAME.fullmatch(site) and not is_app(site):
         return Quick(Call("open_url", {"url": _https_url(f"{site}.com")}), f"I opened {site}.com in a new tab.")
     return None
@@ -246,7 +328,7 @@ def _is_gradual(call: Call) -> bool:
 def _movement(text: str, seen: Snapshot, _recent: Recent) -> Quick | None:
     """Recognise scrolling and changing the size of the window."""
     assert seen.active is not None  # noqa: S101 - checked by the caller
-    if found := re.fullmatch(r"scroll (?:back )?(?:all the way )?(?:to the )?(up|down|top|bottom)", text):
+    if found := re.fullmatch(r"scroll (?:back )?(?:all the way )?(?:to (?:the )?)?(up|down|top|bottom)", text):
         direction = found[1]
         if "all the way" in text:
             direction = {"up": "top", "down": "bottom"}.get(direction, direction)

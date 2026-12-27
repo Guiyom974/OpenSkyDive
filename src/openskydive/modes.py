@@ -157,8 +157,10 @@ def understand(request: str) -> Wish | None:
     """Recognise the spoken commands of this module; ``None`` when the request is about something else.
 
     "go ahead", "no" and "I'm stuck" are returned whatever the state; the caller decides whether they mean anything
-    now (only while a preview waits, or while guiding).
+    now (only while a preview waits, or while guiding). Polite thanks ("ok merci") never approve a preview (CR56).
     """
+    from openskydive import approval
+
     text = _plain(request)
     if not text:
         return None
@@ -175,14 +177,16 @@ def understand(request: str) -> Wish | None:
         return Wish("guide", request=_said_part(request, part))
     if is_stuck(text):
         return Wish("stuck")
-    if _GO_AHEAD.fullmatch(text):
-        return Wish("go ahead")
-    if text in language.words_for("yes"):
-        return Wish("yes")
     if text in language.words_for("no") | language.words_for("cancel"):
         return Wish("no")
     if _DROP.fullmatch(text):
         return Wish("drop")
+    if approval.is_polite_non_approval(request):
+        return None
+    if _GO_AHEAD.fullmatch(text):
+        return Wish("go ahead")
+    if text in language.words_for("yes"):
+        return Wish("yes")
     return None
 
 

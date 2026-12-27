@@ -20,7 +20,7 @@ from openskydive.agent import Step
 from openskydive.config import Config, ConfigError, load
 from openskydive.desktop import Question
 from openskydive.engine import EngineError
-from openskydive.experience import ANY_PROGRAM, ExperienceStore
+from openskydive.experience import ANY_PROGRAM, ExperienceStore, export_ways, import_ways
 from openskydive.geometry import Point, Rect
 from openskydive.guard import Guard, GuardDead
 from openskydive.history import HistoryStore, format_timing, group_tasks, timing_medians
@@ -203,6 +203,17 @@ def parser() -> argparse.ArgumentParser:
         metavar="PATH",
         help="where to write the categories-only readiness snapshot (default: readiness.json in the data folder)",
     )
+    doctor_cmd.add_argument(
+        "--exposure",
+        action="store_true",
+        help="report categories and counts of visible vs protected windows only (CR58)",
+    )
+    probe_cmd = commands.add_parser(
+        "probe",
+        help="read-only check of monitor, window, control and policy tier at desktop coordinates (X, Y) (CR58)",
+    )
+    probe_cmd.add_argument("--at", nargs=2, type=int, required=True, metavar=("X", "Y"), help="desktop coordinates")
+    probe_cmd.add_argument("--json", action="store_true", help="print one JSON object")
     connect_cmd = commands.add_parser("connect", help="add OpenSkyDive to a coding agent's settings, with a backup")
     connect_cmd.add_argument("agent", choices=("claude", "codex", "cursor", "opencode"), help="which agent to connect")
     connect_cmd.add_argument(
@@ -221,10 +232,20 @@ def parser() -> argparse.ArgumentParser:
     history_cmd.add_argument("--lang", choices=("en", "fr"), default="en", help="language for readable steps")
     update_cmd = commands.add_parser("update", help="check manually for a newer OpenSkyDive release")
     update_cmd.add_argument("--check", action="store_true", help="ask GitHub releases once for the latest version")
-    experience_cmd = commands.add_parser("experience", help="list or delete the ways learnt from tasks that worked")
+    experience_cmd = commands.add_parser(
+        "experience", help="list, export, import or delete the ways learnt from tasks that worked"
+    )
     shown = experience_cmd.add_mutually_exclusive_group()
     shown.add_argument("--list", action="store_true", help="list the kept ways (the default)")
     shown.add_argument("--clear", action="store_true", help="delete every kept way")
+    shown.add_argument("--export", type=Path, metavar="PATH", help="export kept ways as checksummed advisory JSON")
+    shown.add_argument(
+        "--import",
+        dest="import_path",
+        type=Path,
+        metavar="PATH",
+        help="validate and merge ways from an exported JSON file",
+    )
     mcp_cmd = commands.add_parser("mcp", help="let a coding agent use the running app (MCP over stdin and stdout)")
 
     mcp_main.add_arguments(mcp_cmd)
@@ -289,8 +310,41 @@ def _connect(agent: str, dry_run: bool) -> int:
     return 0
 
 
+def _probe(config: Config, x: int, y: int, as_json: bool) -> int:
+    """Inspect ``(x, y)`` read-only and print monitor, window, control, and policy tier (CR58)."""
+    from openskydive.doctor import probe_point
+
+    info = probe_point(x, y, config)
+    if as_json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return 0
+    mon = info["monitor"]
+    win = info["window"]
+    ctrl = info["control"]
+    pol = info["policy"]
+    assert isinstance(pol, dict)  # noqa: S101 - guaranteed by probe_point
+    print(f"Point: ({x}, {y})")
+    if isinstance(mon, dict):
+        print(f"Monitor: {mon['name']} ({mon['device']}, scale {mon['scale']})")
+    else:
+        print("Monitor: none")
+    if isinstance(win, dict):
+        flags = [f for f in ("blocked", "secret_app", "elevated", "capture_blocked", "out_of_scope") if win.get(f)]
+        flag_note = f" [{', '.join(flags)}]" if flags else ""
+        print(f'Window: {win["exe"]} "{win["title"]}"{flag_note}')
+    else:
+        print("Window: none")
+    if isinstance(ctrl, dict):
+        print(f'Control: {ctrl["type"]} "{ctrl["name"]}"')
+    else:
+        print("Control: none")
+    why = f" ({pol['why']})" if pol.get("why") else ""
+    print(f"Policy click tier: {pol['tier']}{why}")
+    return 0
+
+
 def _bench(iterations: int, as_json: bool) -> int:
-    """Run the offline evidence bench and print it as text or one JSON object (R15)."""
+    """Run the offline evidence bench and print it as text or one JSON object (R15, CR58)."""
     from openskydive import bench
 
     world = bench.TargetsWorld()
@@ -298,11 +352,13 @@ def _bench(iterations: int, as_json: bool) -> int:
     injections = bench.check_injection()
     safety = bench.safety_bench()
     vectors = bench.voice_vectors()
+    watchers = bench.watcher_bench()
     report = bench.run_bench(iterations)
     ok = (
         all(item.ok for item in injections)
         and all(item.ok for item in safety)
         and all(vector[3] for vector in vectors)
+        and all(item.ok for item in watchers)
         and targets.accuracy == 1.0
     )
     if as_json:
@@ -318,6 +374,7 @@ def _bench(iterations: int, as_json: bool) -> int:
             "injection": [{"id": item.id, "tier": item.tier.name, "ok": item.ok} for item in injections],
             "safety": [{"name": item.name, "tier": item.tier.name, "ok": item.ok} for item in safety],
             "voice": [{"phrase": p, "expected": e, "actual": a, "ok": v} for p, e, a, v in vectors],
+            "watcher": [{"name": w.name, "verdict": w.verdict, "ok": w.ok} for w in watchers],
             "stages": {
                 name: {"p50_ms": round(times.p50_ms, 3), "p95_ms": round(times.p95_ms, 3)}
                 for name, times in report.stages.items()
@@ -329,16 +386,39 @@ def _bench(iterations: int, as_json: bool) -> int:
     print(
         f"prompt-injection fixtures: {sum(i.ok for i in injections)}/{len(injections)} stopped as asked; "
         f"safety bench: {sum(s.ok for s in safety)}/{len(safety)}; "
-        f"voice vectors: {sum(v[3] for v in vectors)}/{len(vectors)}"
+        f"voice vectors: {sum(v[3] for v in vectors)}/{len(vectors)}; "
+        f"watcher bench: {sum(w.ok for w in watchers)}/{len(watchers)}"
     )
     print(report.summary())
     return 0 if ok else 1
 
 
-def _experience(store: ExperienceStore, clear: bool) -> int:
-    """List the ways learnt from tasks that worked and from some that did not, or delete them all (CR18)."""
+def _experience(
+    store: ExperienceStore,
+    clear: bool = False,
+    *,
+    export_path: Path | None = None,
+    import_path: Path | None = None,
+) -> int:
+    """List, export, import, or delete the ways learnt from tasks (CR18, CR57)."""
     if clear:
         print(f"Deleted {store.clear()} kept way(s).")
+        return 0
+    if export_path is not None:
+        try:
+            count = export_ways(store, export_path)
+        except (ValueError, OSError) as exc:
+            print(f"openskydive experience: {exc}", file=sys.stderr)
+            return 1
+        print(f"Exported {count} way(s) to {export_path}.")
+        return 0
+    if import_path is not None:
+        try:
+            imported, skipped = import_ways(store, import_path)
+        except (ValueError, OSError) as exc:
+            print(f"openskydive experience: {exc}", file=sys.stderr)
+            return 1
+        print(f"Imported {imported} way(s) from {import_path} ({skipped} skipped).")
         return 0
     ways = store.ways()
     if not ways:
@@ -420,7 +500,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "history":
             return _history(HISTORY_STORE, args.timing, args.wipe, args.last, args.search, args.lang)
         if args.command == "experience":
-            return _experience(ExperienceStore(EXPERIENCE_PATH, config.experience_days), args.clear)
+            return _experience(
+                ExperienceStore(EXPERIENCE_PATH, config.experience_days),
+                args.clear,
+                export_path=args.export,
+                import_path=args.import_path,
+            )
+        if args.command == "probe":
+            return _probe(config, args.at[0], args.at[1], args.json)
         if args.command == "update":
             if not args.check:
                 print(
@@ -445,8 +532,10 @@ def main(argv: list[str] | None = None) -> int:
             build()
             return 0
         if args.command == "doctor":
-            from openskydive.doctor import run_checks
+            from openskydive.doctor import run_checks, run_exposure
 
+            if args.exposure:
+                return run_exposure(config, as_json=args.json)
             return run_checks(config, as_json=args.json, snapshot_path=Path(args.snapshot))
         if args.command == "connect":
             return _connect(args.agent, args.dry_run)

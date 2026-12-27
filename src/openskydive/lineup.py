@@ -311,6 +311,7 @@ class BrainProcess:
         if self._adopt is not None and self._process is not None:
             self._adopt(self._process)
         deadline = time.monotonic() + wait_s
+        delay = 0.25
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 log.warning("the brain server ended with %s", self._process.returncode)
@@ -318,7 +319,9 @@ class BrainProcess:
             if ready():
                 self._set_reserve(reserve_mib)
                 return True
-            time.sleep(2.0)
+            time.sleep(delay)
+            # Adaptive backoff catches fast warm starts within 250 ms without busy-polling cold loads (CR54).
+            delay = min(1.0, delay * 2.0)
         return False
 
     def _set_reserve(self, reserve_mib: int) -> None:

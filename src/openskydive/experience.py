@@ -32,9 +32,12 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import functools
+import hashlib
 import json
 import logging
+import os
 import re
+import tempfile
 import threading
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
@@ -48,7 +51,7 @@ from openskydive.language import fold
 from openskydive.paths import EXPERIENCE_PATH
 from openskydive.policy import OUTWARD, SECRET_APPS, holds_secret
 from openskydive.redact import holds_key, mask
-from openskydive.state import Element, Snapshot, Window, clean, words
+from openskydive.state import Element, SecretRequest, Snapshot, Window, clean, words
 from openskydive.tools import Call
 
 log = logging.getLogger(__name__)
@@ -112,6 +115,16 @@ _FORGET = re.compile(
     r"(?:please\s+)?forget\s+(?:how\s+(?:you\s+)?(?:did|do|have\s+done)\s+(?:that|this|it)"
     r"|(?:that|this|the)\s+(?:way|method)(?:\s+you\s+learned)?)(?:\s+please)?"
 )
+_WRONG_FEEDBACK = re.compile(
+    r"^(?:(?:no|non|nope)[ ,]+)?(?:"
+    r"that(?:'s| is| was) (?:wrong|not right|incorrect|bad)"
+    r"|wrong(?: way| one)?"
+    r"|ce n(?:'| )est pas (?:bon|ça|ca|correct)"
+    r"|c(?:'| )est (?:faux|pas bon|mauvais)"
+    r")$",
+    re.IGNORECASE,
+)
+_OUTWARD_SUBMIT_KEYS = frozenset({"enter", "return", "space", "ctrl+enter", "ctrl+return", "ctrl+v", "shift+insert"})
 # Typed text that a replay may type: words with spaces and ordinary sentence punctuation, as people dictate them. Shell
 # signs, line breaks and the like are left to the planner, which sees the screen.
 _PLAIN_TEXT = re.compile(r"[\w .,;:!?'\u2019\"\u00ab\u00bb()-]+")
@@ -153,6 +166,12 @@ def understand(text: str) -> Literal["forget"] | None:
     """Recognise "forget how you did that" (and its French twin, through the language pack)."""
     cleaned = " ".join(re.sub(r"[.!?,;]+", " ", text.casefold()).split())
     return "forget" if cleaned and _FORGET.fullmatch(cleaned) else None
+
+
+def is_wrong_feedback(text: str) -> bool:
+    """Return whether ``text`` says the last learned action was wrong ("that's wrong", "ce n'est pas bon", CR57)."""
+    cleaned = " ".join(re.sub(r"[.!?,;]+", " ", text.casefold().replace("\u2019", "'")).split())
+    return bool(cleaned and _WRONG_FEEDBACK.fullmatch(cleaned))
 
 
 def program_of(seen: Snapshot) -> str:
@@ -333,6 +352,14 @@ class ExperienceStore:
         self.path = path
         self.keep_days = max(1, keep_days)
         self._today = today
+        self._cache_key: tuple[int, int, dt.date, int] | None = None
+        self._cache_result: tuple[list[Way], int] = ([], 0)
+        self._cache_words: dict[str, frozenset[str]] = {}
+
+    def _invalidate_cache(self) -> None:
+        self._cache_key = None
+        self._cache_result = ([], 0)
+        self._cache_words = {}
 
     # --- reading and writing ----------------------------------------------------------------------------------------
 
@@ -362,28 +389,48 @@ class ExperienceStore:
         kept, dropped = self._load()
         if dropped:
             self._write(kept)
+            try:
+                st = self.path.stat()
+                self._cache_key = (st.st_mtime_ns, st.st_size, self._today(), self.keep_days)
+                self._cache_result = (list(kept), 0)
+                self._cache_words = {w.request: content_words(w.request) for w in kept}
+            except OSError:
+                self._invalidate_cache()
         return kept
 
     def _load(self) -> tuple[list[Way], int]:
         """Return the valid ways, newest use first, and how many entries of a version 1 file were dropped."""
-        if not self.path.is_file():
-            return [], 0
         try:
-            if self.path.stat().st_size > MAX_FILE_BYTES:
+            if not self.path.is_file():
+                self._invalidate_cache()
+                return [], 0
+            st = self.path.stat()
+        except OSError:
+            self._invalidate_cache()
+            return [], 0
+        today = self._today()
+        cache_key = (st.st_mtime_ns, st.st_size, today, self.keep_days)
+        if self._cache_key == cache_key:
+            return list(self._cache_result[0]), self._cache_result[1]
+        try:
+            if st.st_size > MAX_FILE_BYTES:
                 log.warning("the experience file is too big to be OpenSkyDive's; it is ignored")
+                self._invalidate_cache()
                 return [], 0
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError) as exc:
             # ValueError covers bad UTF-8 and bad JSON; RecursionError a file nested deeper than Python can follow.
             # Either way the file is unusable, and every task must still run.
             log.warning("cannot read the experience file: %s", type(exc).__name__)
+            self._invalidate_cache()
             return [], 0
         entries = raw.get("ways") if isinstance(raw, dict) and raw.get("version") == 1 else None
         if not isinstance(entries, list):
             # Possibly a later version's file: it is left alone, not rewritten.
             log.warning("the experience file has an unknown layout; it is ignored")
+            self._invalidate_cache()
             return [], 0
-        oldest = self._today() - dt.timedelta(days=self.keep_days)
+        oldest = today - dt.timedelta(days=self.keep_days)
         kept: list[Way] = []
         skipped = 0
         for entry in entries[: MAX_WAYS * 2]:
@@ -398,9 +445,14 @@ class ExperienceStore:
         if skipped:
             log.warning("skipped %d unusable entries of the experience file", skipped)
         kept.sort(key=lambda w: (w.used, w.created), reverse=True)
-        return kept, len(entries) - len(kept)
+        dropped = len(entries) - len(kept)
+        self._cache_key = cache_key
+        self._cache_result = (list(kept), dropped)
+        self._cache_words = {w.request: content_words(w.request) for w in kept}
+        return kept, dropped
 
     def _write(self, ways: Sequence[Way]) -> None:
+        self._invalidate_cache()
         newest = sorted(ways, key=lambda w: (w.used, w.created), reverse=True)[:MAX_WAYS]
         body = {"version": 1, "ways": [way.model_dump(mode="json") for way in newest]}
         try:
@@ -427,14 +479,38 @@ class ExperienceStore:
             (w for w in worked if w.program == ANY_PROGRAM), None
         )
 
-    def similar(self, request: str, program: str, *, worked: bool, limit: int) -> list[Way]:
+    def similar(
+        self,
+        request: str,
+        program: str,
+        *,
+        worked: bool,
+        limit: int,
+        _ways: Sequence[Way] | None = None,
+        _request_words: frozenset[str] | None = None,
+    ) -> list[Way]:
         """Return up to ``limit`` ways for similar requests in front of the same program, the most alike first."""
-        scored = [
-            (similarity(request, way.request), way)
-            for way in self.ways()
-            if way.worked is worked and way.program in {program, ANY_PROGRAM}
-        ]
-        alike = [(score, way) for score, way in scored if score >= SIMILAR_MIN]
+        ways = self.ways() if _ways is None else _ways
+        first = content_words(request) if _request_words is None else _request_words
+        if not first:
+            return []
+        programs = {program, ANY_PROGRAM}
+        cached_words = self._cache_words
+        alike: list[tuple[float, Way]] = []
+        for way in ways:
+            if way.worked is not worked or way.program not in programs:
+                continue
+            second = cached_words.get(way.request)
+            if second is None:
+                second = content_words(way.request)
+            if not second:
+                continue
+            shared = len(first & second)
+            if not shared:
+                continue
+            score = shared / (len(first) + len(second) - shared)
+            if score >= SIMILAR_MIN:
+                alike.append((score, way))
         alike.sort(key=lambda item: (item[0], item[1].used), reverse=True)
         return [way for _, way in alike[:limit]]
 
@@ -473,6 +549,18 @@ class ExperienceStore:
         """Remove ``way``, such as after a replay that did not reach the goal."""
         self._update(way, lambda _w: None)
 
+    def demote(self, key: tuple[str, str]) -> bool:
+        """Record a failure against the worked way for ``key`` (removing it at ``MAX_FAILURES``); return if found."""
+        request, program = key
+        worked = [w for w in self.ways() if w.worked and w.request == request]
+        target = next((w for w in worked if w.program == program), None) or next(
+            (w for w in worked if w.program == ANY_PROGRAM), None
+        )
+        if target is None:
+            return False
+        self.missed(target)
+        return True
+
     def forget(self, key: tuple[str, str]) -> int:
         """Remove every way kept for this request in front of this program, and for any program; return how many.
 
@@ -494,6 +582,7 @@ class ExperienceStore:
                 count = len(self._load()[0])
             finally:
                 # A wipe must never depend on what the file holds.
+                self._invalidate_cache()
                 try:
                     self.path.unlink(missing_ok=True)
                     self.path.with_suffix(".tmp").unlink(missing_ok=True)
@@ -540,6 +629,17 @@ def _step(tool: str, window: Window | None, **fields: Any) -> StoredStep | None:
         return None
 
 
+def _canonical_keys(raw: str) -> str | None:
+    """Return the canonical chord string for ``raw`` via ``keys.parse``, or ``None`` if invalid."""
+    from openskydive.keys import UnknownKeyError
+    from openskydive.keys import parse as parse_key
+
+    try:
+        return str(parse_key(raw))
+    except UnknownKeyError:
+        return None
+
+
 def capture(call: Call, seen: Snapshot, said: str) -> StoredStep | None:
     """Return what may be kept of ``call``, made on ``seen``; ``None`` when it cannot be kept or replayed.
 
@@ -561,15 +661,24 @@ def capture(call: Call, seen: Snapshot, said: str) -> StoredStep | None:
     active = seen.active
     if active is None or active.exe.casefold() in SECRET_APPS:
         return None
+    outward = active.exe.casefold() in OUTWARD
     if call.tool == "press":
         keys = " ".join(str(call.args["keys"]).casefold().split())
-        return _step("press", active, args={"keys": keys}) if _KEYS.fullmatch(keys) else None
+        canon = _canonical_keys(keys)
+        # Never record submit/send/paste chords in outward apps or high-risk system chords into replay (CR51/B7).
+        from openskydive.policy import _SYSTEM_CHORDS
+
+        if canon is None or canon in _SYSTEM_CHORDS or canon == "alt+f4":
+            return None
+        if outward and (keys in _OUTWARD_SUBMIT_KEYS or canon in _OUTWARD_SUBMIT_KEYS):
+            return None
+        return _step("press", active, args={"keys": canon}) if _KEYS.fullmatch(canon) else None
     if call.tool == "scroll":
         return _step("scroll", active, args={"direction": str(call.args["direction"])})
     element = seen.element(call.args["element"])
     if element is None or element.ocr or element.password or not clean(element.name) or _secret_name(element.name):
         return None
-    if active.exe.casefold() in OUTWARD:
+    if outward:
         return None
     alike = _alike(seen, element.type, element.name)
     nth = next((i for i, e in enumerate(alike) if e.id == element.id), -1)
@@ -692,8 +801,14 @@ def _example(way: Way) -> str:
 
 def examples(store: ExperienceStore, request: str, program: str, budget: int = EXAMPLE_BUDGET) -> str:
     """Return up to two ways that worked and one that did not for similar requests, for the planner prompt."""
-    worked = store.similar(request, program, worked=True, limit=2)
-    failed = store.similar(request, program, worked=False, limit=1)
+    ways = store.ways()
+    if not ways:
+        return ""
+    request_words = content_words(request)
+    if not request_words:
+        return ""
+    worked = store.similar(request, program, worked=True, limit=2, _ways=ways, _request_words=request_words)
+    failed = store.similar(request, program, worked=False, limit=1, _ways=ways, _request_words=request_words)
     if not worked and not failed:
         return ""
     lines: list[str] = []
@@ -743,6 +858,21 @@ class ReplayGate:
                 raise NeedsStrictQuestionError(question.why)
             self.strict_asked = True
         return self._interface.confirm(question)
+
+    def ask_secret(self, request: SecretRequest) -> bytearray | None:
+        """Delegate CR21 secret entry, refusing during replay and marking the task non-learnable (CR52).
+
+        Raises:
+            NeedsStrictQuestionError: if a secret is requested while replaying a stored way.
+        """
+        if self.replaying:
+            raise NeedsStrictQuestionError("entering a secret cannot be replayed")
+        self.strict_asked = True
+        ask = getattr(self._interface, "ask_secret", None)
+        if not callable(ask):
+            return None
+        result = ask(request)
+        return result if isinstance(result, bytearray) else None
 
     def highlight(self, rect: Rect, *also: Rect) -> None:
         """Pass on to the interface."""
@@ -941,3 +1071,127 @@ class Learner:
         except ValidationError as exc:
             log.warning("a way could not be kept: %s", exc.errors()[0]["msg"])
             return None
+
+
+# --- portable advisory export/import (CR57) ------------------------------------------------------------------------
+
+
+def _reject_unsafe_path(path: Path) -> None:
+    """Refuse UNC/device/NUL paths and symlinks/junctions anywhere along ``path`` (CR57/B7)."""
+    from openskydive.agents_voice import _is_reparse_or_link
+    from openskydive.files import is_unsafe_windows_path
+
+    raw = str(path)
+    if is_unsafe_windows_path(raw):
+        raise ValueError("UNC, device, or NUL-bearing paths are not allowed for experience export/import")
+    for candidate in (path, *path.parents):
+        if _is_reparse_or_link(candidate):
+            raise ValueError("symbolic links and junctions are not allowed for experience export/import")
+
+
+def _ways_checksum(entries: Sequence[dict[str, Any]]) -> str:
+    canonical = json.dumps(list(entries), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _import_safe_way(way: Way) -> bool:
+    """Return whether an imported way obeys all safety invariants (no secrets, system chords, or outward submits)."""
+    from openskydive.policy import _SYSTEM_CHORDS
+
+    if _secret(way.request) or way.program.casefold() in SECRET_APPS:
+        return False
+    for step in way.steps:
+        exe = step.exe.casefold()
+        if exe in SECRET_APPS:
+            return False
+        if step.tool == "press":
+            raw_keys = step.args.get("keys", "").casefold()
+            canon = _canonical_keys(raw_keys)
+            if canon is None or canon in _SYSTEM_CHORDS or canon == "alt+f4":
+                return False
+            if exe in OUTWARD and (raw_keys in _OUTWARD_SUBMIT_KEYS or canon in _OUTWARD_SUBMIT_KEYS):
+                return False
+        if exe in OUTWARD and step.tool in _ELEMENT_TOOLS:
+            return False
+    return True
+
+
+def export_ways(store: ExperienceStore, path: Path) -> int:
+    """Export kept ways as checksummed advisory-only JSON to ``path``; return how many ways were written (CR57)."""
+    _reject_unsafe_path(path)
+    ways = store.ways()
+    entries = [w.model_dump(mode="json") for w in ways]
+    payload = {
+        "version": 1,
+        "advisory_only": True,
+        "checksum": _ways_checksum(entries),
+        "ways": entries,
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".exp-", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(data)
+        tmp_path.replace(path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return len(entries)
+
+
+def import_ways(store: ExperienceStore, path: Path) -> tuple[int, int]:
+    """Validate and merge checksummed exported ways from ``path`` into ``store``; return ``(imported, skipped)``.
+
+    Raises:
+        ValueError: if the path is unsafe, unreadable, oversized, corrupt, or fails checksum verification.
+    """
+    _reject_unsafe_path(path)
+    if not path.is_file():
+        raise ValueError(f"experience file not found: {path}")
+    if path.stat().st_size > MAX_FILE_BYTES:
+        raise ValueError("experience export file exceeds the maximum allowed size")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"invalid experience export JSON: {exc}") from exc
+    if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("ways"), list):
+        raise ValueError("unsupported experience export format")
+    entries = raw["ways"]
+    expected = raw.get("checksum")
+    if not isinstance(expected, str) or expected != _ways_checksum(entries):
+        raise ValueError("experience export checksum mismatch")
+    today = store.today()
+    oldest = today - dt.timedelta(days=store.keep_days)
+    valid: list[Way] = []
+    skipped = 0
+    for entry in entries[: MAX_WAYS * 2]:
+        try:
+            way = Way.model_validate(entry)
+        except (ValueError, RecursionError):
+            skipped += 1
+            continue
+        if (
+            normalise(way.request) != way.request
+            or way.failures >= MAX_FAILURES
+            or way.used < oldest
+            or not _import_safe_way(way)
+        ):
+            skipped += 1
+            continue
+        # Clamp future dates so an imported file cannot artificially pin ways above the user's real history.
+        clamped_used = min(way.used, today)
+        clamped_created = min(way.created, clamped_used)
+        if clamped_used != way.used or clamped_created != way.created:
+            way = way.model_copy(update={"used": clamped_used, "created": clamped_created})
+        valid.append(way)
+    if valid:
+        with _FILE_LOCK:
+            existing = {(w.key, w.worked): w for w in store._load()[0]}
+            for way in valid:
+                prev = existing.get((way.key, way.worked))
+                if prev is None or way.used >= prev.used:
+                    existing[(way.key, way.worked)] = way
+            store._write(list(existing.values()))
+    return len(valid), skipped

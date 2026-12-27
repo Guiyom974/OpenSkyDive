@@ -40,7 +40,7 @@ The laptop's speed varies about twofold between runs, so only figures measured s
 - A routine stops at the first request that fails or needs an answer.
 - Drafts of macros by the small model can be wrong: 5 of 8 new descriptions were right on the first run. Read the summary and say "test it" before you save.
 - Corrections, numbers, routines, macros and watching are understood in English and French only; other languages go to the models, which is slower. Macro descriptions in French are drafted well by the brain (9 of 10 French test cases) but less well by Holo alone (5 of 10).
-- Long or unfamiliar workflows can get stuck. A task ends after 20 steps at the latest and says where it stopped.
+- Long or unfamiliar workflows can get stuck. A task pauses at 20 steps to ask whether to carry on for 20 more (up to a hard cap of 60 steps) and stops earlier if it goes in circles.
 - A preview of a task that opens windows or dialogs is only partial: what needs the new window is listed as "Then: ..." and planned only once it is there. In Guide, the next pointer comes once the screen has held still for 0.3 s (1.5 s after typing), has been read, and the planner has chosen (about 0.7 s per step); how well Guide points has an eval (`uv run python evals/eval_guide.py`, ten cases in Settings and Paint) that has not been run yet.
 - From Google News it reads headlines, sources and times, not the articles.
 - A draft is handed to Gmail inside a web address, so its text also ends up in your browser history.
@@ -98,6 +98,22 @@ The results of each stage are the same as before; `tests/test_hot_paths.py` comp
 
 The next spoken sentence is now made while the current one plays. The pause that used to be there was as long as the voice model needed for a sentence.
 
+A second optimization round (CR53 & CR54, 27 December 2026) cut redundant work across prompts, drawing checks, scroll checks, audio capture, SSL context reuse, store caching, and single-pass window enumeration while keeping R10's two-look sight check intact. Measured on the same laptop with `evals/bench_hot_paths.py --runs 20` (no model running):
+
+| Stage | Before (CR53/54) | After (CR53/54) |
+| --- | --- | --- |
+| Building the text for one planning step | 2.009 ms | 0.863 ms (2.3x) |
+| Building the action grammar schema | 0.042 ms | 0.016 ms (2.6x) |
+| Describing a screen change | 0.220 ms | 0.029 ms (7.6x) |
+| Preparing a 2560x1600 screen for the model | 45.784 ms | 42.425 ms |
+| Preparing a 4K screen for the model | 61.578 ms | 57.214 ms |
+| Checking which way a page scrolled (2560x1600) | 38.052 ms | 15.461 ms (2.5x) |
+| Checking that a drawing is really there (1600x1000) | 134.263 ms | 39.916 ms (3.4x) |
+| 20 s of hands-free listening with live words | 17.380 ms | 5.852 ms (3.0x) |
+| Silence between sentences (p95) | 0.587 ms | 0.085 ms (6.9x) |
+
+Six new regression stages were added to `evals/bench_hot_paths.py` in the same run: `prompt: KV prefix shared share` (0.053 ms, asserting >=70% shared prefix across consecutive steps), `uia: beyond=True (no missing words)` (48.424 ms, skipping the offscreen walk), `speech: BargeInDetector 100 frames` (21.094 ms), `http: 5x local_client SSL reuse` (0.396 ms), `store: ExperienceStore 200-way cache hit` (1.234 ms), and `windows: single-pass observe enumeration` (0.062 ms). `changed_fraction` moved from 22.162 ms to 26.699 ms after removing nested thread-pool submission to prevent concurrent pool-starvation deadlocks.
+
 ## What the bench covers
 
-**What `openskydive bench` measures, and what it does not.** The bench is offline and deterministic: p50/p95 cover only local work (policy decisions, prompt building, redaction, command parsing, the practice task), and the targets world is synthetic ground truth with a reference locator. No model latency or model accuracy is measured there; numbers quoted from the deep-research report are what those projects report, not measurements of OpenSkyDive. With `mcp_pictures` on, a voice request to a coding agent also carries the masked active-window picture and the visible control names; the strict question shows the exact prompt and picture, and the screen is watched for 2 s after the run.
+**What `openskydive bench` measures, and what it does not.** The bench is offline and deterministic: p50/p95 cover only local work (policy decisions, prompt building, redaction, command parsing, the practice task), and the targets world is synthetic ground truth with a reference locator. As of 27 December 2026 (CR58), `openskydive bench` passes 8/8 synthetic targets (3/3 absent refused), 9/9 prompt-injection fixtures, 16/16 adversarial safety bench checks, 20/20 voice golden vectors (including multilingual stops and French dangling verbs), and 4/4 watcher-judgment fixtures. No model latency or model accuracy is measured there; numbers quoted from the deep-research reports are what those projects report, not measurements of OpenSkyDive. With `mcp_pictures` on, a voice request to a coding agent also carries the masked active-window picture and the visible control names; the strict question shows the exact prompt and picture, and the screen is watched for 2 s after the run.

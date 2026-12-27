@@ -224,17 +224,28 @@ def action_schema(choices: Choices, *, thought: bool = True, exclude: Collection
 
 
 def _usable_actions(choices: Choices, exclude: Collection[str]) -> list[dict[str, Any]]:
-    """One schema option per tool that has its values on screen (round 3, R16)."""
-    options = []
-    for name, tool in TOOLS.items():
-        if name in exclude:
+    """One schema option per tool that has its values on screen (round 3, R16, CR53)."""
+    excluded = exclude if isinstance(exclude, (set, frozenset)) else frozenset(exclude)
+    resolved: dict[str, list[str]] = {}
+    options: list[dict[str, Any]] = []
+    for name, static_schema in _TOOL_SCHEMA_TEMPLATES:
+        if name in excluded:
             continue
+        if static_schema is not None:
+            options.append(static_schema)
+            continue
+        tool = TOOLS[name]
         properties: dict[str, Any] = {"tool": {"const": name}}
         usable = True
         for arg, spec in tool.args.items():
             if source := spec.get("from"):
-                allowed = choices.of(source)
-                usable = usable and bool(allowed)
+                allowed = resolved.get(source)
+                if allowed is None:
+                    allowed = choices.of(source)
+                    resolved[source] = allowed
+                if not allowed:
+                    usable = False
+                    break
                 properties[arg] = {"enum": allowed}
             else:
                 properties[arg] = spec
@@ -343,6 +354,21 @@ def _object(properties: dict[str, Any], *, required: list[str] | None = None) ->
         "required": list(properties) if required is None else required,
         "additionalProperties": False,
     }
+
+
+def _build_static_tool_schemas() -> tuple[tuple[str, dict[str, Any] | None], ...]:
+    """Precompute schema dicts once at import for tools without dynamic screen-dependent arguments (CR53)."""
+    built: list[tuple[str, dict[str, Any] | None]] = []
+    for name, tool in TOOLS.items():
+        if any("from" in spec for spec in tool.args.values()):
+            built.append((name, None))
+            continue
+        properties: dict[str, Any] = {"tool": {"const": name}, **tool.args}
+        built.append((name, _object(properties, required=[arg for arg in properties if arg not in tool.optional])))
+    return tuple(built)
+
+
+_TOOL_SCHEMA_TEMPLATES = _build_static_tool_schemas()
 
 
 def validate(reply: object, choices: Choices, *, exclude: Collection[str] = ()) -> Call:

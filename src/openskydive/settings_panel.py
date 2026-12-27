@@ -476,7 +476,7 @@ class SettingsWindow(_Private):
         self.loaded_label.setWordWrap(True)
         self.decision_model_check = QCheckBox("Run LiquidAI d1-2B decision model alongside Holo (after restart)")
         self.decision_model_check.setAccessibleName("Use decision model")
-        self.brain_combo = self._make_combo(("none (Holo only)", "strata"), "Bigger local model")
+        self.brain_combo = self._make_combo(("none (Holo only)", "magnitude", "strata"), "Bigger local model")
         self.brain_url_edit = QLineEdit()
         self.brain_url_edit.setAccessibleName("Brain address")
         self.brain_url_edit.setMinimumHeight(theme.BUTTON_HEIGHT_PX)

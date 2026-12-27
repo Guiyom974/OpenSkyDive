@@ -10,6 +10,7 @@ import logging
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
@@ -29,6 +30,9 @@ DEFAULT_ACTION_S = 20 * 60.0
 MAX_WATCHES = 5
 MAX_WATCH_ACTIONS = 500
 ACTION_COOLDOWN_S = 2.0
+# Default stillness window for "quiet" watches, and cap on RAM-only observation history (CR57).
+QUIET_S = 10.0
+MAX_OBSERVATIONS = 50
 
 _ASKS = re.compile(
     r"(?:(?:please|can you|could you|ok|okay)[ ,]+)*(?:(?:tell|notify|alert|warn|ping) me|let me know|say something|"
@@ -62,6 +66,17 @@ _GONE = (
     ),
 )
 _CHANGES = re.compile(rf"(?:{_PLACE}|it|this|that|something|anything)(?: (?:on|in) {_PLACE})? changes", re.I)
+_QUIET = re.compile(
+    rf"(?:{_PLACE}|it|this|that) (?:goes quiet|gets quiet|is quiet|stops changing|settles(?: down)?|"
+    r"becomes quiet|stops updating)",
+    re.I,
+)
+_PROGRESS = re.compile(
+    r"(?:the )?progress(?: bar)? (?:reaches|hits|is at|gets to) 100\s*%|"
+    r"(?:the )?progress(?: bar)? (?:finishes|completes|is (?:done|complete|finished))",
+    re.I,
+)
+_PROGRESS_DONE = re.compile(r"\b100(?:\.0+)?\s*%|\bprogress(?:\s+bar)?\s*[:=]?\s*100\b", re.I)
 # Wishes that need judgement; better to ask for the words than to pretend.
 _UNCLEAR = re.compile(
     r".+ (?:(?:is|are|has|have) (?:been )?(?:finished|done|ready|completed?|loaded|over|arrived)|"
@@ -109,7 +124,19 @@ _UNIT_S = {
     "hours": 3600.0,
 }
 
-Kind = Literal["shows", "gone", "changes", "unclear"]
+Kind = Literal["shows", "gone", "changes", "quiet", "progress", "unclear"]
+
+
+@dataclass(frozen=True)
+class Observation:
+    """One sanitized RAM-only watch poll record (counts and verdict only, never raw window text, CR57)."""
+
+    at: float
+    hwnd: int
+    kind: str
+    verdict: Literal["fired", "quiet", "skipped", "ended"]
+    reason: str
+    text_chars: int = 0
 
 
 @dataclass(frozen=True)
@@ -149,11 +176,16 @@ class Condition:
 
     kind: Kind
     words: str = ""
+    quiet_s: float = QUIET_S
 
     def met(self, before: str, now: str, *, fuzzy: bool = False) -> bool:
         """Return whether the text ``now`` fulfils the condition, given the text when the watch began."""
         if self.kind == "changes":
             return word_list(now) != word_list(before)
+        if self.kind == "progress":
+            return bool(_PROGRESS_DONE.search(now))
+        if self.kind == "quiet":
+            return word_list(now) == word_list(before)
         return _contains(now, self.words, allow_fuzzy=fuzzy) is (self.kind == "shows")
 
     def announce(self) -> str:
@@ -162,6 +194,8 @@ class Condition:
             "shows": f'It says "{self.words}" now.',
             "gone": f'"{self.words}" is gone.',
             "changes": "The window you asked me to watch has changed.",
+            "quiet": "The window you asked me to watch has gone quiet.",
+            "progress": "Progress reached 100%.",
         }[self.kind]
 
 
@@ -174,6 +208,10 @@ def understand(request: str) -> Condition | None:
     if asked is None:
         return None
     what = asked["what"].strip()
+    if _QUIET.fullmatch(what):
+        return Condition("quiet")
+    if _PROGRESS.fullmatch(what):
+        return Condition("progress")
     if _CHANGES.fullmatch(what):
         return Condition("changes")
     kinds: tuple[tuple[Kind, tuple[re.Pattern[str], ...]], ...] = (("gone", _GONE), ("shows", _SHOWS))
@@ -200,12 +238,14 @@ def _contains(text: str, wanted: str, *, allow_fuzzy: bool = False) -> bool:
     return text_contains(text, wanted, allow_fuzzy=allow_fuzzy)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Watch:
     condition: Condition
     hwnd: int
     before: str
     until: float
+    last_words: list[str] = field(default_factory=list)
+    stable_since: float = 0.0
 
 
 @dataclass
@@ -238,6 +278,7 @@ class Lookout:
         describe_window: Callable[[int], Window | None] | None = None,
         action_cooldown_s: float = ACTION_COOLDOWN_S,
         blocked_windows: tuple[str, ...] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """Connect the parts.
 
@@ -264,12 +305,48 @@ class Lookout:
         self._describe_window = describe_window
         self._action_cooldown_s = max(0.0, action_cooldown_s)
         self._blocked_windows = blocked_windows
+        self._clock = clock
         self._every, self._longest = every, longest
         self._watches: list[_Watch] = []
         self._action_watches: list[_ActionWatch] = []
+        self._observations: deque[Observation] = deque(maxlen=MAX_OBSERVATIONS)
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def recent_observations(self) -> tuple[Observation, ...]:
+        """Return recent RAM-only sanitized watch verdicts for troubleshooting (CR57)."""
+        with self._lock:
+            return tuple(self._observations)
+
+    def clear_observations(self) -> None:
+        """Clear the in-memory watch observation ring buffer."""
+        with self._lock:
+            self._observations.clear()
+
+    def _is_sensitive_hwnd(self, hwnd: int) -> bool:
+        """Return whether ``hwnd`` is blocked, a password manager, or elevated when ``describe_window`` is set."""
+        if self._describe_window is None:
+            return False
+        live_win = self._describe_window(hwnd)
+        if live_win is None:
+            return False
+        from openskydive.policy import Policy
+
+        policy = Policy("", self._blocked_windows) if self._blocked_windows is not None else Policy("")
+        return policy.is_sensitive(live_win)
+
+    def _note_obs(
+        self,
+        hwnd: int,
+        kind: str,
+        verdict: Literal["fired", "quiet", "skipped", "ended"],
+        reason: str,
+        text_chars: int = 0,
+    ) -> None:
+        obs = Observation(self._clock(), hwnd, kind, verdict, reason, text_chars)
+        with self._lock:
+            self._observations.append(obs)
 
     @property
     def count(self) -> int:
@@ -279,6 +356,9 @@ class Lookout:
 
     def add(self, condition: Condition, hwnd: int) -> tuple[bool, str]:
         """Begin to watch window ``hwnd``; return whether that worked or is done already, and what to say."""
+        if self._is_sensitive_hwnd(hwnd):
+            self._note_obs(hwnd, condition.kind, "skipped", "blocked or sensitive window", 0)
+            return False, "I cannot watch a sensitive, blocked, or elevated window."
         text, used_ocr = self._text(hwnd)
         if text is None:
             return False, "I cannot read the text of this window, so I cannot watch it."
@@ -286,10 +366,15 @@ class Lookout:
             return True, f'It says "{condition.words}" already.'
         if condition.kind == "gone" and condition.met("", text, fuzzy=used_ocr):
             return False, f'I do not see "{condition.words}" in this window.'
+        if condition.kind == "progress" and condition.met("", text, fuzzy=used_ocr):
+            return True, "Progress is at 100% already."
+        now = self._clock()
         with self._lock:
             if len(self._watches) + len(self._action_watches) >= MAX_WATCHES:
                 return False, f"I am watching {MAX_WATCHES} things already. Say: stop watching."
-            self._watches.append(_Watch(condition, hwnd, text, time.monotonic() + self._longest))
+            self._watches.append(
+                _Watch(condition, hwnd, text, now + self._longest, last_words=word_list(text), stable_since=now)
+            )
             self._ensure_thread()
         return True, "I will tell you. Keep the page open; you can go on working."
 
@@ -444,12 +529,36 @@ class Lookout:
 
     def _look(self, watch: _Watch) -> str | None:
         """Return what there is to tell about ``watch``, or ``None`` to go on."""
+        kind = watch.condition.kind
         if not self._exists(watch.hwnd):
+            self._note_obs(watch.hwnd, kind, "ended", "window closed")
             return "The window I was watching was closed."
-        if time.monotonic() > watch.until:
+        now = self._clock()
+        if now > watch.until:
+            self._note_obs(watch.hwnd, kind, "ended", "watch timed out")
             return "I stopped watching, because nothing happened for a long time."
-        text, used_ocr = self._text(watch.hwnd)
-        # An empty text means that the page is loading, not that the words are gone.
-        if not text or not watch.condition.met(watch.before, text, fuzzy=used_ocr):
+        if self._is_sensitive_hwnd(watch.hwnd):
+            self._note_obs(watch.hwnd, kind, "skipped", "blocked or sensitive window", 0)
             return None
+        text, used_ocr = self._text(watch.hwnd)
+        # An empty or unreadable text (blocked/minimized/loading) never triggers a false match.
+        if not text:
+            self._note_obs(watch.hwnd, kind, "skipped", "unreadable or empty window", 0)
+            return None
+        if kind == "quiet":
+            current_words = word_list(text)
+            if current_words != watch.last_words:
+                watch.last_words = current_words
+                watch.stable_since = now
+                self._note_obs(watch.hwnd, kind, "quiet", "text still changing", len(text))
+                return None
+            if now - watch.stable_since >= watch.condition.quiet_s:
+                self._note_obs(watch.hwnd, kind, "fired", "window stayed unchanged", len(text))
+                return watch.condition.announce()
+            self._note_obs(watch.hwnd, kind, "quiet", "waiting for stillness duration", len(text))
+            return None
+        if not watch.condition.met(watch.before, text, fuzzy=used_ocr):
+            self._note_obs(watch.hwnd, kind, "quiet", "condition not met", len(text))
+            return None
+        self._note_obs(watch.hwnd, kind, "fired", "condition met", len(text))
         return watch.condition.announce()

@@ -95,7 +95,7 @@ More in [Safety and privacy](docs/SAFETY.md) and the [threat model](docs/THREAT-
 Expect something closer to the first row on tasks of your own. The main limits:
 
 - **It can say "done" when the result is wrong.** Look at the result.
-- Long or unfamiliar workflows can get stuck. A task ends after 20 steps at the latest and says where it stopped.
+- Long or unfamiliar workflows can get stuck. A task pauses at 20 steps to ask whether to carry on (up to 60 steps) and says where it stopped.
 - Drawings come from a library of 343 line drawings. It cannot copy a photo or a style.
 - Programs running as administrator cannot be controlled.
 
@@ -148,7 +148,7 @@ uv run python evals/bench_hot_paths.py         # local work around the models, o
 uv run python evals/live_tasks.py --repeat 2   # live: also prints how much faster the replayed tasks were
 ```
 
-Last full run, 24 December 2026: 3,229 unit tests passed, 16 were skipped and 6 failed. The 6 are in `tests/test_remote.py`: the antivirus on the test computer replaces the certificate of local HTTPS connections, which those tests check. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
+Last full run, 27 December 2026: 3,398 unit tests passed, 16 were skipped (Docker sandbox off and symlink rights), and 0 failed. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
 
 ## Models and licences
 

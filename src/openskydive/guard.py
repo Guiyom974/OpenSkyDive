@@ -20,6 +20,7 @@ import ctypes
 import ctypes.wintypes as wt
 import logging
 import multiprocessing as mp
+import queue
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -156,12 +157,65 @@ class _Watcher:
         # The pointer resting in a screen corner: since when, and whether this stay already stopped the task (R8).
         self._corner_since = 0.0
         self._corner_fired = False
+        # Cached physical monitor bounds (left, top, right, bottom); refreshed on WM_TIMER so mouse hooks never call
+        # Win32 monitor APIs per event and L-shaped multi-monitor corners work accurately (CR52/CR54).
+        self._monitor_rects: list[tuple[int, int, int, int]] = []
+
+    def _put_event(self, event: Event, now: float) -> None:
+        """Queue an event without ever blocking a Windows low-level hook callback (CR52)."""
+        put = getattr(self._events, "put_nowait", self._events.put)
+        try:
+            put((event, now))
+        except queue.Full:
+            if event == "stop":
+                # Drop one stale event so a stop notice still reaches the UI; shared.stops is already incremented.
+                with contextlib.suppress(queue.Empty):
+                    self._events.get_nowait()
+                with contextlib.suppress(queue.Full):
+                    put((event, now))
+        except (ValueError, OSError):
+            pass
+
+    def refresh_monitors(self) -> None:
+        """Snapshot physical monitor rectangles for corner-slam detection without per-event Win32 calls."""
+        rects: list[tuple[int, int, int, int]] = []
+
+        @win32.ENUM_MONITORS_PROC
+        def _collect(_hmon: int, _hdc: int, rect_ptr: Any, _data: int) -> int:
+            r = rect_ptr.contents
+            rects.append((int(r.left), int(r.top), int(r.right) - 1, int(r.bottom) - 1))
+            return 1
+
+        try:
+            if user32.EnumDisplayMonitors(None, None, _collect, 0) and rects:
+                self._monitor_rects = rects
+        except (OSError, AttributeError):
+            pass
+
+    def tick(self, now: float | None = None) -> None:
+        """Check whether a stationary pointer has dwelled in a screen corner long enough to stop (CR52)."""
+        if not self._corner_since or self._corner_fired:
+            return
+        current = time.perf_counter() if now is None else now
+        if self._in_corner(self._last) and current - self._corner_since >= CORNER_DWELL_S:
+            self._corner_fired = True
+            self._shared.stops += 1
+            self._put_event("stop", current)
 
     def _in_corner(self, where: tuple[int, int]) -> bool:
-        """Return whether ``where`` is in one of the virtual screen's corners (R8)."""
+        """Return whether ``where`` is in one of the physical screen corners (R8, CR52)."""
+        x, y = where
+        rects = getattr(self, "_monitor_rects", None) if self is not None else None
+        if rects:
+            return any(
+                left <= x <= right
+                and top <= y <= bottom
+                and (abs(x - left) <= CORNER_MARGIN_PX or abs(x - right) <= CORNER_MARGIN_PX)
+                and (abs(y - top) <= CORNER_MARGIN_PX or abs(y - bottom) <= CORNER_MARGIN_PX)
+                for left, top, right, bottom in rects
+            )
         left, top = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
         right, bottom = left + user32.GetSystemMetrics(78) - 1, top + user32.GetSystemMetrics(79) - 1
-        x, y = where
         return (abs(x - left) <= CORNER_MARGIN_PX or abs(x - right) <= CORNER_MARGIN_PX) and (
             abs(y - top) <= CORNER_MARGIN_PX or abs(y - bottom) <= CORNER_MARGIN_PX
         )
@@ -190,23 +244,23 @@ class _Watcher:
                 self._talking = self._shared.talking = down
                 # Speaking to the assistant is taking over: what it is typing stops until it has listened.
                 self._shared.last_user = now
-                self._events.put(("talk_down" if down else "talk_up", now))
+                self._put_event("talk_down" if down else "talk_up", now)
             return True
         if vk == VK_RETURN:
             # An Enter held down from before the question must not approve it through its repeats (CR22).
             fresh, self._enter_held = down and not self._enter_held, down
             if self._talking and self._shared.prompt_open:
                 if fresh:
-                    self._events.put(("approve", now))
+                    self._put_event("approve", now)
                 return True
         if down:
             self._shared.last_user = now
             if vk == VK_ESCAPE:
                 if now - self._last_esc < DOUBLE_ESC_S:
                     self._shared.stops += 1
-                    self._events.put(("stop", now))
+                    self._put_event("stop", now)
                 else:
-                    self._events.put(("esc", now))
+                    self._put_event("esc", now)
                 self._last_esc = now
             else:
                 self._shared.last_key = now
@@ -233,7 +287,7 @@ class _Watcher:
                         elif not self._corner_fired and now - self._corner_since >= CORNER_DWELL_S:
                             self._corner_fired = True
                             self._shared.stops += 1
-                            self._events.put(("stop", now))
+                            self._put_event("stop", now)
                     else:
                         self._corner_since = 0.0
                         self._corner_fired = False
@@ -409,15 +463,22 @@ def _watch(shared: Any, events: Queue[tuple[Event, float]], talk_vk: int, test_t
     start = wt.POINT()
     user32.GetCursorPos(ctypes.byref(start))
     watcher._anchor = watcher._last = (start.x, start.y)
+    watcher.refresh_monitors()
     shared.heartbeat = time.perf_counter()
     shared.ready = all(hooks)
     user32.SetTimer(None, 0, HEARTBEAT_MS, None)
     message = wt.MSG()
     parent_process = mp.parent_process()
+    ticks = 0
     try:
         while all(hooks) and user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
             if message.message == win32.WM_TIMER:
-                shared.heartbeat = time.perf_counter()
+                now = time.perf_counter()
+                shared.heartbeat = now
+                watcher.tick(now)
+                ticks += 1
+                if ticks % 50 == 0:
+                    watcher.refresh_monitors()
                 # Without its app the guard would keep swallowing the talk key and could leave held keys stuck.
                 if _release_if_parent_dead(parent_process, shared):
                     break
@@ -489,15 +550,24 @@ class Guard:
             if message.message == win32.WM_HOTKEY:
                 self.request_stop()
 
-    def set_held_keys(self, codes: Sequence[int]) -> None:
+    def set_held_keys(self, codes: Sequence[int], *, release_existing: bool = True) -> None:
         """Record virtual key codes currently held down so guard/app exit always releases them (CR23).
+
+        Args:
+            codes: Virtual key codes to track as held down.
+            release_existing: When ``True`` (default), release any previously tracked keys before recording new ones.
+                Pass ``False`` when extending or updating an intentional kept-key set (R4, CR52).
 
         Raises:
             GuardDead: if an earlier key could still not be released; another one must not go down then.
         """
-        if codes and self.held_keys() and not self.release_held_keys():
+        if release_existing and codes and self.held_keys() and not self.release_held_keys():
             raise GuardDead("Windows did not let me release a key, so I will not press another")
         set_shared_held_keys(self._shared, codes)
+
+    def update_held_keys(self, codes: Sequence[int]) -> None:
+        """Update tracked held keys without releasing keys intentionally kept down across actions (CR52)."""
+        self.set_held_keys(codes, release_existing=False)
 
     def held_keys(self) -> tuple[int, ...]:
         """Return virtual key codes currently tracked as held down (CR23)."""

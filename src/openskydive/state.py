@@ -6,7 +6,9 @@ a model prompt, a confirmation or speech.
 
 from __future__ import annotations
 
+import heapq
 import re
+import time
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -25,6 +27,7 @@ _SECRET_FIELD_NAME = re.compile(
 
 # Every form needs an angle bracket, which is what clean() looks for first.
 _CHAT_MARKER = re.compile(r"<\s*\|+|\|+\s*>|</?\s*(?:s|think|tool_call|im_start|im_end)\s*>", re.IGNORECASE)
+_WORD_RE = re.compile(r"\w+")
 
 
 def secret_name(name: str) -> bool:
@@ -45,20 +48,34 @@ def clean(text: str, limit: int = MAX_NAME) -> str:
     Removes control, zero-width and direction-changing characters, breaks chat-template markers such as ``<|im_end|>``,
     folds whitespace, replaces double quotes (which delimit names in prompts) and shortens the result.
     """
-    # This runs for every name on the screen at every step, so the common case takes only fast built-in calls: Python
-    # calls a character printable unless its category is "C..." (removed here) or a separator other than the space.
-    if not text.isprintable():
+    if not text:
+        return ""
+    # Fast path for long printable non-tag strings: split only enough words to cover ``limit`` chars (CR53).
+    if text.isprintable():
+        if "<" in text or ">" in text:
+            text = _CHAT_MARKER.sub(" ", text)
+        elif limit >= 4 and len(text) > limit * 2:
+            maxsplit = limit // 2 + 2
+            parts = text.split(None, maxsplit)
+            if len(parts) > maxsplit:
+                parts.pop()
+            joined = " ".join(parts).replace('"', "'")
+            return joined if len(joined) <= limit else joined[: limit - 3].rstrip() + "..."
+    else:
         odd = {c for c in set(text) if not c.isprintable()}
         text = text.translate({ord(c): " " if c in "\r\n\t" else "" for c in odd if unicodedata.category(c)[0] == "C"})
-    if "<" in text or ">" in text:
-        text = _CHAT_MARKER.sub(" ", text)
+        if "<" in text or ">" in text:
+            text = _CHAT_MARKER.sub(" ", text)
     text = " ".join(text.split()).replace('"', "'")
     return text if len(text) <= limit else text[: limit - 3].rstrip() + "..."
 
 
 def show_breaks(text: str) -> str:
     """Write line breaks as ``\\n``, so a one-line description still tells a list from a sentence."""
-    return re.sub(r"\r\n|\r|\n", r"\\n", text.strip())
+    stripped = text.strip()
+    if "\n" not in stripped and "\r" not in stripped:
+        return stripped
+    return stripped.replace("\r\n", r"\n").replace("\r", r"\n").replace("\n", r"\n")
 
 
 @dataclass(frozen=True)
@@ -188,6 +205,10 @@ class Snapshot:
     covered: tuple[Rect, ...] = ()
     # All visible password field rectangles in the active window (captured before the 60-element planner cap).
     password_rects: tuple[Rect, ...] = ()
+    # Monotonic timestamp when this snapshot was taken, for frame-age checks before coordinate actions (CR52).
+    taken_at: float = field(default_factory=time.monotonic, compare=False)
+    _reachable_cache: tuple[Element, ...] | None = field(default=None, init=False, compare=False, repr=False)
+    _sig_cache: int | None = field(default=None, init=False, compare=False, repr=False)
 
     def element(self, number: int) -> Element | None:
         """Return the listed element with this number."""
@@ -213,8 +234,13 @@ class Snapshot:
 
     def reachable(self) -> tuple[Element, ...]:
         """Return the elements that can be used now: while a menu is open, only its entries."""
+        cached = self._reachable_cache
+        if cached is not None:
+            return cached
         menu = tuple(e for e in self.elements if e.in_popup)
-        return menu if any(e.type == "MenuItem" for e in menu) else self.elements
+        result = menu if any(e.type == "MenuItem" for e in menu) else self.elements
+        object.__setattr__(self, "_reachable_cache", result)
+        return result
 
     def window_keys(self) -> dict[str, int]:
         """Map how the planner refers to each window to its number."""
@@ -232,7 +258,10 @@ class Snapshot:
 
     def signature(self) -> int:
         """Return a number that changes when something a person would notice changes."""
-        return hash(
+        cached = self._sig_cache
+        if cached is not None:
+            return cached
+        sig = hash(
             (
                 self.active.hwnd if self.active else 0,
                 tuple((w.hwnd, w.title, w.rect, w.minimized) for w in self.windows),
@@ -243,6 +272,8 @@ class Snapshot:
                 ),
             )
         )
+        object.__setattr__(self, "_sig_cache", sig)
+        return sig
 
 
 def element_key(kind: str, name: str, number: int, *, ocr: bool = False) -> str:
@@ -272,7 +303,7 @@ def words(text: str) -> set[str]:
 
 def word_list(text: str) -> list[str]:
     """Like :func:`words`, but in order and with repetitions, to compare whole names."""
-    return [_NUMBERS.get(word, word) for word in re.findall(r"\w+", text.casefold())]
+    return [_NUMBERS.get(word, word) for word in _WORD_RE.findall(text.casefold())]
 
 
 # Words of a request that say nothing about which control is meant.
@@ -282,11 +313,25 @@ _COMMON = frozenset(
 )
 
 
+def missing_goal_words(goal: str, visible: list[Element]) -> set[str]:
+    """Return meaningful words of ``goal`` absent from every control in ``visible`` (CR54)."""
+    missing = {w for w in words(goal) if len(w) > 2 or w.isdigit()} - _COMMON
+    if not missing:
+        return missing
+    for element in visible:
+        if not element.name:
+            continue
+        missing -= words(element.name)
+        if not missing:
+            break
+    return missing
+
+
 def unseen(goal: str, visible: list[Element], hidden: list[Element], limit: int = 5) -> list[Element]:
     """Pick controls scrolled out of view whose names carry words of ``goal`` that nothing visible carries."""
-    missing = {w for w in words(goal) if len(w) > 2 or w.isdigit()} - _COMMON
-    for element in visible:
-        missing -= words(element.name)
+    missing = missing_goal_words(goal, visible)
+    if not missing or not hidden:
+        return []
     scored = [(len(missing & words(e.name)) / (1 + len(words(e.name))), i) for i, e in enumerate(hidden)]
     best = sorted((item for item in scored if item[0] > 0), key=lambda item: (-item[0], item[1]))[:limit]
     return [hidden[i] for _, i in best]
@@ -298,13 +343,33 @@ def rank(elements: list[Element], goal: str, limit: int = MAX_ELEMENTS) -> list[
     The planner cannot choose what it does not see, so whatever the goal mentions, the focused element and everything
     in an open menu or dialog always come before the rest.
     """
+    if len(elements) <= limit:
+        return list(elements)
     wanted = {w for w in words(goal) if len(w) > 2 or w.isdigit()}
+    # Substring prefilter skips regex tokenization for the ~95% of controls that contain no goal token (CR53).
+    prefilter = tuple(wanted | {word for word, digit in _NUMBERS.items() if digit in wanted})
+    text_kinds = {"Edit", "Document"}
+    actionable = ACTIONABLE
 
-    def score(element: Element) -> int:
-        points = 8 * element.in_popup + 8 * element.focused
-        points += 5 * len(wanted & words(element.name)) + 2 * (element.type in ACTIONABLE)
-        points += 3 * (element.type in {"Edit", "Document"}) + bool(element.name)
-        return points
+    def key(idx: int) -> tuple[int, int]:
+        element = elements[idx]
+        points = (8 if element.in_popup else 0) + (8 if element.focused else 0)
+        name = element.name
+        if name:
+            points += 1
+            if prefilter:
+                low = name.casefold()
+                if any(tok in low for tok in prefilter):
+                    points += 5 * len(wanted & {_NUMBERS.get(w, w) for w in _WORD_RE.findall(low)})
+        if element.type in actionable:
+            points += 2
+        if element.type in text_kinds:
+            points += 3
+        return (-points, idx)
 
-    chosen = sorted(range(len(elements)), key=lambda i: (-score(elements[i]), i))[:limit]
-    return [elements[i] for i in sorted(chosen)]
+    if len(elements) > limit * 2:
+        chosen = heapq.nsmallest(limit, range(len(elements)), key=key)
+    else:
+        chosen = sorted(range(len(elements)), key=key)[:limit]
+    chosen.sort()
+    return [elements[i] for i in chosen]

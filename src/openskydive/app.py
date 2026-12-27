@@ -72,7 +72,7 @@ from openskydive.hud import (
     palette_for,
 )
 from openskydive.inbox import Pause, PlanSuperseded, TaskControl, Version
-from openskydive.loopback import local_client
+from openskydive.loopback import brain_base_url, local_client
 from openskydive.panels import (
     AgentResultWindow,
     ChatWindow,
@@ -94,6 +94,7 @@ from openskydive.steering import Earlier, correction, restatement, rules_out
 from openskydive.talk import Conversation
 from openskydive.voice import (
     KNOWN_VOICES,
+    LIVE_WINDOW_S,
     MIN_SECONDS,
     BargeInDetector,
     EarlyEndpoint,
@@ -188,6 +189,13 @@ def _answer_of(resolution: Resolution | None) -> bool:
     return resolution is Resolution.APPROVED
 
 
+def _settle_pending(pending: Any, resolution: Resolution, channel: str = "") -> bool:
+    """Settle ``pending`` recording ``channel`` when supported (keeping test fake ``settle(res)`` compatible)."""
+    if isinstance(pending, _Pending):
+        return pending.settle(resolution, channel=channel)
+    return bool(pending.settle(resolution))
+
+
 class _Pending:
     """A confirmation that is waiting for the user; it ends once, in exactly one way (round 3, R05)."""
 
@@ -198,6 +206,7 @@ class _Pending:
         self.done = threading.Event()
         self._lock = threading.Lock()
         self._resolution: Resolution | None = None
+        self.channel: str = ""
 
     @property
     def resolution(self) -> Resolution | None:
@@ -211,7 +220,7 @@ class _Pending:
         ended = self.resolution
         return None if ended is None else ended is Resolution.APPROVED
 
-    def settle(self, resolution: Resolution) -> bool:
+    def settle(self, resolution: Resolution, *, channel: str = "") -> bool:
         """End the question; return ``False`` if it had ended already. A yes to an outdated question is none."""
         if resolution is Resolution.APPROVED:
             resolution = _outdated(self.question) or resolution
@@ -219,6 +228,8 @@ class _Pending:
             if self._resolution is not None:
                 return False
             self._resolution = resolution
+            if channel:
+                self.channel = channel
         self.done.set()
         return True
 
@@ -323,10 +334,10 @@ class _AgentStation:
         return self._run(client, lambda ui, place, _plan, _stops: self._app.session.agent_observe(
             client, window, picture, ui, place))  # fmt: skip
 
-    def act(self, client: str, action: str, args: dict[str, Any]) -> str:
-        """Carry out one action of ``client``."""
+    def act(self, client: str, action: str, args: dict[str, Any], observe: str = "default") -> str:
+        """Carry out one action of ``client`` with optional post-action observation depth (CR57)."""
         return self._run(client, lambda ui, place, plan, stops: self._app.session.agent_act(
-            client, action, args, ui, plan, place, stops))  # fmt: skip
+            client, action, args, ui, plan, place, stops, observe=observe))  # fmt: skip
 
     def task(self, client: str, goal: str, progress: Callable[[str], None]) -> mcp_host.Reply:
         """Carry out a whole goal of ``client`` and return its end and steps."""
@@ -465,6 +476,9 @@ class App:
         self._closing = False
         self._ready = self._recording = False
         self._hands_free = config.hands_free
+        self._hf_asleep = False
+        self._hf_sleep_pending = False
+        self._hf_last_activity = time.monotonic()
         self._monitoring = False
         self._live_inflight = False
         self._live_transcriber: LiveTranscriber | None = None
@@ -521,6 +535,7 @@ class App:
         self._history: HistoryWindow | None = None
         self._settings: SettingsWindow | None = None
         self._first_run: FirstRunWindow | None = None
+        self._practice: PracticeWindow | None = None
         # Coding agents over MCP (CR11): served once the models are loaded, if mcp_agents is on. Questions are asked one
         # at a time, since an agent's question and "<agent> is working. Stop it?" can come from different threads.
         self._agents = _AgentStation(self)
@@ -535,9 +550,13 @@ class App:
         self._reminder_timer = QTimer(interval=2000)
         self._reminder_timer.timeout.connect(self._check_reminders)
         self._reminder_timer.start()
-        self._events = QTimer(interval=15)
+        # Guard events arrive on a blocking daemon thread (zero idle Qt wakeups); _events runs only while
+        # recording or showing a confirmation dialog (CR54).
+        self._guard_fallback_polling = False
+        self._events = QTimer(interval=50)
         self._events.timeout.connect(self._pump)
-        self._events.start()
+        self._guard_thread = threading.Thread(target=self._guard_event_loop, name="guard-events", daemon=True)
+        self._guard_thread.start()
         self.tray = self._make_tray(palette)
         self._show(self._display)
         self._tasks.submit(self._load)
@@ -747,11 +766,14 @@ class App:
         self._apply_scope(chosen)
 
     def _open_practice(self) -> None:
-        """Open the Try it practice window and run the scripted demo over the real rules (R13)."""
+        """Open the Try it practice window non-modally so its background demo never deadlocks the UI thread (CR52)."""
         from openskydive import practice
 
-        window = PracticeWindow(self._palette, lambda: practice.run(self))
-        window.exec()
+        if getattr(self, "_practice", None) is None or self._practice is None:
+            self._practice = PracticeWindow(self._palette, lambda: practice.run(self))
+        self._practice.show()
+        self._practice.raise_()
+        self._practice.activateWindow()
 
     def _apply_scope(self, chosen: scope.Scope | None) -> None:
         """Set ``chosen`` as the scope (or lift it for ``None``) and say so on the bar."""
@@ -826,11 +848,19 @@ class App:
     def _open_chat(self) -> None:
         """Show the chat with the brain, made on first use."""
         if not self.config.brain:
-            self._show(Display("failed", "No brain is set up", 'Set brain = "strata" in config.toml.'), hide_after=6)
+            self._show(
+                Display("failed", "No brain is set up", 'Set brain = "magnitude" or "strata" in config.toml.'),
+                hide_after=6,
+            )
             return
         if self._chat is None:
-            client = local_client(self.config.brain_url, timeout=BRAIN_TIMEOUT_S)
-            self._chat = ChatWindow(self._palette, Conversation(client), self.session.brain_name or "the brain")
+            client = local_client(brain_base_url(self.config.brain_url), timeout=BRAIN_TIMEOUT_S)
+            model = self.session.brain_name or ""
+            self._chat = ChatWindow(
+                self._palette,
+                Conversation(client, model=model),
+                model or "the brain",
+            )
         self._chat.bring()
 
     def _open_agent_result(self, answer: object | None = None) -> None:
@@ -1135,33 +1165,58 @@ class App:
             self._live_transcriber = LiveTranscriber(self._ears.recognise_window)
             try:
                 self._barge_in = BargeInDetector(SileroStream())
-                thresholds = getattr(self.config, "mic_thresholds", {}) or {}
-                mic_key = self.config.microphone or "default"
-                threshold = thresholds.get(mic_key, thresholds.get(self.config.microphone, 0.5))
-                self._hands_free_listener = HandsFreeListener(
-                    SileroStream(),
-                    self._ears.recognise_window,
-                    lambda text, started: self._relay.soon.emit(
-                        lambda t=text, s=started: self._heard(t, s, hands_free=True)
-                    ),
-                    wake_word=self.config.wake_word,
-                    vad_threshold=float(threshold),
-                    on_partial=lambda text: self._relay.soon.emit(lambda t=text: self._show_partial(t)),
-                    on_listening=lambda active: self._relay.soon.emit(lambda a=active: self._hf_listening(a)),
-                    live_words=live_words_enabled(self.config.live_words),
-                    clock=time.perf_counter,
-                )
             except Exception as exc:  # noqa: BLE001 - onnxruntime raises direct Exception subclasses; optional VAD must not block startup
                 log.warning("voice VAD setup failed: %s", type(exc).__name__)
+            if self._hands_free:
+                self._ensure_hands_free_listener()
         if self._mouth is not None:
             self._mouth.on_speaking = lambda _speaking: self._relay.soon.emit(self._update_audio_monitoring)
         if self._microphone is not None and (self._barge_in is not None or self._hands_free_listener is not None):
-            self._audio_thread = threading.Thread(target=self._audio_worker, name="audio-monitor", daemon=True)
-            self._audio_thread.start()
+            self._ensure_audio_thread()
         self._ready = True
         self._relay.soon.emit(lambda: self._after_ready(hint))
 
+    def _ensure_audio_thread(self) -> None:
+        """Start the background audio monitor worker once if a microphone is available."""
+        if self._microphone is None or (self._audio_thread is not None and self._audio_thread.is_alive()):
+            return
+        self._audio_thread = threading.Thread(target=self._audio_worker, name="audio-monitor", daemon=True)
+        self._audio_thread.start()
+
+    def _ensure_hands_free_listener(self) -> HandsFreeListener | None:
+        """Create the hands-free Silero VAD listener lazily on first use (CR54)."""
+        if self._hands_free_listener is not None:
+            return self._hands_free_listener
+        if self._ears is None:
+            return None
+        if getattr(self, "_media_probe", None) is None:
+            self._media_probe = MediaProbe()
+        try:
+            thresholds = getattr(self.config, "mic_thresholds", {}) or {}
+            mic_key = self.config.microphone or "default"
+            threshold = thresholds.get(mic_key, thresholds.get(self.config.microphone, 0.5))
+            self._hands_free_listener = HandsFreeListener(
+                SileroStream(),
+                self._ears.recognise_window,
+                lambda text, started: self._relay.soon.emit(
+                    lambda t=text, s=started: self._heard(t, s, hands_free=True)
+                ),
+                wake_word=self.config.wake_word,
+                vad_threshold=float(threshold),
+                on_partial=lambda text: self._relay.soon.emit(lambda t=text: self._show_partial(t)),
+                on_listening=lambda active: self._relay.soon.emit(lambda a=active: self._hf_listening(a)),
+                live_words=live_words_enabled(self.config.live_words),
+                clock=time.perf_counter,
+            )
+        except Exception as exc:  # noqa: BLE001 - onnxruntime raises direct Exception subclasses; optional VAD must not block
+            log.warning("hands-free VAD setup failed: %s", type(exc).__name__)
+            return None
+        self._ensure_audio_thread()
+        return self._hands_free_listener
+
     def _after_ready(self, hint: str) -> None:
+        self._hf_last_activity = time.monotonic()
+        self._hf_sleep_pending = False
         self.bar.set_hands_free(self._hands_free)
         self._update_badge()
         self._show(Display("ready", "Ready", hint), hide_after=9)
@@ -1201,28 +1256,35 @@ class App:
         """Revoke all phone keys at the physical computer."""
         return self._remote.unpair_all() if self._remote is not None else 0
 
-    def _submit_remote(self, text: str, language: str, origin: str) -> dict[str, object]:
-        """Accept one authenticated phone request in the Qt thread, preserving its non-user origin."""
+    def _submit_remote(self, text: str, language_code: str, origin: str) -> dict[str, object]:
+        """Accept one authenticated phone request in the Qt thread, preserving its non-user origin (CR52)."""
         if self._closing:
             raise RemoteError(503, "OpenSkyDive is closing")
+        if getattr(self, "_ready", True) is False:
+            raise RemoteError(503, "OpenSkyDive is still starting up")
 
+        translated = language.to_english(text)
+        english = translated.text if translated else text
+        lang = language_code or (translated.code if translated else "")
         answers: list[dict[str, object]] = []
         failures: list[RemoteError] = []
 
         def submit() -> None:
             try:
+                if self._agent_working():
+                    raise RemoteError(409, "a coding agent is working right now")
                 if self._running:
-                    item = QueuedRequest(text, text, language, origin)
+                    item = QueuedRequest(english, text, lang, origin)
                     if not self.session.queue.add(item):
                         raise RemoteError(429, "the request queue is full")
                     self._update_queue()
                     answers.append({"accepted": True, "queued": True})
                     return
                 self._running += 1
-                self._language = language
+                self._language = lang
                 self._show(Display("thinking", text, "Deciding what to do"))
                 self._mark_screen()
-                self._submit_work(text, text, text, language, origin=origin)
+                self._submit_work(english, english, text, lang, origin=origin)
                 answers.append({"accepted": True, "queued": False})
             except RemoteError as exc:
                 failures.append(exc)
@@ -1370,6 +1432,8 @@ class App:
             self._settings.close_for_good()
         if getattr(self, "_first_run", None) is not None and self._first_run is not None:
             self._first_run.close_for_good()
+        if getattr(self, "_practice", None) is not None and self._practice is not None:
+            self._practice.close()
         self.tray.hide()
         ending = threading.Thread(target=self._end_workers, name="ending")
         ending.start()
@@ -1414,9 +1478,13 @@ class App:
         self._hands_free = on
         if not on:
             self._pending_listen_window = False
+            self._hf_sleep_pending = False
         else:
             self._hf_asleep = False
+            self._hf_sleep_pending = False
             self._hf_last_activity = time.monotonic()
+            if getattr(self, "_ready", False) and getattr(self, "_hands_free_listener", None) is None:
+                self._ensure_hands_free_listener()
         if self._hands_free_listener is not None:
             self._hands_free_listener.reset()
         if hasattr(self, "bar") and hasattr(self.bar, "set_hands_free"):
@@ -1540,8 +1608,14 @@ class App:
         if busy:
             self._hf_last_activity = now
         elif self.config.hands_free_sleep_min and now - self._hf_last_activity >= self.config.hands_free_sleep_min * 60:
-            # Nobody spoke for the set time: close the microphone; the bar says how to wake (round 3, R13).
-            self._hf_sleep()
+            # Nobody spoke for the set time: marshal Qt updates onto the UI thread (round 3, R13; CR52).
+            if not getattr(self, "_hf_sleep_pending", False):
+                self._hf_sleep_pending = True
+                relay = getattr(self, "_relay", None)
+                if relay is not None:
+                    relay.soon.emit(self._hf_sleep)
+                else:
+                    self._hf_sleep()
             return
         probe = getattr(self, "_media_probe", None)
         if probe is not None:
@@ -1631,32 +1705,67 @@ class App:
 
     # --- keys --------------------------------------------------------------------------------------------------------
 
+    def _ensure_ui_timer(self) -> None:
+        """Start the active-only UI tick timer used while recording or awaiting confirmation."""
+        timer = getattr(self, "_events", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+
+    def _guard_event_loop(self) -> None:
+        """Block on guard events off the Qt thread and dispatch them via the relay (CR54)."""
+        while not getattr(self, "_closing", False):
+            try:
+                event = self.guard.next_event(0.25)
+            except TypeError:
+                # Test fake guards without timeout support fall back to the QTimer pump.
+                self._guard_fallback_polling = True
+                self._relay.soon.emit(self._ensure_ui_timer)
+                return
+            except Exception:  # noqa: BLE001 - guard shutdown must not crash the reader thread
+                if getattr(self, "_closing", False):
+                    return
+                time.sleep(0.05)
+                continue
+            if event is not None and not getattr(self, "_closing", False):
+                kind, when = event
+                self._relay.soon.emit(lambda k=kind, w=when: self._handle_guard_event(k, w))
+
+    def _handle_guard_event(self, kind: str, when: float) -> None:
+        """Handle one key/stop event from the input guard on the interface thread."""
+        if kind == "talk_down":
+            self._talk_pressed = when
+            self._talk_down()
+        elif kind == "talk_up":
+            self._talk_up()
+        elif kind == "approve" and self._pending:
+            if approval.keys_count(self._pending.shown, self._talk_pressed, when, time.perf_counter()):
+                _settle_pending(self._pending, Resolution.APPROVED, "keyboard")
+            else:
+                log.warning("talk key + Enter that began before the question was ignored")
+        elif kind == "esc":
+            if self._mouth:
+                self._mouth.hush()
+            self._clear_overlays()
+        elif kind == "stop":
+            self._stops_seen = getattr(self, "_stops_seen", 0) + 1
+            self._stopped()
+
     def _pump(self) -> None:
-        """Handle what the guard saw since the last call."""
+        """Handle queued guard events (fallback polling only) and update active recording/confirmation UI controls."""
         if self._recording and self._microphone:
             self.bar.set_level(self._microphone.level)
-        while event := self.guard.next_event():
-            kind, when = event
-            if kind == "talk_down":
-                self._talk_pressed = when
-                self._talk_down()
-            elif kind == "talk_up":
-                self._talk_up()
-            elif kind == "approve" and self._pending:
-                if approval.keys_count(self._pending.shown, self._talk_pressed, when, time.perf_counter()):
-                    self._pending.settle(Resolution.APPROVED)
-                else:
-                    log.warning("talk key + Enter that began before the question was ignored")
-            elif kind == "esc":
-                if self._mouth:
-                    self._mouth.hush()
-                self._clear_overlays()
-            elif kind == "stop":
-                self._stops_seen = getattr(self, "_stops_seen", 0) + 1
-                self._stopped()
+        # Only drain guard.next_event() from QTimer when no dedicated _guard_thread owns the consumer loop (CR54).
+        if getattr(self, "_guard_thread", None) is None or getattr(self, "_guard_fallback_polling", False):
+            while event := self.guard.next_event():
+                self._handle_guard_event(*event)
         if self._pending:
-            self.bar.arm(self._is_armed())
-            self.guard.set_prompt_open(self._is_armed())
+            armed = self._is_armed()
+            self.bar.arm(armed)
+            self.guard.set_prompt_open(armed)
+        elif not self._recording and not getattr(self, "_guard_fallback_polling", False):
+            timer = getattr(self, "_events", None)
+            if timer is not None and timer.isActive():
+                timer.stop()
 
     def _is_armed(self) -> bool:
         return self._pending is not None and approval.armed(self._pending.shown, time.perf_counter())
@@ -1723,6 +1832,9 @@ class App:
 
     def _hf_sleep(self) -> None:
         """Put hands-free to sleep: the controller closes the stream and says how to wake (round 3, R13/R14)."""
+        self._hf_sleep_pending = False
+        if not getattr(self, "_hands_free", False) or self._hf_asleep:
+            return
         if not self._audio_controller().sleep():
             return  # recording or speaking owns the stream; sleeping waits (round 3, R14)
         self._hf_asleep = True
@@ -1736,6 +1848,7 @@ class App:
 
     def _hf_wake(self) -> None:
         """Wake hands-free from sleep: the talk key, a click that types, or a request does it (round 3, R13)."""
+        self._hf_sleep_pending = False
         if not self._hf_asleep:
             return
         self._hf_asleep = False
@@ -1757,6 +1870,7 @@ class App:
         if self._microphone is None:
             return
         self._recording = True
+        self._ensure_ui_timer()
         self._audio_controller().talking(True)
         self._update_audio_monitoring()
         if self._live_transcriber is not None:
@@ -1789,7 +1903,11 @@ class App:
             or not hasattr(self._microphone, "snapshot")
         ):
             return
-        samples = self._microphone.snapshot()
+        tail = int(RATE * (LIVE_WINDOW_S + 0.5))
+        try:
+            samples = self._microphone.snapshot(last=tail)
+        except TypeError:
+            samples = self._microphone.snapshot()
         if len(samples) < int(RATE * MIN_SECONDS):
             return
         self._live_inflight = True
@@ -1892,11 +2010,13 @@ class App:
         text = apply_aliases(text, getattr(self.config, "voice_aliases", {}) or {})
         reply = understand_reply(text)
         if self._pending:
-            if (reply == "other" and self._is_correction(text)) or (reply == "no" and self._rules_out(text)):
+            if turns.stops_task(text, running=True):
+                self.guard.request_stop()
+            elif (reply == "other" and self._is_correction(text)) or (reply == "no" and self._rules_out(text)):
                 # A correction changes what the question was about; it must not be answered as "yes or no" (CR29).
                 self._request(text, hear_ms=hear_ms)
             else:
-                self._reply(reply, pressed, hands_free=hands_free)
+                self._reply(reply, pressed, hands_free=hands_free, text=text)
         elif not text:
             if self._running:
                 self._show(self._display)
@@ -1964,18 +2084,18 @@ class App:
         translated = language.to_english(text)
         return correction(translated.text if translated else text, earlier) is not None
 
-    def _reply(self, reply: str, pressed: float, *, hands_free: bool = False) -> None:
+    def _reply(self, reply: str, pressed: float, *, hands_free: bool = False, text: str = "") -> None:
         """Use a spoken reply to the open question; ``pressed`` is when the talk key or speech began."""
         assert self._pending is not None  # noqa: S101 - checked by the caller
         pending, now = self._pending, time.perf_counter()
         if reply == "stop":
             self.guard.request_stop()
         elif reply == "no":
-            pending.settle(Resolution.DECLINED)
+            _settle_pending(pending, Resolution.DECLINED, "voice")
         elif reply == "yes" and approval.speech_counts(
-            pending.shown, pressed, now, strict=pending.question.strict, hands_free=hands_free
+            pending.shown, pressed, now, strict=pending.question.strict, hands_free=hands_free, text=text
         ):
-            pending.settle(Resolution.APPROVED)
+            _settle_pending(pending, Resolution.APPROVED, "voice")
         elif reply == "yes" and pending.question.strict:
             self._say("Please click Yes for this one.")
         elif reply == "yes" and hands_free:
@@ -2282,7 +2402,7 @@ class App:
                 self,
                 stepped,
                 plan,
-                request.said,
+                request.owner_words,
                 request.stops_before,
                 shown=title,
                 hear_ms=request.hear_ms,
@@ -2475,9 +2595,13 @@ class App:
             self._reminders_since = dt.datetime.now().astimezone()
         # A locked computer is not read to, and what is due waits for the person to come back. This also holds for
         # the summary of missed reminders at startup, which waits until the bar is free and the computer unlocked.
-        if self._running or self._pending is not None or self._agent_working() or schedule.is_locked():
+        if self._running or self._pending is not None or self._agent_working():
             return
         now = dt.datetime.now().astimezone()
+        if self._reminders_started and not store.has_due(now):
+            return
+        if schedule.is_locked():
+            return
         if not self._reminders_started:
             self._reminders_started = True
             if late := store.missed(self._reminders_since):
@@ -2596,7 +2720,11 @@ class App:
                 self._secret_pending = None
                 if panel is not None:
                     panel.cancel()
+                # Restore foreground to the target window so Desktop._do_ask_secret's focus check sees it (CR52).
+                if request.window.hwnd and windows.exists(request.window.hwnd):
+                    windows.focus(request.window.hwnd)
 
+            handed_off = False
             try:
                 self._relay.now.emit(show)
                 deadline = time.monotonic() + SECRET_WAIT_S
@@ -2604,9 +2732,14 @@ class App:
                     self.guard.check_running()
                     if time.monotonic() >= deadline:
                         break
+                value = pending.value
+                handed_off = value is not None
+                return value
             finally:
                 self._relay.now.emit(end)
-            return pending.value
+                if not handed_off and pending.value is not None:
+                    pending.value[:] = b"\0" * len(pending.value)
+                    pending.value = None
 
     def confirm(self, question: Question) -> bool:
         """Ask the user and wait; return their yes or no. Call from a worker thread, never from the interface thread.
@@ -2653,6 +2786,7 @@ class App:
                 return
             self._pending = pending
             pending.shown = time.perf_counter()
+            self._ensure_ui_timer()
             self.bar.arm(False)
             reason = question.why[:1].upper() + question.why[1:]
             self._hide_timer.stop()
@@ -2684,7 +2818,9 @@ class App:
         if (remote := getattr(self, "_remote", None)) is not None and origin.startswith("remote:"):
             # Whatever the phone sends, it can only decline.
             remote_question = remote.offer_question(
-                question, origin=origin, settle=lambda _answer: pending.settle(Resolution.DECLINED)
+                question,
+                origin=origin,
+                settle=lambda _answer: pending.settle(Resolution.DECLINED, channel="remote"),
             )
         try:
             self._relay.now.emit(ask)
@@ -2696,6 +2832,7 @@ class App:
                     pending.settle(ended)
                 elif time.perf_counter() >= deadline:
                     pending.settle(Resolution.EXPIRED)
+            self.last_confirm_channel = pending.channel
             return _answer_of(pending.resolution)
         finally:
             if remote_question and remote is not None:
@@ -2706,11 +2843,11 @@ class App:
         if not self._pending:
             return
         if not answer:
-            self._pending.settle(Resolution.DECLINED)
+            _settle_pending(self._pending, Resolution.DECLINED, "click")
             return
         click = self.guard.last_real_click
         if approval.click_counts(self._pending.shown, time.perf_counter(), click, self._yes_area()):
-            self._pending.settle(Resolution.APPROVED)
+            _settle_pending(self._pending, Resolution.APPROVED, "click")
         else:
             log.warning("a click on Yes without a real mouse button going down and up on it was ignored")
 

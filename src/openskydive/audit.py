@@ -63,6 +63,17 @@ _OFFICE_DELETE_SHEET_QUESTION = re.compile(
     r'^Delete sheet "(?P<payload>.*)"\?$',
     re.DOTALL,
 )
+# Coding-agent prompts and job confirmations (mail drafts, chat messages, web lookups, cleanup rows) carry private text.
+_AGENT_PROMPT_QUESTION = re.compile(
+    r'^(?P<prefix>Ask .+?\?\s*)"(?P<payload>.*)"(?P<suffix>.*)$',
+    re.DOTALL,
+)
+_JOB_QUOTED_QUESTION = re.compile(
+    r"^(?P<prefix>(?:Send|Post|Reply|Message|Look up|Check|Save|Delete|Remove|Update|Add)\b[^\"]*?)"
+    r'"(?P<payload>.*)"(?P<suffix>.*)$',
+    re.DOTALL | re.IGNORECASE,
+)
+_MULTILINE_BODY_QUESTION = re.compile(r"^(?P<head>[^\r\n]{1,140})[\r\n]+(?P<rest>[\s\S]+)$")
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[Path, threading.Lock] = {}
@@ -105,6 +116,10 @@ def _sanitize_question(question: str) -> str:
         return f"Replace ({len(match['find'])} chars) with ({len(match['replace'])} chars) in the whole document?"
     if match := _OFFICE_DELETE_SHEET_QUESTION.match(question):
         return f"Delete sheet ({len(match['payload'])} chars)?"
+    if match := _AGENT_PROMPT_QUESTION.match(question):
+        # Never leak unquoted "Prompt: ..." tails or local file paths appended after the quoted prompt (CR51).
+        suffix = re.sub(r"\s*Prompt:[\s\S]*$", "", match["suffix"], flags=re.IGNORECASE)
+        return clean(f"{match['prefix']}({len(match['payload'])} chars){suffix}", 200)
     for pattern in (
         _FILL_MANY_QUESTION,
         _OPEN_MANY_QUESTION,
@@ -112,11 +127,14 @@ def _sanitize_question(question: str) -> str:
         _SEND_HELPER_QUESTION,
         _SEARCH_QUESTION,
         _DRAFT_QUESTION,
+        _JOB_QUOTED_QUESTION,
     ):
         if match := pattern.match(question):
             length = len(match["payload"])
             suffix = match.groupdict().get("suffix") or ("?" if pattern is _OPEN_MANY_QUESTION else "")
             return clean(f"{match['prefix']}({length} chars){suffix}", 200)
+    if match := _MULTILINE_BODY_QUESTION.match(question):
+        return clean(f"{match['head']} ({len(match['rest'])} chars)", 200)
     return clean(question, 200)
 
 
@@ -223,6 +241,7 @@ class Audit:
                 "style",
                 "seconds",
                 "op",
+                "action",
             }:
                 args[name] = value
             else:
@@ -233,6 +252,7 @@ class Audit:
             "tool": step.call.tool,
             "args": args,
             "status": step.outcome.status,
+            "effect": step.outcome.effect.value,
             "hear_ms": round(step.hear_ms),
             "plan_ms": round(step.plan_ms),
             "act_ms": round(step.act_ms),
@@ -248,7 +268,7 @@ class Audit:
             entry["target"] = [step.target[0], _safe_label(step.target[1])]
         if step.call.tool == "open_app" and (app := _safe_label(str(step.call.args.get("name", "")))):
             entry["app"] = app
-        if step.call.tool == "press" and (keys := _safe_label(str(step.call.args.get("keys", "")), 40)):
+        if step.call.tool in {"press", "hold"} and (keys := _safe_label(str(step.call.args.get("keys", "")), 40)):
             entry["keys"] = keys
         if step.mode != "act":
             # A step of Preview or Guide was only shown, never carried out (CR12).
@@ -290,13 +310,29 @@ class Audit:
             return ""
 
     def result(self, result: Result, seconds: float) -> None:
-        """Record how a task ended."""
+        """Record how a task ended, including honest ``outcome_kind`` and ``requires_review`` (CR57)."""
+        if result.requires_review:
+            outcome_kind = "unverified"
+        elif result.end == "stopped":
+            outcome_kind = "stopped"
+        elif result.end == "done":
+            outcome_kind = "done"
+        elif result.end == "ask" or (
+            result.steps
+            and any(s.outcome.refused or s.outcome.limit or s.outcome.status == "declined" for s in result.steps[-2:])
+        ):
+            outcome_kind = "blocked"
+        else:
+            outcome_kind = "failed"
         entry: dict[str, object] = {
             "event": "end",
             "end": result.end,
+            "outcome_kind": outcome_kind,
             "steps": len(result.steps),
             "seconds": round(seconds, 1),
         }
+        if result.requires_review:
+            entry["requires_review"] = True
         if replayed := sum(step.replayed for step in result.steps):
             entry["replayed"] = replayed
         with self._lock:
@@ -334,17 +370,28 @@ class Audit:
         self._write(entry)
 
     def confirmation(
-        self, strict: bool, approved: bool, *, waived: bool = False, question: str = "", ended: str = ""
+        self,
+        strict: bool,
+        approved: bool,
+        *,
+        waived: bool = False,
+        question: str = "",
+        ended: str = "",
+        channel: str = "",
     ) -> None:
-        """Record that the user was asked, and the answer; ``waived`` when a pause answered yes without asking.
+        """Record that the user was asked, the answer, and the confirmation channel (CR57).
 
         ``ended`` is how the question ended without an answer: ``expired``, ``withdrawn`` or ``stopped``.
+        ``channel`` identifies how approval arrived (``click``, ``keyboard``, ``voice``, ``waiver``, ``remote``).
         """
         entry: dict[str, object] = {"event": "confirm", "strict": strict, "approved": approved}
         if self._task_id:
             entry["task"] = self._task_id
         if waived:
             entry["waived"] = True
+        resolved_channel = channel or ("waiver" if waived else "")
+        if resolved_channel:
+            entry["channel"] = clean(resolved_channel, 20)
         if ended:
             entry["ended"] = ended
         if safe_q := _sanitize_question(question):

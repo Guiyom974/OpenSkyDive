@@ -7,13 +7,16 @@ list before they happen; installers go to the Recycle Bin, never away for good.
 from __future__ import annotations
 
 import datetime as dt
+import errno
+import json
 import logging
 import re
+import shutil
 from collections import Counter
 from pathlib import Path
 
 from openskydive.agent import Result
-from openskydive.jobs.base import Job, JobError, Move, UndoList, free_path, last_undo
+from openskydive.jobs.base import Job, JobError, Move, UndoList, free_path, last_undo, write_whole
 from openskydive.state import clean
 
 log = logging.getLogger(__name__)
@@ -159,24 +162,37 @@ def undo(job: Job) -> Result:
     if not job.go_ahead(f"Undo {name}? {len(moves)} files get their old place and name back.", ""):
         return job.done("I left everything as it is.")
     job.changing()
-    back, failed = 0, list[Path]()
+    back, failed, remaining = 0, list[Path](), list[Move]()
     for move in reversed(moves):
         job.world.check()
         try:
             if move.old.exists() or not move.new.exists():
                 failed.append(move.new)
+                remaining.append(move)
                 continue
             move.old.parent.mkdir(parents=True, exist_ok=True)
-            move.new.rename(move.old)
+            try:
+                move.new.rename(move.old)
+            except OSError as exc:
+                if exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+                    shutil.move(str(move.new), str(move.old))
+                else:
+                    raise
             back += 1
         except OSError:
             log.warning("a file could not be moved back")
             failed.append(move.new)
+            remaining.append(move)
     for folder in {m.new.parent for m in moves}:
         try:
             folder.rmdir()  # only works on an empty folder, which is what is wanted
         except OSError:
             log.debug("a folder stays, because it is not empty")
-    path.unlink(missing_ok=True)
+    if remaining:
+        # Keep un-undone moves on disk so the owner can close locking apps and retry undo (CR52).
+        kept = [{"old": str(m.old), "new": str(m.new)} for m in reversed(remaining)]
+        write_whole(path, json.dumps({"name": name, "moves": kept}, ensure_ascii=False, indent=1))
+    else:
+        path.unlink(missing_ok=True)
     job.check(f"{back} of {len(moves)} files are back", not failed)
     return job.done(f"I put {back} files back.", [f"Could not move back: {clean(p.name, 60)}" for p in failed[:10]])

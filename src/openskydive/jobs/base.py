@@ -13,6 +13,7 @@ approved through :meth:`Job.approve`, which asks at the bar and takes no answer 
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import logging
@@ -363,7 +364,13 @@ class UndoList:
         self._save()
         try:
             # On Windows, unlike elsewhere, a rename fails if the target has appeared meanwhile.
-            old.rename(new)
+            try:
+                old.rename(new)
+            except OSError as exc:
+                if exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+                    shutil.move(str(old), str(new))
+                else:
+                    raise
         except OSError:
             self._moves.pop()
             self._save()

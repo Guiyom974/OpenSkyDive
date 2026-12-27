@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import functools
 import logging
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 
@@ -30,6 +32,7 @@ _SHELL_CLASSES = frozenset(
 _WINDOWS_PROMPTS = frozenset({"consent.exe", "credentialuibroker.exe"})
 
 _process_cache: dict[int, tuple[str, bool]] = {}
+_store_exe_cache: dict[tuple[int, int], tuple[int, int, str]] = {}
 
 
 def _process_info(pid: int) -> tuple[str, bool]:
@@ -71,6 +74,7 @@ def _name_from_snapshot(pid: int) -> str:
         return ""
 
 
+@functools.cache
 def running_as_administrator() -> bool:
     """Return whether this process itself is elevated, in which case no window is out of reach."""
     return _process_info(os.getpid())[1]
@@ -96,38 +100,55 @@ def rect_of(hwnd: int) -> Rect:
     return Rect(rect.left, rect.top, rect.right, rect.bottom)
 
 
-def describe(hwnd: int) -> Window:
-    """Read one window's current state."""
-    pid = _pid_of(hwnd)
-    exe, elevated = _process_info(pid)
+def describe(
+    hwnd: int,
+    *,
+    pid: int | None = None,
+    title: str | None = None,
+    cls: str | None = None,
+) -> Window:
+    """Read one window's current state, reusing already-fetched fields when supplied (CR53)."""
+    resolved_pid = _pid_of(hwnd) if pid is None else pid
+    exe, elevated = _process_info(resolved_pid)
     if exe.casefold() == "applicationframehost.exe":
-        exe = _store_app_exe(hwnd) or exe
+        exe = _store_app_exe(hwnd, resolved_pid) or exe
     return Window(
         hwnd=hwnd,
-        title=win32.window_text(hwnd),
+        title=win32.window_text(hwnd) if title is None else title,
         exe=exe,
-        pid=pid,
+        pid=resolved_pid,
         rect=rect_of(hwnd),
-        class_name=win32.class_name(hwnd),
+        class_name=win32.class_name(hwnd) if cls is None else cls,
         minimized=bool(user32.IsIconic(hwnd)),
         maximized=bool(user32.IsZoomed(hwnd)),
         elevated=elevated and not running_as_administrator(),
     )
 
 
-def _store_app_exe(hwnd: int) -> str:
-    """Return the real program behind a Store app's frame window, for example the calculator's."""
-    frame_pid, found = _pid_of(hwnd), ""
+def _store_app_exe(hwnd: int, frame_pid: int | None = None) -> str:
+    """Return the real program behind a Store app's frame window, verified against HWND reuse (CR53)."""
+    resolved_pid = _pid_of(hwnd) if frame_pid is None else frame_pid
+    key = (hwnd, resolved_pid)
+    if (cached := _store_exe_cache.get(key)) is not None:
+        child_hwnd, child_pid, cached_exe = cached
+        if user32.IsChild(hwnd, child_hwnd) and _pid_of(child_hwnd) == child_pid:
+            return cached_exe
+        _store_exe_cache.pop(key, None)
+    found_child, found_pid, found = 0, 0, ""
 
     def visit(child: int, _data: int) -> bool:
-        nonlocal found
+        nonlocal found_child, found_pid, found
         pid = _pid_of(child)
-        if pid != frame_pid:
-            found = _process_info(pid)[0]
+        if pid != resolved_pid:
+            found_child, found_pid, found = child, pid, _process_info(pid)[0]
             return False
         return True
 
     user32.EnumChildWindows(hwnd, win32.ENUM_WINDOWS_PROC(visit), 0)
+    if found:
+        if len(_store_exe_cache) >= 256:
+            _store_exe_cache.clear()
+        _store_exe_cache[key] = (found_child, found_pid, found)
     return found
 
 
@@ -142,23 +163,31 @@ def _top_level() -> list[int]:
     return handles
 
 
-def list_windows(own_pids: frozenset[int] = frozenset()) -> list[Window]:
+def list_windows(own_pids: frozenset[int] = frozenset(), *, handles: Sequence[int] | None = None) -> list[Window]:
     """Return the windows a person would see in Alt+Tab, front to back.
 
     Args:
         own_pids: Processes whose windows are left out, so the assistant cannot operate itself.
+        handles: Optional pre-enumerated top-level handles to avoid duplicate ``EnumWindows`` walks (CR53).
     """
     found = []
-    for hwnd in _top_level():
-        if not user32.IsWindowVisible(hwnd) or _is_cloaked(hwnd) or _pid_of(hwnd) in own_pids:
+    for hwnd in _top_level() if handles is None else handles:
+        if not user32.IsWindowVisible(hwnd) or _is_cloaked(hwnd):
+            continue
+        pid = _pid_of(hwnd)
+        if pid in own_pids:
             continue
         style = user32.GetWindowLongPtrW(hwnd, win32.GWL_EXSTYLE)
         owner = user32.GetWindow(hwnd, win32.GW_OWNER)
-        if style & win32.WS_EX_TOOLWINDOW or (owner and user32.IsWindowVisible(owner) and not _is_dialog(hwnd)):
+        cls = win32.class_name(hwnd)
+        if style & win32.WS_EX_TOOLWINDOW or (owner and user32.IsWindowVisible(owner) and cls != "#32770"):
             continue
-        if win32.class_name(hwnd) in _SHELL_CLASSES or not win32.window_text(hwnd).strip():
+        if cls in _SHELL_CLASSES:
             continue
-        found.append(describe(hwnd))
+        title = win32.window_text(hwnd)
+        if not title.strip():
+            continue
+        found.append(describe(hwnd, pid=pid, title=title, cls=cls))
     return found
 
 
@@ -166,13 +195,15 @@ def _is_dialog(hwnd: int) -> bool:
     return win32.class_name(hwnd) == "#32770"
 
 
-def popups_of(window: Window, own_pids: frozenset[int] = frozenset()) -> list[int]:
+def popups_of(
+    window: Window, own_pids: frozenset[int] = frozenset(), *, handles: Sequence[int] | None = None
+) -> list[int]:
     """Return open menus, dropdowns and dialogs that belong to ``window``, front to back.
 
     They are separate top-level windows, so looking only inside ``window`` would miss them.
     """
     found = []
-    for hwnd in _top_level():
+    for hwnd in _top_level() if handles is None else handles:
         if hwnd == window.hwnd:
             break  # everything further back is behind the window
         if not user32.IsWindowVisible(hwnd) or _is_cloaked(hwnd):

@@ -299,7 +299,7 @@ def test_the_six_tools_are_listed_and_none_of_them_can_answer_a_question() -> No
         assert tool["inputSchema"]["type"] == "object"
         assert tool["inputSchema"]["additionalProperties"] is False
     actions = set(next(t for t in tools if t["name"] == "act")["inputSchema"]["properties"]["action"]["enum"])
-    assert actions == set(TOOLS) - {"remember", "ask", "done", "fail", "hold", "repeat"}
+    assert actions == set(TOOLS) - {"remember", "ask", "done", "fail", "hold", "repeat", "search_web"}
     words = " ".join(names | actions)
     for answering in ("answer", "confirm", "approve", "yes", "reply", "allow"):
         assert answering not in words, f"a tool that could {answering} the person's question"

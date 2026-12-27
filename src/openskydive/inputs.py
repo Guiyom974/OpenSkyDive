@@ -101,8 +101,13 @@ class Inputs:
             raise InputError("Windows refused the input; the window may run as administrator")
         return before
 
-    def _record_held(self, codes: Sequence[int]) -> None:
+    def _record_held(self, codes: Sequence[int], *, keep_existing: bool = False) -> None:
         """Tell the guard process what is held down, so that it can let go of it if this process dies."""
+        if keep_existing:
+            update_held = getattr(self._guard, "update_held_keys", None)
+            if update_held is not None:
+                update_held(codes)
+                return
         set_held = getattr(self._guard, "set_held_keys", None)
         if set_held is not None:
             set_held(codes)
@@ -161,7 +166,8 @@ class Inputs:
         down, up = _BUTTONS["left"]
         self.move(points[0], layout, since)
         # Recorded before the button goes down, so the guard process can let go of it if this process dies mid-drag.
-        self._record_held((VK_LBUTTON,))
+        drag_held = tuple(dict.fromkeys((*self._kept, VK_LBUTTON)))
+        self._record_held(drag_held, keep_existing=bool(self._kept))
         pressed = False
         try:
             before = self._inject([_mouse(down)], since)
@@ -181,10 +187,12 @@ class Inputs:
             pressed = False
         finally:
             if pressed:
-                self._let_go((VK_LBUTTON,))
+                released = self._let_go((VK_LBUTTON,))
+                if released and self._kept:
+                    self._record_held(tuple(self._kept), keep_existing=True)
             else:
-                # It came up, or never went down; the user may be holding the button themselves then.
-                self._record_held(())
+                # It came up, or never went down; restore any intentionally kept keys (CR52).
+                self._record_held(tuple(self._kept), keep_existing=bool(self._kept))
 
     def drag(self, start: Point, end: Point, layout: Layout, since: float) -> None:
         """Drag smoothly with the left mouse button held from ``start`` to ``end``."""
@@ -231,21 +239,24 @@ class Inputs:
             raise InputError(f"hold duration must be between {MIN_HOLD_S:g} and {MAX_HOLD_S:g} seconds")
         self._require_foreground(hwnd)
         codes = tuple(chord.codes)
+        fresh = tuple(vk for vk in codes if vk not in self._kept)
         self._guard.check(since)
         before = self._guard.seen()
-        down_events = [_key(vk) for vk in codes]
-        array = (INPUT * len(down_events))(*down_events)
+        combined = tuple(dict.fromkeys((*self._kept, *codes)))
         # Register before SendInput so the guard process can still release the keys if this process dies mid-call.
-        self._record_held((*self._kept, *codes))
-        sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
-        if sent != len(down_events):
-            if sent > 0:
-                self._let_go(codes[:sent])
-            if self._kept:
-                self._record_held(tuple(self._kept))
-            raise InputError("Windows refused the input; the window may run as administrator")
+        self._record_held(combined, keep_existing=bool(self._kept))
+        if fresh:
+            down_events = [_key(vk) for vk in fresh]
+            array = (INPUT * len(down_events))(*down_events)
+            sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
+            if sent != len(down_events):
+                released = self._let_go(fresh[:sent]) if sent > 0 else True
+                if released:
+                    self._record_held(tuple(self._kept), keep_existing=bool(self._kept))
+                raise InputError("Windows refused the input; the window may run as administrator")
         try:
-            self._guard.confirm_seen(before, len(down_events))
+            if fresh:
+                self._guard.confirm_seen(before, len(fresh))
             deadline = clock() + seconds
             while True:
                 self._guard.check(since)
@@ -254,9 +265,9 @@ class Inputs:
                     break
                 sleep(min(HOLD_SLICE_S, remaining))
         finally:
-            released = self._let_go(codes)
+            released = self._let_go(fresh) if fresh else True
             if released and self._kept:
-                self._record_held(tuple(self._kept))
+                self._record_held(tuple(self._kept), keep_existing=True)
         if not released:
             raise InputError("Windows did not let me release the key; please press it once yourself")
 
@@ -279,20 +290,19 @@ class Inputs:
         down_events = [_key(vk) for vk in fresh]
         array = (INPUT * len(down_events))(*down_events)
         combined = (*self._kept, *fresh)
-        self._record_held(combined)
+        self._record_held(combined, keep_existing=bool(self._kept))
         sent = user32.SendInput(len(down_events), array, ctypes.sizeof(INPUT))
         if sent != len(down_events):
-            if sent > 0:
-                self._let_go(fresh[:sent])
-            if self._kept:
-                self._record_held(tuple(self._kept))
+            released = self._let_go(tuple(fresh[:sent])) if sent > 0 else True
+            if released:
+                self._record_held(tuple(self._kept), keep_existing=bool(self._kept))
             raise InputError("Windows refused the input; the window may run as administrator")
         try:
             self._guard.confirm_seen(before, len(down_events))
         except BaseException:
             self._let_go(tuple(fresh))
             if self._kept:
-                self._record_held(tuple(self._kept))
+                self._record_held(tuple(self._kept), keep_existing=True)
             raise
         self._kept.extend(fresh)
 
@@ -305,7 +315,7 @@ class Inputs:
             self._kept.clear()
             return True
         # Still recorded, so the guard can try again when the next key is held or the app ends.
-        self._record_held(codes)
+        self._record_held(codes, keep_existing=True)
         return False
 
     def type_text(self, text: str, hwnd: int, since: float) -> None:

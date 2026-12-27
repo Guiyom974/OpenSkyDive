@@ -11,10 +11,12 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import quote, urldefrag, urlsplit
 
 from openskydive.geometry import Rect
-from openskydive.state import Element, clean, words
+from openskydive.language import fold
+from openskydive.state import Element, Snapshot, clean, words
 
 THIS_PAGE = "this page"
 BROWSERS = frozenset("chrome.exe msedge.exe firefox.exe brave.exe opera.exe vivaldi.exe arc.exe".split())
@@ -242,6 +244,86 @@ _ROBOT_CHECK = re.compile(
     r"checking your browser|just a moment\.\.\.",
     re.IGNORECASE,
 )
+_CAPTCHA_UI = re.compile(
+    r"\b(?:i(?:'|’)?m not a robot|i am not a robot|je ne suis pas un robot|"
+    r"verify (?:that )?you are (?:a )?human|verifiez que vous etes humain|"
+    r"recaptcha|hcaptcha|cloudflare turnstile|turnstile|complete the captcha|solve the captcha|"
+    r"are you (?:a )?(?:robot|human)|unusual traffic|checking your browser)\b",
+    re.IGNORECASE,
+)
+_TWO_FACTOR_UI = re.compile(
+    r"\b(?:two[- ]factor authentication|2[- ]factor authentication|two[- ]step verification|2[- ]step verification|"
+    r"validation en deux etapes|authentification a deux facteurs|"
+    r"enter (?:the )?(?:6[- ]digit |security |verification |one[- ]time |2fa |otp )code|"
+    r"one[- ]time (?:passcode|password|code)|authenticator app|"
+    r"code de verification|code a usage unique|enter otp|security code sent to)\b",
+    re.IGNORECASE,
+)
+_CAPTCHA_CONTROL = re.compile(
+    r"\b(?:i(?:'|’)?m not a robot|i am not a robot|je ne suis pas un robot|"
+    r"verify (?:that )?you are (?:a )?human|verifiez que vous etes humain|"
+    r"recaptcha|hcaptcha|cloudflare turnstile|captcha)\b",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class HumanChallenge:
+    """A CAPTCHA or 2FA prompt detected on screen that only the human owner may complete (CR55)."""
+
+    kind: Literal["captcha", "2fa"]
+    reason: str
+    signature: str
+    element: Element | None = None
+
+
+def is_captcha_control(element: Element) -> bool:
+    """Return whether ``element`` is a CAPTCHA / anti-bot verification widget that must never be clicked (CR55)."""
+    folded = fold(element.name).casefold()
+    return bool(folded) and len(folded) <= 140 and bool(_CAPTCHA_CONTROL.search(folded))
+
+
+def needs_human_handoff(seen: Snapshot) -> HumanChallenge | None:
+    """Detect CAPTCHA or 2FA prompts in ``seen`` so the task pauses for human completion (CR55).
+
+    Inspects the active window title and short visible UI controls (never long ``Document`` bodies, so reading an
+    article about CAPTCHAs never false-triggers). Never solves or interacts with challenges.
+    """
+    active = seen.active
+    if active is None:
+        return None
+    title_folded = fold(active.title).casefold()
+    if match := _CAPTCHA_UI.search(title_folded):
+        return HumanChallenge(
+            "captcha",
+            f'window "{clean(active.title, 60)}" asks for human verification',
+            f"{active.hwnd}:captcha:{match.group(0).casefold()}",
+        )
+    if match := _TWO_FACTOR_UI.search(title_folded):
+        return HumanChallenge(
+            "2fa",
+            f'window "{clean(active.title, 60)}" asks for two-factor verification',
+            f"{active.hwnd}:2fa:{match.group(0).casefold()}",
+        )
+    for el in seen.reachable():
+        if el.offscreen or el.type == "Document" or not el.name or len(el.name) > 140:
+            continue
+        folded = fold(el.name).casefold()
+        if match := _CAPTCHA_UI.search(folded):
+            return HumanChallenge(
+                "captcha",
+                f'control "{clean(el.name, 60)}" asks for human verification',
+                f"{active.hwnd}:captcha:{match.group(0).casefold()}",
+                el,
+            )
+        if match := _TWO_FACTOR_UI.search(folded):
+            return HumanChallenge(
+                "2fa",
+                f'control "{clean(el.name, 60)}" asks for two-factor verification',
+                f"{active.hwnd}:2fa:{match.group(0).casefold()}",
+                el,
+            )
+    return None
 
 
 def first_result(links: Sequence[Element], areas: Sequence[Area], address: str) -> Element | None:

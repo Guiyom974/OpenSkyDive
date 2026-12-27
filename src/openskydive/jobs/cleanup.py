@@ -26,6 +26,8 @@ from openskydive.state import clean, words
 KINDS = ("xlsx", "xlsm", "csv")
 DATE_FORMAT = "yyyy-mm-dd"
 MAX_ROWS = 200_000
+MAX_ZIP_ENTRIES = 1000
+MAX_ZIP_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
 # Parts of a workbook that openpyxl does not write back.
 _LOST = {
     "xl/charts/": "charts", "xl/pivotTables/": "pivot tables", "xl/media/": "pictures", "xl/slicers/": "slicers",
@@ -300,7 +302,12 @@ class _Xlsx:
         import openpyxl  # noqa: PLC0415 - loading it takes a moment that other jobs do not need
 
         with zipfile.ZipFile(path) as archive:
-            parts = archive.namelist()
+            infos = archive.infolist()
+            if len(infos) > MAX_ZIP_ENTRIES:
+                raise ValueError("the workbook archive has too many entries to open safely")
+            if sum(info.file_size for info in infos) > MAX_ZIP_UNCOMPRESSED_BYTES:
+                raise ValueError("the workbook expands past the 50 MB safety limit")
+            parts = [info.filename for info in infos]
         if lost := sorted({what for start, what in _LOST.items() if any(p.startswith(start) for p in parts)}):
             raise ValueError(f"it has {' and '.join(lost)}, which I would lose when saving it")
         self._book = openpyxl.load_workbook(path, keep_vba=path.suffix.lower() == ".xlsm")

@@ -8,8 +8,10 @@ sorted and quoted, but it never becomes a step, a recipient or an approval.
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import logging
 import re
+import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -388,12 +390,18 @@ def _attachments(view: View) -> list[str]:
 
 
 def _file(came: Path, folder: Path, row: Row) -> Path:
-    """Move a download into the folder under a name that says what it is."""
+    """Move a download into the folder under a name that says what it is, supporting cross-drive moves (CR52)."""
     facts = read_invoice(came)
     day = facts.day or row.day
     name = " ".join(p for p in (day.isoformat() if day else "no date", clean(row.sender, 40), facts.amount) if p)
     target = free_path(folder / f"{safe_name(name)}{came.suffix.lower()}")
-    came.rename(target)
+    try:
+        came.rename(target)
+    except OSError as exc:
+        if exc.errno == errno.EXDEV or getattr(exc, "winerror", None) == 17:
+            shutil.move(str(came), str(target))
+        else:
+            raise
     return target
 
 

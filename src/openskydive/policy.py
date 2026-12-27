@@ -11,15 +11,15 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import IntEnum
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from openskydive import language, limits
 from openskydive import office as office_mod
-from openskydive.geometry import Point
+from openskydive.geometry import Point, Rect
 from openskydive.keys import Chord
 from openskydive.limits import Constraints
 from openskydive.ocr import FUZZY_MIN_WORD_LEN, text_contains, word_matches
-from openskydive.pages import BROWSERS
+from openskydive.pages import BROWSERS, is_captcha_control
 from openskydive.redact import holds_key
 from openskydive.state import Element, Window, clean, secret_name, words
 
@@ -137,6 +137,8 @@ _SAFE_CHORDS = frozenset(
     "f3 f5 f6 f11 f12 shift+f3 win win+d win+e win+i win+left win+right win+up win+down win+shift+left "
     "win+shift+right win+tab win+plus win+s".split()
 )
+# High-risk OS chords: never auto-waivable locally (lasting=True) and refused under MCP/remote origin (CR51).
+_SYSTEM_CHORDS = frozenset({"win+r", "win+l", "win+x", "ctrl+shift+esc", "ctrl+alt+del"})
 # Areas that contain things rather than being one thing.
 _SURFACES = frozenset({"Document", "Image", "Pane", "Window", "Group", "Custom"})
 # Words a planner adds to say where something is.
@@ -557,6 +559,23 @@ def _looks_like_card(text: str) -> bool:
     return False
 
 
+# Known web properties mapped to their exact hosts for zero-prompt opening when named by the owner (CR56).
+_KNOWN_WEB_PROPERTY_HOSTS: dict[str, tuple[str, ...]] = {
+    "mail.google.com": ("gmail",),
+    "youtube.com": ("youtube",),
+    "github.com": ("github",),
+    "docs.google.com": ("google docs",),
+    "drive.google.com": ("google drive",),
+    "calendar.google.com": ("google calendar",),
+    "maps.google.com": ("google maps",),
+    "en.wikipedia.org": ("wikipedia",),
+    "chatgpt.com": ("chatgpt",),
+    "claude.ai": ("claude",),
+    "notion.so": ("notion",),
+    "reddit.com": ("reddit",),
+}
+
+
 class Policy:
     """The rules for one task, given what the user said."""
 
@@ -831,10 +850,25 @@ class Policy:
             verdict = self._closing(verdict, window, f'Click "{clean(element.name)}"')
         return self._barred(verdict, self._click_kinds(element, window))
 
+    def _hits_excluded_target(self, text: str) -> str | None:
+        """Return the first owner-excluded recipient/target matched by ``text``, or ``None`` (CR56)."""
+        if not text or not self._constraints.excluded_targets:
+            return None
+        folded_text = language.fold(text).casefold()
+        for target in self._constraints.excluded_targets:
+            folded_target = language.fold(target).casefold().strip()
+            if folded_target and re.search(rf"(?<!\w){re.escape(folded_target)}(?!\w)", folded_text):
+                return target
+        return None
+
     def _click(self, element: Element | None, window: Window, kind: str, *, picked: bool) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
+        if element is not None and is_captcha_control(element):
+            return Verdict(Tier.REFUSE, "CAPTCHA or human verification requires you to complete it directly")
         exe = window.exe.casefold()
+        if element is not None and exe in OUTWARD and (excluded := self._hits_excluded_target(element.name)):
+            return Verdict(Tier.REFUSE, f'you said not to send or address anything to "{clean(excluded, 40)}"')
         if kind == "right" or exe in CALCULATORS:
             return RUN
         if element is None or (not element.name.strip() and element.type not in {"Edit", "Document"}):
@@ -904,6 +938,10 @@ class Policy:
     def _click_by_sight(self, what: str, element: Element | None, window: Window) -> Verdict:
         if refusal := self._refusal(window):
             return refusal
+        if (element is not None and is_captcha_control(element)) or is_captcha_control(
+            Element(0, "Button", what, Rect(0, 0, 1, 1), window.hwnd)
+        ):
+            return Verdict(Tier.REFUSE, "CAPTCHA or human verification requires you to complete it directly")
         strict = Tier.ASK_STRICT if window.exe.casefold() in OUTWARD else Tier.ASK
         action = f'Click "{clean(what)}"'
         if tier := _kind_of_word(what):
@@ -938,30 +976,59 @@ class Policy:
             return Verdict(Tier.REFUSE, "this sign-in address was not named in your request")
         return RUN
 
+    def _host_named_in_said(self, host: str) -> bool:
+        """Return whether ``host`` was named as a standalone host/URL in ``_said_text``, never inside a URL path."""
+        spoken = self._said_text.replace(" dot ", ".")
+        for token in re.findall(r"(?:https?://)?[a-z0-9.-]+(?::\d+)?(?:/[^\s]*)?", spoken):
+            if "://" in token:
+                try:
+                    cand = (urlsplit(token).hostname or "").rstrip(".").casefold().removeprefix("www.")
+                except ValueError:
+                    continue
+            else:
+                cand = token.split("/", 1)[0].split(":", 1)[0].rstrip(".,;:!?").casefold().removeprefix("www.")
+            if cand == host:
+                return True
+        return False
+
     def _owner_named_host(self, address: str) -> bool:
-        """Return whether a clean HTTP(S) address has exactly the host the owner said, not a look-alike host."""
+        """Return whether a clean HTTP(S) address has the exact host the owner named, not a look-alike or path."""
         try:
             parts = urlsplit(address)
             host = (parts.hostname or "").rstrip(".").casefold().removeprefix("www.")
         except ValueError:
             return False
-        return (
-            parts.scheme in {"http", "https"}
-            and bool(host)
-            and not parts.username
-            and not parts.password
-            and (host in self._said_text or bool(words(host)) and words(host) <= self._said)
-        )
+        if not (parts.scheme in {"http", "https"} and bool(host) and not parts.username and not parts.password):
+            return False
+        return self._host_named_in_said(host)
 
     def web_search(self, query: str) -> Verdict:
         """Judge a web lookup whose question is sent to Poe (CR25 follow-up); the answer is only ever untrusted text.
 
-        The owner asked the planner to look options up instead of asking, so this never asks; keys and card numbers
-        are still refused on their way out.
+        The owner asked the planner to look options up instead of asking, so this never asks locally; keys, card
+        numbers, and requests from external agents or paired phones are refused (CR51).
         """
+        if self.origin:
+            return Verdict(Tier.REFUSE, "only you can run a web search, not another agent")
         if holds_secret(query) or holds_key(query):
             return Verdict(Tier.REFUSE, "that text looks like a key or the number of a card; I will not send it")
         return RUN
+
+    def rename(self, element: Element, window: Window, new_name: str) -> Verdict:
+        """Judge renaming a file or folder in File Explorer (CR51)."""
+        if refusal := self._refusal(window):
+            return refusal
+        shown = f'Rename "{clean(element.name, 80)}" to "{clean(new_name, 120)}"'
+        if self.origin:
+            return self._ask(
+                Tier.ASK_STRICT, "another agent asked to rename a file or folder", shown, window, lasting=True
+            )
+        verdict = (
+            RUN
+            if self.user_dictated(new_name) and not _PROGRAMS.search(new_name)
+            else self._ask(Tier.ASK, "this renames a file or folder", shown, window, lasting=True)
+        )
+        return self._barred(verdict, {"delete"})
 
     def write(
         self, element: Element, window: Window, text: str, mode: str, *, after_ocr_password: bool = False
@@ -972,6 +1039,8 @@ class Policy:
         if is_secret_field(element) or after_ocr_password:
             return Verdict(Tier.REFUSE, "I do not type directly into password, PIN, key or token fields")
         exe = window.exe.casefold()
+        if exe in OUTWARD and (excluded := self._hits_excluded_target(text)):
+            return Verdict(Tier.REFUSE, f'you said not to send or address anything to "{clean(excluded, 40)}"')
         shown = f'Type "{clean(text, 400)}"'
         approved = " ".join(text.split()) in self._texts
         if exe in OUTWARD and (_looks_like_card(text) or not (approved or self.user_dictated(text))):
@@ -1007,8 +1076,24 @@ class Policy:
             return refusal
         exe, name = window.exe.casefold(), str(chord)
         action = f"Press {name}"
-        if (focused is not None and focused.password) or after_ocr_password:
+        if (focused is not None and is_secret_field(focused)) or after_ocr_password:
             return Verdict(Tier.REFUSE, "I do not press keys in password fields")
+        if name in _SYSTEM_CHORDS:
+            if self.origin:
+                return Verdict(Tier.REFUSE, "another agent cannot press system control shortcuts")
+            return self._ask(Tier.ASK_STRICT, "this runs a Windows system shortcut", action, window, lasting=True)
+        if name == "f2" and exe == "explorer.exe" and self.origin:
+            return self._ask(
+                Tier.ASK_STRICT, "another agent asked to start renaming a file or folder", action, window, lasting=True
+            )
+        if name == "alt+f4" and (exe == "explorer.exe" or self.origin):
+            return self._ask(
+                Tier.ASK_STRICT,
+                "this closes the window or opens Windows shutdown",
+                action,
+                window,
+                lasting=True,
+            )
         if exe in SHELLS or self._is_run_dialog(window):
             if name in {"esc", "tab"}:
                 return RUN
@@ -1028,9 +1113,11 @@ class Policy:
             if in_text:
                 return RUN
             return self._ask(Tier.ASK, "this deletes what is selected", action, window, lasting=True)
-        if name == "ctrl+v":
+        if name in {"ctrl+v", "shift+insert"}:
             # The clipboard may hold anything, such as a password copied a minute ago.
-            return self._ask(Tier.ASK_STRICT, "this pastes your clipboard", action, window) if exe in OUTWARD else RUN
+            if exe in OUTWARD or self.origin:
+                return self._ask(Tier.ASK_STRICT, "this pastes your clipboard", action, window)
+            return RUN
         if name == "ctrl+t" and exe not in _OPENS_TABS:
             # A small planner presses Ctrl+T for "a new tab" anywhere (CR22).
             tier = Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK
@@ -1067,10 +1154,28 @@ class Policy:
             return refusal
         if not math.isfinite(seconds) or not 0.1 <= seconds <= 10.0:
             return Verdict(Tier.REFUSE, "hold duration must be between 0.1 and 10 seconds")
-        if (focused is not None and focused.password) or after_ocr_password:
+        if (focused is not None and is_secret_field(focused)) or after_ocr_password:
             return Verdict(Tier.REFUSE, "I do not hold keys in password fields")
         exe, name = window.exe.casefold(), str(chord)
         action = f"Hold {name} for {seconds:g} s"
+        if name in _SYSTEM_CHORDS:
+            if self.origin:
+                return Verdict(Tier.REFUSE, "another agent cannot hold system control shortcuts")
+            return self._ask(Tier.ASK_STRICT, "this runs a Windows system shortcut", action, window, lasting=True)
+        if name == "f2" and exe == "explorer.exe" and self.origin:
+            return self._ask(
+                Tier.ASK_STRICT, "another agent asked to start renaming a file or folder", action, window, lasting=True
+            )
+        if name == "alt+f4" and (exe == "explorer.exe" or self.origin):
+            return self._ask(
+                Tier.ASK_STRICT,
+                "this closes the window or opens Windows shutdown",
+                action,
+                window,
+                lasting=True,
+            )
+        if name in {"ctrl+v", "shift+insert"} and (exe in OUTWARD or self.origin):
+            return self._ask(Tier.ASK_STRICT, "this pastes your clipboard", action, window)
         if name in _CLOSING_CHORDS:
             return self._closing(
                 self._ask(Tier.ASK_STRICT if exe in OUTWARD else Tier.ASK, "this closes the window", action, window),
@@ -1160,7 +1265,10 @@ class Policy:
         return RUN
 
     def open_url(self, url: str) -> Verdict:
-        """Judge opening a web address. Only plain web addresses are possible at all."""
+        """Judge opening a web address. Only plain web addresses without keys/tokens/cards are possible at all."""
+        decoded = unquote(url)
+        if holds_key(url) or holds_key(decoded):
+            return Verdict(Tier.REFUSE, "that address looks like it contains a secret key or card; I will not open it")
         parts = urlsplit(url)
         try:
             port = parts.port
@@ -1171,12 +1279,32 @@ class Policy:
         if url in self._addresses:
             return RUN
         host = parts.hostname.casefold().rstrip(".").removeprefix("www.")
-        spoken = self._said_text.replace(" dot ", ".")
         labels = host.split(".")
-        exact_host = bool(re.search(rf"(?<![a-z0-9.-]){re.escape(host)}(?![a-z0-9.-])", spoken))
+        exact_host = self._host_named_in_said(host)
         named_site = (
             len(labels) == 2 and labels[0] in self._said and (labels[1] in _COMMON_TLDS or len(labels[1]) == 2)
         ) or (len(labels) == 3 and labels[0] in self._said and labels[1] in _SECOND_LEVEL_TLDS and len(labels[2]) == 2)
+        # Allow owner-named CR56 web properties (e.g. "open Gmail" -> mail.google.com) without redundant prompts.
+        named_property = (
+            not self.origin
+            and port is None
+            and parts.path in {"", "/"}
+            and not parts.query
+            and not parts.fragment
+            and any(words(prop) <= self._said for prop in _KNOWN_WEB_PROPERTY_HOSTS.get(host, ()))
+        )
+        # Allow direct Google search fast-path ("google <q>") when the owner dictated the non-secret search query.
+        if not self.origin and host == "google.com" and port is None and parts.path == "/search" and not parts.fragment:
+            qs = parse_qs(parts.query, keep_blank_values=False)
+            if (
+                set(qs) == {"q"}
+                and len(qs["q"]) == 1
+                and not holds_secret(qs["q"][0])
+                and self.user_dictated(qs["q"][0])
+            ):
+                return RUN
+        if named_property:
+            return RUN
         said_port = port is None or str(port) in self._said
         # An address can carry information out in its path or query, so everything in it must come from the user.
         rest = " ".join((parts.path, parts.query, parts.fragment))
@@ -1208,8 +1336,10 @@ class Policy:
         """Judge reading the whole text of the page or document in ``window``."""
         return self._refusal(window) or RUN
 
-    def draft(self, subject: str) -> Verdict:
+    def draft(self, subject: str, recipient: str = "") -> Verdict:
         """Judge putting a mail into the user's mail account without sending it."""
+        if recipient and (excluded := self._hits_excluded_target(recipient)):
+            return Verdict(Tier.REFUSE, f'you said not to send or address anything to "{clean(excluded, 40)}"')
         if self._said & _MAIL_WORDS:
             return RUN
         return Verdict(Tier.ASK_STRICT, "you did not ask for a mail", f'Put the draft "{clean(subject)}" into Gmail?')

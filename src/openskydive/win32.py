@@ -168,6 +168,7 @@ _declare(user32.GetMonitorInfoW, wt.BOOL, wt.HMONITOR, ctypes.POINTER(MONITORINF
 _declare(user32.EnumChildWindows, wt.BOOL, wt.HWND, ENUM_WINDOWS_PROC, wt.LPARAM)
 _declare(user32.AttachThreadInput, wt.BOOL, wt.DWORD, wt.DWORD, wt.BOOL)
 _declare(user32.IsWindow, wt.BOOL, wt.HWND)
+_declare(user32.IsChild, wt.BOOL, wt.HWND, wt.HWND)
 _declare(user32.IsWindowVisible, wt.BOOL, wt.HWND)
 _declare(user32.IsIconic, wt.BOOL, wt.HWND)
 _declare(user32.IsZoomed, wt.BOOL, wt.HWND)
@@ -286,7 +287,7 @@ def wake_accessibility(root: int) -> bool:
 
 
 def capture_blocked(hwnd: int) -> bool:
-    """Return whether Windows hides this window from screen captures (WDA_EXCLUDEFROMCAPTURE) (R12)."""
+    """Return whether Windows hides this window from screen captures (WDA_MONITOR or WDA_EXCLUDEFROMCAPTURE) (R12)."""
     affinity = wt.DWORD(0)
     ok = user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity))
-    return bool(ok) and affinity.value == 0x11
+    return bool(ok) and affinity.value in {0x01, 0x11}

@@ -394,16 +394,22 @@ class PracticeWindow(QDialog):
     """The "Try it" practice window: a sample note and the scripted demo over the real rules (R13).
 
     It needs no model, microphone or Windows permission. The Save and Send buttons belong to the simulated note;
-    "Run the demo" plays the scripted task through the real policy and shows each step and what the gate decided.
+    "Run the demo" plays the scripted task on a background worker thread so ``confirm()`` and ``highlight()`` on the
+    main thread never deadlock (CR52).
     """
+
+    _demo_finished = Signal(object, str)
 
     def __init__(self, palette: Palette, run_demo: Callable[[], Any], parent: QWidget | None = None) -> None:
         """Build the window; ``run_demo`` returns a practice result and may ask the owner a question."""
         super().__init__(parent, Qt.WindowType.WindowStaysOnTopHint)
+        self.setModal(False)
         self.setWindowTitle("Try it — practice note")
         self.setStyleSheet(_sheet(palette))
         self.setFont(_font(theme.TEXT_FONT, theme.TEXT_PX))
         self._run_demo = run_demo
+        self._running_demo = False
+        self._demo_finished.connect(self._on_demo_finished)
         explain = QLabel(
             "This sample window needs no models, microphone or permissions. Typing and saving are simulated over the "
             "real safety rules; the send was not asked for, so the gate asks before it goes out."
@@ -441,11 +447,29 @@ class PracticeWindow(QDialog):
             child.setFont(self.font())
 
     def _run(self) -> None:
-        """Run the scripted demo and show every step it took and what the rules decided."""
-        try:
-            result = self._run_demo()
-        except Exception as exc:  # noqa: BLE001 - the window must say what happened, never crash the app
-            self._result.setText(f"The demo could not run: {exc}")
+        """Run the scripted demo off the Qt thread so bar questions and highlights never deadlock (CR52)."""
+        if self._running_demo:
+            return
+        self._running_demo = True
+        self.run_button.setEnabled(False)
+        self._result.setText("Running the demo…")
+
+        def worker() -> None:
+            try:
+                result = self._run_demo()
+            except Exception as exc:  # noqa: BLE001 - the window must say what happened, never crash the app
+                self._demo_finished.emit(None, str(exc))
+                return
+            self._demo_finished.emit(result, "")
+
+        threading.Thread(target=worker, name="practice-demo", daemon=True).start()
+
+    def _on_demo_finished(self, result: Any, error: str) -> None:
+        """Render the finished demo steps back on the Qt thread."""
+        self._running_demo = False
+        self.run_button.setEnabled(True)
+        if error or result is None:
+            self._result.setText(f"The demo could not run: {error or 'unknown error'}")
             return
         lines = [f"{step.number}. {step.call.tool} -> {step.outcome.text}" for step in result.steps]
         self._result.setText("\n".join([*lines, "", result.message()]))

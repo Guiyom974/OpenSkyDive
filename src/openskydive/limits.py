@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from openskydive import language
+from openskydive.state import clean
 
 KINDS = ("send", "buy", "delete", "close")
 
@@ -190,6 +191,7 @@ class Constraints:
     unresolved: frozenset[str] = frozenset()
     conditions: tuple[tuple[str, str], ...] = ()
     revision: int = 0
+    excluded_targets: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         """Refuse a state that names an unknown kind or puts one kind in two places.
@@ -216,6 +218,10 @@ class Constraints:
                 lines.append(f"Only {_DESCRIPTIONS[kind]} as the owner's condition allows; the owner confirms first.")
             elif kind in self.lifted:
                 lines.append(f"You may {_DESCRIPTIONS[kind]} again, but the owner confirms first.")
+        if self.excluded_targets:
+            shown = ", ".join(clean(t, 60) for t in self.excluded_targets if clean(t, 60))
+            if shown:
+                lines.append(f"Never send or address anything to: {shown}.")
         return "\n".join(lines)
 
     def update(self, text: str) -> Constraints:
@@ -234,7 +240,8 @@ class Constraints:
         conditions = tuple(
             (kind, quoted if kind in fresh else self.condition(kind)) for kind in KINDS if kind in unresolved
         )
-        return Constraints(reading.denied, lifted, unresolved, conditions, self.revision + 1)
+        excluded = _merge_excluded(self.excluded_targets, extract_excluded_targets(text))
+        return Constraints(reading.denied, lifted, unresolved, conditions, self.revision + 1, excluded)
 
     def combined(self, other: Constraints) -> Constraints:
         """Return both restrictions together, the stricter one for each kind (round 3, R04).
@@ -247,7 +254,69 @@ class Constraints:
         conditions = tuple(
             (kind, self.condition(kind) or other.condition(kind)) for kind in KINDS if kind in unresolved
         )
-        return Constraints(denied, lifted, unresolved, conditions, max(self.revision, other.revision))
+        excluded = _merge_excluded(self.excluded_targets, other.excluded_targets)
+        return Constraints(denied, lifted, unresolved, conditions, max(self.revision, other.revision), excluded)
+
+
+# Multi-recipient exclusions such as "not to Theo, Ada or Nora" / "pas à Theo, Ada ou Nora" (CR56).
+_EXCLUDE_CLAUSE = re.compile(
+    r"(?:"
+    r"(?:not|don['’]t\s+(?:send|email|mail|cc|copy|reply|message|forward)(?:\s+(?:it|this|that|them))?|never\s+(?:send|email|mail)(?:\s+(?:it|this|that))?)\s+to\s+"
+    r"|don['’]t\s+(?:cc|copy|message|email)\s+"
+    r"|pas\s+[aà]\s+"
+    r"|n['’]envoie(?:z)?\s+pas(?:\s+(?:le|la|les|ceci|cela|ça))?\s+[aà]\s+"
+    r"|(?:except|but\s+not|without\s+(?:copying|sending\s+to|including)|sauf)\s+(?:to\s+)?"
+    r")"
+    r"(?P<names>[^.;!?\n]+)",
+    re.IGNORECASE,
+)
+_EXCLUDE_STOP = re.compile(
+    r"\b(?:please|thanks|thank you|merci|only|just|instead|send|email|mail|write|draft|"
+    r"envoie|ecris|seulement|plutot|mais|but|then|puis)\b.*$",
+    re.IGNORECASE,
+)
+_NON_RECIPIENT = frozenset(
+    "it them him her that this anyone anybody nobody everyone all everyone else "
+    "le la les lui eux personne rien tout moi toi nous vous".split()
+)
+
+
+def extract_excluded_targets(text: str) -> tuple[str, ...]:
+    """Extract all recipient names ruled out by phrases like ``not to Theo, Ada or Nora`` (CR56)."""
+    cleaned = _QUOTED.sub(" ", text)
+    found: list[str] = []
+    seen: set[str] = set()
+    for match in _EXCLUDE_CLAUSE.finditer(cleaned):
+        raw = _EXCLUDE_STOP.sub("", match["names"]).strip(" ,;:-")
+        if not raw:
+            continue
+        # Split comma/conjunction lists: "Theo, Ada or Nora" -> ["Theo", "Ada", "Nora"].
+        parts = re.split(r"\s*,\s*(?:(?:or|and|nor|ou|et|ni)\s+)?|\s+(?:or|and|nor|ou|et|ni)\s+", raw, flags=re.I)
+        for part in parts:
+            name = " ".join(part.strip(" ,;:-'\"").split())
+            folded = language.fold(name.casefold())
+            if not name or not folded or folded in _NON_RECIPIENT or len(name) > 60:
+                continue
+            # Require at least one letter so bare numbers/punctuation are ignored.
+            if not any(ch.isalpha() for ch in name):
+                continue
+            if folded not in seen:
+                seen.add(folded)
+                found.append(name)
+    return tuple(found)
+
+
+def _merge_excluded(first: tuple[str, ...], second: tuple[str, ...]) -> tuple[str, ...]:
+    if not second:
+        return first
+    seen = {language.fold(item.casefold()) for item in first}
+    merged = list(first)
+    for item in second:
+        key = language.fold(item.casefold())
+        if key not in seen:
+            seen.add(key)
+            merged.append(item)
+    return tuple(merged)
 
 
 def _quote(text: str) -> str:

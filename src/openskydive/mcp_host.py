@@ -33,11 +33,12 @@ from typing import Any, Literal, Protocol
 
 from openskydive import pipes
 from openskydive.agent import HIDDEN_FRONT, Result, Step, choices_for
+from openskydive.approval import QuestionExpired
 from openskydive.desktop import Interface, Question
 from openskydive.geometry import Point, Rect
 from openskydive.guard import Stopped
 from openskydive.mcp_server import AGENT_ACTIONS, MAX_CLIENT, ArgumentError, check_arguments, client_name
-from openskydive.policy import Policy
+from openskydive.policy import Policy, is_secret_field
 from openskydive.state import Element, Snapshot, Window, clean, window_key
 from openskydive.tools import Call, Choices, InvalidCallError, validate
 
@@ -137,7 +138,7 @@ def view_of(seen: Snapshot, policy: Policy, *, background: bool = False) -> View
     shown = {i for i, w in enumerate(seen.windows, 1) if not policy.is_sensitive(w)}
     hidden_active = seen.active is not None and policy.is_sensitive(seen.active)
     active = None if hidden_active else seen.active
-    elements = () if active is None else tuple(e for e in seen.reachable() if not e.password)
+    elements = () if active is None else tuple(e for e in seen.reachable() if not (e.password or is_secret_field(e)))
     usable = {e.id for e in elements}
     planner = choices_for(seen, background=background)
     choices = Choices(
@@ -315,8 +316,8 @@ class Station(Protocol):
     def observe(self, client: str, window: str, picture: bool) -> tuple[str, bytes | None]:
         """Return the view as text and, if asked and possible, one JPEG of that window only."""
 
-    def act(self, client: str, action: str, args: dict[str, Any]) -> str:
-        """Carry out one action; return what happened and the screen afterwards."""
+    def act(self, client: str, action: str, args: dict[str, Any], observe: str = "default") -> str:
+        """Carry out one action; return what happened and the requested post-action observation."""
 
     def task(self, client: str, goal: str, progress: Callable[[str], None]) -> Reply:
         """Carry out a whole goal with the planner; ``progress`` hears each step before it runs."""
@@ -393,7 +394,7 @@ class AgentHost:
             driver = self._driver_now()
             if driver is None:
                 return ""
-            self._sessions.cooldown[driver.session] = self._clock() + COOLDOWN_S
+            self._set_cooldown(driver.session, self._clock() + COOLDOWN_S)
             self._driver = None
             running = self._call is not None
         if running and interrupt:
@@ -442,7 +443,7 @@ class AgentHost:
                 asked = self._asked_stop
                 if not asked:
                     # The person stopped it: the agent must not simply carry on.
-                    self._sessions.cooldown[request.session] = self._clock() + COOLDOWN_S
+                    self._set_cooldown(request.session, self._clock() + COOLDOWN_S)
                     self._driver = None
             return Reply(False, "stopped as you asked" if asked else STOPPED_BY_USER)
         except AgentError as exc:
@@ -485,7 +486,10 @@ class AgentHost:
     def _drive(self, request: Request, progress: Callable[[str], None]) -> Reply:
         args, client = request.args, request.client
         if request.tool == "act":
-            return Reply(True, self._station.act(client, args["action"], args["args"]))
+            observe_depth = str(args.get("observe") or "default")
+            if observe_depth == "default":
+                return Reply(True, self._station.act(client, args["action"], args["args"]))
+            return Reply(True, self._station.act(client, args["action"], args["args"], observe=observe_depth))
         if request.tool == "task":
             return self._station.task(client, args["goal"], progress)
         if request.tool == "read":
@@ -494,6 +498,15 @@ class AgentHost:
         if args.get("picture") and image is None:
             text += "\n" + self._why_no_picture(request.session)
         return Reply(True, text, image)
+
+    def _set_cooldown(self, session: str, until: float) -> None:
+        """Record a session cooldown while pruning expired entries and bounding memory (CR52)."""
+        now = self._clock()
+        self._sessions.cooldown = {k: v for k, v in self._sessions.cooldown.items() if v > now}
+        self._sessions.cooldown[session] = until
+        if len(self._sessions.cooldown) > 256:
+            oldest = min(self._sessions.cooldown, key=self._sessions.cooldown.__getitem__)
+            self._sessions.cooldown.pop(oldest, None)
 
     def _may_send_picture(self, request: Request) -> bool:
         """Return whether a picture may go to this agent; the first time in a session the person is asked."""
@@ -508,7 +521,13 @@ class AgentHost:
             "blocked windows and password fields are painted over",
             True,
         )
-        agreed = self._station.ask(question)
+        try:
+            agreed = self._station.ask(question)
+        except QuestionExpired:
+            # An unanswered question declines this single request without permanently locking the session (CR52).
+            return False
+        if len(self._sessions.pictures) >= 256:
+            self._sessions.pictures.pop(next(iter(self._sessions.pictures)))
         self._sessions.pictures[request.session] = agreed
         return agreed
 

@@ -158,7 +158,7 @@ def plain_scroll_direction(before: Image.Image, after: Image.Image) -> str:
         return "none"
     if best > zero * 0.85 or best > 25.0:
         return "unknown"
-    return "down" if best_shift > 0 else "up"
+    return "down" if best_shift < 0 else "up"
 
 
 def test_the_scroll_direction_is_judged_as_before() -> None:

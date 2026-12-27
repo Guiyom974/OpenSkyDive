@@ -50,18 +50,45 @@ _SCHEME_CREDENTIAL = re.compile(
 HIDDEN = "[hidden]"
 
 
+# Full PEM private-key blocks (header + base64 body + footer) must be masked completely, not just the header line.
+_PEM_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)")
+_CARD_RUN = re.compile(r"(?<!\d)\d(?:[ -]?\d){12,18}(?!\d)")
+
+
+def _is_luhn_card(run: str) -> bool:
+    digits = [int(c) for c in run if c.isdigit()]
+    if not 13 <= len(digits) <= 19:
+        return False
+    doubled = [d if i % 2 else (d * 2 - 9 if d > 4 else d * 2) for i, d in enumerate(digits, len(digits) % 2)]
+    return sum(doubled) % 10 == 0
+
+
+def _looks_like_card(text: str) -> bool:
+    """Return whether ``text`` contains a 13-19 digit Luhn-valid payment card number."""
+    return any(_is_luhn_card(run) for run in _CARD_RUN.findall(text))
+
+
 def holds_key(text: str) -> bool:
-    """Return whether ``text`` contains something that looks like a key or a token."""
-    return any(pattern.search(text) for pattern in KEY_PATTERNS)
+    """Return whether ``text`` contains something that looks like a key, token, auth header, or payment card."""
+    return (
+        bool(_PEM_BLOCK.search(text))
+        or any(pattern.search(text) for pattern in KEY_PATTERNS)
+        or bool(_HEADER.search(text))
+        or bool(_BEARER.search(text))
+        or bool(_SCHEME_CREDENTIAL.search(text))
+        or _looks_like_card(text)
+    )
 
 
 def mask(text: str) -> str:
-    """Return ``text`` with keys, tokens and the credentials of headers and schemes replaced by ``[hidden]``."""
+    """Return ``text`` with keys, PEM blocks, payment cards, tokens and credentials replaced by ``[hidden]``."""
+    text = _PEM_BLOCK.sub(HIDDEN, text)
     for pattern in KEY_PATTERNS:
         text = pattern.sub(HIDDEN, text)
     text = _HEADER.sub(_hide_header_value, text)
     text = _SCHEME_CREDENTIAL.sub(lambda found: f"{found[1]}{HIDDEN}", text)
-    return _BEARER.sub(lambda found: f"{found[1]}{HIDDEN}", text)
+    text = _BEARER.sub(lambda found: f"{found[1]}{HIDDEN}", text)
+    return _CARD_RUN.sub(lambda found: HIDDEN if _is_luhn_card(found[0]) else found[0], text)
 
 
 def _hide_header_value(found: re.Match[str]) -> str:

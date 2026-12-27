@@ -5,18 +5,23 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wt
 import io
+import logging
 import math
 import os
+import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 import mss
 import numpy as np
+from mss.exception import ScreenShotError
 from PIL import Image, ImageChops, ImageDraw
 
 from openskydive import win32
 from openskydive.geometry import Layout, Monitor, Point, Rect, View
 from openskydive.win32 import shcore, user32
+
+log = logging.getLogger(__name__)
 
 # The vision model cuts pictures into 32 pixel squares and points accurately only with 1024 of them or more: on a
 # 640 pixel picture its points were off by up to 6% of the width, at this size by 0.5%. Above the upper limit the engine
@@ -29,7 +34,84 @@ MAX_PIXELS = 1280 * PATCH * PATCH
 # source pixels the hand-over costs more than it saves.
 PARALLEL_PIXELS = 1_000_000
 _PARTS = max(1, min(8, (os.cpu_count() or 1) // 2))
-_POOL = ThreadPoolExecutor(_PARTS, thread_name_prefix="pictures")
+_POOL: ThreadPoolExecutor | None = None
+_POOL_LOCK = threading.Lock()
+_GRABBER_LOCAL = threading.local()
+
+
+def _pool() -> ThreadPoolExecutor:
+    """Return the shared image-processing thread pool, created lazily on first large operation (CR53)."""
+    global _POOL  # noqa: PLW0603 - one lazy worker pool per process
+    if _POOL is None:
+        with _POOL_LOCK:
+            if _POOL is None:
+                _POOL = ThreadPoolExecutor(_PARTS, thread_name_prefix="pictures")
+    return _POOL
+
+
+class _GrabberHolder:
+    """Owns one thread-local ``mss.MSS`` instance and closes its Win32 GDI handles on thread teardown (CR54)."""
+
+    __slots__ = ("mss",)
+
+    def __init__(self) -> None:
+        self.mss: mss.base.MSSBase | None = mss.MSS()
+
+    def close(self) -> None:
+        """Release underlying Win32 DC/DIB handles idempotently."""
+        inst, self.mss = self.mss, None
+        if inst is not None:
+            try:
+                inst.close()
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup of GDI handles on thread exit
+                log.debug("mss grabber close ignored: %s", exc)
+
+    def __del__(self) -> None:
+        self.close()
+
+
+def _grabber() -> mss.base.MSSBase:
+    """Return a thread-local MSS grabber so captures avoid re-creating GDI DCs on every call (CR54)."""
+    holder: _GrabberHolder | None = getattr(_GRABBER_LOCAL, "holder", None)
+    if holder is None or holder.mss is None:
+        holder = _GrabberHolder()
+        _GRABBER_LOCAL.holder = holder
+    assert holder.mss is not None  # noqa: S101 - just created
+    return holder.mss
+
+
+class RawCapture:
+    """Raw BGRA desktop capture that defers ``BGRX -> RGB`` Pillow conversion until pixels are actually read (CR54)."""
+
+    __slots__ = ("_bgra", "_image", "size")
+
+    def __init__(self, size: tuple[int, int], bgra: bytes) -> None:
+        """Keep raw ``bgra`` bytes and ``size`` without copying into a PIL image yet."""
+        self.size = size
+        self._bgra = bgra
+        self._image: Image.Image | None = None
+
+    @property
+    def image(self) -> Image.Image:
+        """Convert to an RGB :class:`PIL.Image.Image` on first access and cache it."""
+        if self._image is None:
+            self._image = Image.frombytes("RGB", self.size, self._bgra, "raw", "BGRX")
+        return self._image
+
+
+def capture_raw(region: Rect) -> RawCapture:
+    """Capture ``region`` as raw BGRA bytes without eager RGB conversion (CR54)."""
+    box = {"left": region.left, "top": region.top, "width": region.width, "height": region.height}
+    try:
+        shot = _grabber().grab(box)
+    except (ScreenShotError, OSError, AttributeError):
+        # A display change or stale DC invalidates the thread-local grabber; recreate once cleanly.
+        old: _GrabberHolder | None = getattr(_GRABBER_LOCAL, "holder", None)
+        _GRABBER_LOCAL.holder = None
+        if old is not None:
+            old.close()
+        shot = _grabber().grab(box)
+    return RawCapture(shot.size, shot.bgra)
 
 
 def read_layout() -> Layout:
@@ -68,10 +150,22 @@ def _rect_of(rect: wt.RECT) -> Rect:
 
 def capture(region: Rect) -> Image.Image:
     """Capture ``region`` of the desktop at full resolution."""
-    # A capture object is bound to the thread that made it, so one is made per call; it costs about a millisecond.
-    with mss.MSS() as grabber:
-        shot = grabber.grab({"left": region.left, "top": region.top, "width": region.width, "height": region.height})
-    return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+    return capture_raw(region).image
+
+
+_REAL_CAPTURE = capture
+
+
+def capture_lazy(region: Rect) -> RawCapture | Image.Image:
+    """Return a lazy :class:`RawCapture` in production, or call monkeypatched :func:`capture` in tests (CR54)."""
+    if capture is _REAL_CAPTURE:
+        return capture_raw(region)
+    return capture(region)
+
+
+def to_image(shot: RawCapture | Image.Image) -> Image.Image:
+    """Return a PIL image from either a lazy :class:`RawCapture` or an already-converted :class:`PIL.Image.Image`."""
+    return shot.image if isinstance(shot, RawCapture) else shot
 
 
 def fit(image: Image.Image, region: Rect) -> tuple[Image.Image, View]:
@@ -121,7 +215,7 @@ def _one_pass(image: Image.Image, axis: int, length: int) -> Image.Image:
         return image.crop(box).resize(shape, Image.Resampling.LANCZOS)
 
     whole = Image.new(image.mode, (length, across) if axis == 0 else (across, length))
-    for start, part in zip(starts, _POOL.map(band, starts), strict=True):
+    for start, part in zip(starts, _pool().map(band, starts), strict=True):
         whole.paste(part, (0, start) if axis == 0 else (start, 0))
     return whole
 
@@ -130,7 +224,7 @@ def _both[T](work: Callable[[Image.Image], T], first: Image.Image, second: Image
     """Return ``work`` of two pictures, done side by side when they are large."""
     if _PARTS < 2 or first.width * first.height < PARALLEL_PIXELS:
         return work(first), work(second)
-    other = _POOL.submit(work, second)
+    other = _pool().submit(work, second)
     return work(first), other.result()
 
 
@@ -259,12 +353,8 @@ def drawn_share(before: Image.Image, after: Image.Image, strokes: Sequence[Seque
     A change alone proves little: a stray mark is one, too. So every planned line is followed, and points count only
     where something changed next to them. Where a line runs over older ink, nothing has to change.
     """
-    old, new = np.asarray(before.convert("RGB")), np.asarray(after.convert("RGB"))
-    # One number per colour: finding the most common one that way is many times faster than comparing rows of three.
-    sample = old[::7, ::7].reshape(-1, 3).astype(np.uint32)
-    colours, counts = np.unique(sample[:, 0] << 16 | sample[:, 1] << 8 | sample[:, 2], return_counts=True)
-    common = int(colours[counts.argmax()])
-    paper = np.array([common >> 16, common >> 8 & 255, common & 255], dtype=np.uint8)
+    old = np.asarray(before if before.mode == "RGB" else before.convert("RGB"))
+    new = np.asarray(after if after.mode == "RGB" else after.convert("RGB"))
     xs: list[int] = []
     ys: list[int] = []
     for stroke in strokes:
@@ -279,10 +369,27 @@ def drawn_share(before: Image.Image, after: Image.Image, strokes: Sequence[Seque
     if not xs:
         return 0.0
     columns, rows = np.array(xs), np.array(ys)
-    near = _any_around(_differs(new, old), columns, rows)
-    occupied = _any_around(_differs(old, paper), columns, rows)
-    total = int(np.count_nonzero(near | ~occupied))
-    return int(np.count_nonzero(near)) / total if total else 0.0
+    height, width = old.shape[:2]
+    reach = 4
+    # Restrict diffing and integral-image sums to the tight padded bounding box of the planned stroke points (CR53).
+    x0, x1 = max(0, int(columns.min()) - reach), min(width, int(columns.max()) + reach + 1)
+    y0, y1 = max(0, int(rows.min()) - reach), min(height, int(rows.max()) + reach + 1)
+    near = _any_around(_differs(new[y0:y1, x0:x1], old[y0:y1, x0:x1]), columns - x0, rows - y0, reach)
+    near_count = int(np.count_nonzero(near))
+    if near_count == len(near):
+        return 1.0
+    # Only points where nothing changed need the paper-occupancy check to distinguish ink-over-ink from misses (CR53).
+    miss_cols, miss_rows = columns[~near], rows[~near]
+    mx0, mx1 = max(0, int(miss_cols.min()) - reach), min(width, int(miss_cols.max()) + reach + 1)
+    my0, my1 = max(0, int(miss_rows.min()) - reach), min(height, int(miss_rows.max()) + reach + 1)
+    # One number per colour: finding the most common one that way is many times faster than comparing rows of three.
+    sample = old[::7, ::7].reshape(-1, 3).astype(np.uint32)
+    colours, counts = np.unique(sample[:, 0] << 16 | sample[:, 1] << 8 | sample[:, 2], return_counts=True)
+    common = int(colours[counts.argmax()])
+    paper = np.array([common >> 16, common >> 8 & 255, common & 255], dtype=np.uint8)
+    miss_occupied = _any_around(_differs(old[my0:my1, mx0:mx1], paper), miss_cols - mx0, miss_rows - my0, reach)
+    total = near_count + int(np.count_nonzero(~miss_occupied))
+    return near_count / total if total else 0.0
 
 
 def _differs(pixels: np.ndarray, other: np.ndarray) -> np.ndarray:
@@ -306,14 +413,104 @@ def _any_around(flags: np.ndarray, columns: np.ndarray, rows: np.ndarray, reach:
     return np.asarray(inside > 0)
 
 
+def _shrink_gray(picture: Image.Image, small: tuple[int, int]) -> Image.Image:
+    """Return ``picture.convert("L").resize(small)`` (exact BICUBIC), parallelized across bands when large (CR53)."""
+    width, height = picture.size
+    if _PARTS < 2 or width * height < PARALLEL_PIXELS:
+        return picture.convert("L").resize(small)
+    # Pillow's 2-pass BICUBIC does width first unless height shrinks >2x more than width; small is 1/4 on both axes.
+    if height - small[1] > (width - small[0]) * 2:
+        return picture.convert("L").resize(small)
+    bands = max(2, _PARTS // 2)
+    step = -(-height // bands)
+    starts = range(0, height, step)
+
+    def strip(start: int) -> Image.Image:
+        stop = min(height, start + step)
+        part = picture.crop((0, start, width, stop)).convert("L")
+        return part.resize((small[0], stop - start), Image.Resampling.BICUBIC)
+
+    wide = Image.new("L", (small[0], height))
+    for start, part in zip(starts, _pool().map(strip, starts), strict=True):
+        wide.paste(part, (0, start))
+    return wide.resize(small, Image.Resampling.BICUBIC)
+
+
 def changed_fraction(before: Image.Image, after: Image.Image) -> float:
     """Return which share of the pixels differs noticeably between two captures of the same region."""
     if before.size != after.size:
         return 1.0
     small = (max(1, before.width // 4), max(1, before.height // 4))
-    difference = ImageChops.difference(*_both(lambda picture: picture.convert("L").resize(small), before, after))
+    # Never nest _both() around _shrink_gray(): both share _pool(), which would deadlock under concurrent callers.
+    difference = ImageChops.difference(_shrink_gray(before, small), _shrink_gray(after, small))
     histogram = difference.histogram()
     return sum(histogram[16:]) / (small[0] * small[1])
+
+
+def _sample_columns(picture: Image.Image, columns: Sequence[int]) -> np.ndarray:
+    """Extract only ``columns`` as grayscale float32 without converting the whole frame (CR53)."""
+    height = picture.height
+    if picture.mode == "L":
+        return np.asarray(picture)[:, columns].astype(np.float32)
+    strips = [np.asarray(picture.crop((x, 0, x + 1, height)).convert("L"), dtype=np.float32)[:, 0] for x in columns]
+    return np.column_stack(strips)
+
+
+def _best_shift_cost(
+    a: np.ndarray, b: np.ndarray, height: int, stride: int, limit: int
+) -> tuple[int, float, float] | None:
+    """Evaluate all candidate scroll shifts in vectorized NumPy over residue classes (CR53)."""
+    min_span = height // 4
+    cols = a.shape[1]
+    a0 = a[0::stride]
+    b0 = b[0::stride]
+    zero_count = (height + stride - 1) // stride
+    if height < min_span or zero_count == 0:
+        return None
+    zero = float(np.mean(np.abs(a0[:zero_count] - b0[:zero_count])))
+
+    shifts_list = [
+        shift for shift in range(-limit, limit + 1, 2) if min(height, height - shift) - max(0, -shift) >= min_span
+    ]
+    if not shifts_list:
+        return None
+    costs = np.full(len(shifts_list), np.inf, dtype=np.float64)
+
+    # Group by (sign, residue mod stride) so every shift in a group shares one strided base array.
+    pos_groups: dict[int, list[tuple[int, int, int]]] = {}
+    neg_groups: dict[int, list[tuple[int, int, int]]] = {}
+    for pos, shift in enumerate(shifts_list):
+        if shift >= 0:
+            count = (height - shift + stride - 1) // stride
+            pos_groups.setdefault(shift % stride, []).append((pos, shift // stride, count))
+        else:
+            s = -shift
+            count = (height - s + stride - 1) // stride
+            neg_groups.setdefault(s % stride, []).append((pos, s // stride, count))
+
+    def eval_group(base: np.ndarray, shifted_src: np.ndarray, entries: list[tuple[int, int, int]]) -> None:
+        positions = np.array([e[0] for e in entries], dtype=np.intp)
+        qs = np.array([e[1] for e in entries], dtype=np.intp)
+        counts = np.array([e[2] for e in entries], dtype=np.intp)
+        max_c = int(counts.max())
+        rows = np.arange(max_c, dtype=np.intp)[None, :]
+        mask = rows < counts[:, None]
+        src_idx = np.minimum(qs[:, None] + rows, len(shifted_src) - 1)
+        # Sum float32 diffs per row then divide by exact sample count (matches np.mean over each slice).
+        per_row = np.abs(base[:max_c][None, :, :] - shifted_src[src_idx]).sum(axis=2, dtype=np.float64)
+        totals = np.where(mask, per_row, 0.0).sum(axis=1)
+        costs[positions] = totals / (counts * cols)
+
+    for r, entries in neg_groups.items():
+        eval_group(b0, a[r::stride], entries)
+    for r, entries in pos_groups.items():
+        eval_group(a0, b[r::stride], entries)
+
+    best_idx = int(np.argmin(costs))
+    best_val = float(costs[best_idx])
+    if best_val < zero:
+        return shifts_list[best_idx], best_val, zero
+    return 0, zero, zero
 
 
 def scroll_direction(before: Image.Image, after: Image.Image) -> str:
@@ -329,29 +526,21 @@ def scroll_direction(before: Image.Image, after: Image.Image) -> str:
     height, width = before.height, before.width
     # Evenly spaced columns, so a fixed sidebar that never scrolls does not drown the moving content.
     columns = [x for x in range(width // 12, width - width // 12, max(1, width // 10))][:9]
-    # Only these columns are ever compared, so only they are kept and turned into numbers to calculate with.
-    a, b = _both(lambda picture: np.asarray(picture.convert("L"))[:, columns].astype(np.float32), before, after)
-    if not columns or float(a.std()) + float(b.std()) < 4.0:
+    if not columns:
+        return "unknown"
+    # Crop and grayscale only the 9 target columns (~284x fewer pixels on 2560x1600, exact ITU-R 601-2, CR53).
+    a, b = _both(lambda picture: _sample_columns(picture, columns), before, after)
+    if float(a.std()) + float(b.std()) < 4.0:
         return "unknown"
     stride = max(1, height // 160)
     limit = max(4, height // 2)
-
-    def cost(shift: int) -> float | None:
-        top, bottom = max(0, -shift), min(height, height - shift)
-        if bottom - top < height // 4:
-            return None
-        return float(np.mean(np.abs(a[top:bottom:stride] - b[top + shift : bottom + shift : stride])))
-
-    zero = cost(0)
-    if zero is None:
+    found = _best_shift_cost(a, b, height, stride, limit)
+    if found is None:
         return "unknown"
-    best_shift, best = 0, zero
-    for shift in range(-limit, limit + 1, 2):
-        value = cost(shift)
-        if value is not None and value < best:
-            best_shift, best = shift, value
+    best_shift, best, zero = found
     if abs(best_shift) <= 2:
         return "none"
     if best > zero * 0.85 or best > 25.0:
         return "unknown"
-    return "down" if best_shift > 0 else "up"
+    # Scrolling down moves content up on screen, so before[y] matches after[y - k] (negative shift).
+    return "down" if best_shift < 0 else "up"

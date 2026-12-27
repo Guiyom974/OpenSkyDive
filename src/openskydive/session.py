@@ -14,7 +14,7 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -44,6 +44,7 @@ from openskydive import (
     schedule,
     scope,
     screens,
+    win32,
     windows,
 )
 from openskydive import background as bg
@@ -126,6 +127,46 @@ _CLEAR_QUEUE = re.compile(
     r"(?:clear|empty)\s+(?:the\s+)?queue|cancel\s+all\s+(?:queued|next)(?:\s+(?:requests|tasks|ones))?"
 )
 _NEXT_PREFIX = re.compile(r"^next\s*[:,]\s*(?P<rest>.+)$", re.IGNORECASE | re.DOTALL)
+
+# CR55: bounded in-memory resume for interrupted/failed tasks (RAM-only, expires after 10 min, never persisted).
+RESUME_TTL_S = 600.0
+# CR57: repeating a learned replay within this window demotes the way so bad recipes self-correct.
+QUICK_REPEAT_DEMOTE_S = 20.0
+WRONG_FEEDBACK_WINDOW_S = 60.0
+_RESUME_PHRASES = frozenset(
+    {
+        "continue",
+        "resume",
+        "carry on",
+        "continue where i left off",
+        "resume where i left off",
+        "pick up where i left off",
+        "continue the task",
+        "resume the task",
+        "continue la tache",
+        "reprends la tache",
+        "continue ou tu t es arrete",
+        "reprends ou tu t es arrete",
+    }
+)
+
+
+@dataclass(frozen=True)
+class ResumeNote:
+    """In-memory sanitized snapshot of an interrupted task so the owner can say "continue" within 10 min (CR55)."""
+
+    goal: str
+    said: str
+    completed_steps: tuple[str, ...]
+    constraints: Constraints
+    target_app: str
+    saved_at: float
+
+
+def wants_resume(text: str) -> bool:
+    """Return whether ``text`` asks to continue an interrupted task (CR55)."""
+    cleaned = " ".join(re.sub(r"[.!?,;'\u2019]+", " ", language.fold(text.casefold())).split())
+    return cleaned in _RESUME_PHRASES
 
 
 @dataclass(frozen=True)
@@ -226,7 +267,9 @@ class _Recorded:
     def __init__(self, interface: Interface, audit: Audit, waiver: Waiver | None = None) -> None:
         self._interface, self._audit, self._waiver = interface, audit, waiver
         accepted = inspect.signature(audit.confirmation).parameters
-        self._accepts_question, self._accepts_ended = "question" in accepted, "ended" in accepted
+        self._accepts_question = "question" in accepted
+        self._accepts_ended = "ended" in accepted
+        self._accepts_channel = "channel" in accepted
         self.highlight = interface.highlight
         self.waiting = interface.waiting
         self.resumed = interface.resumed
@@ -256,7 +299,8 @@ class _Recorded:
             )
             self._record(question.strict, False, question=question.text, ended=ended)
             raise
-        self._record(question.strict, approved, question=question.text)
+        channel = str(getattr(self._interface, "last_confirm_channel", "") or "")
+        self._record(question.strict, approved, question=question.text, channel=channel)
         return approved
 
     def ask_secret(self, request: SecretRequest) -> bytearray | None:
@@ -266,9 +310,20 @@ class _Recorded:
         return value if isinstance(value, bytearray) else None
 
     def _record(
-        self, strict: bool, approved: bool, *, waived: bool = False, question: str = "", ended: str = ""
+        self,
+        strict: bool,
+        approved: bool,
+        *,
+        waived: bool = False,
+        question: str = "",
+        ended: str = "",
+        channel: str = "",
     ) -> None:
-        if self._accepts_ended:
+        if self._accepts_channel:
+            self._audit.confirmation(
+                strict, approved, waived=waived, question=question, ended=str(ended), channel=channel
+            )
+        elif self._accepts_ended:
             self._audit.confirmation(strict, approved, waived=waived, question=question, ended=str(ended))
         elif self._accepts_question:
             self._audit.confirmation(strict, approved, waived=waived, question=question)
@@ -445,6 +500,16 @@ class Session:
         # Set when the user says "I'm stuck" while Guide points at something; Guide then plans again (CR12).
         self.stuck = threading.Event()
         self.queue = RequestQueue()
+        # Session-scoped sight-click offsets, calibration state, and woken windows persist across tasks (CR54).
+        self._aim_offsets: dict[str, tuple[int, int]] = {
+            k: (int(v[0]), int(v[1])) for k, v in config.aim_offsets.items()
+        }
+        self._calibrated: set[str] = set()
+        self._woken: set[tuple[int, int]] = set()
+        self._brain_http: httpx.Client | None = None
+        self._resume_note: ResumeNote | None = None
+        self._last_way_time: float = 0.0
+        self._last_replayed: tuple[str, str, float] | None = None
 
     @cached_property
     def execution(self) -> ExecutionLease:
@@ -475,10 +540,12 @@ class Session:
         # Like old task logs, expired learned ways are deleted at start-up, also when learning is switched off (CR18).
         self.experience.prune()
         wanted, lineup = self._lineup()
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        free_mib = getattr(self, "_lineup_free_mib", None)
+        with ThreadPoolExecutor(max_workers=3) as pool:
             index = pool.submit(apps.installed)
-            self.engine.start(wanted)
-            self._uia = Uia()
+            uia_future = pool.submit(Uia)
+            self.engine.start(wanted, free_mib=free_mib)
+            self._uia = uia_future.result()
             self._installed = index.result()
         if lineup is not None and "brain" in lineup.start:
             self._start_brain(lineup.brain_reserve_mib)
@@ -521,8 +588,16 @@ class Session:
             self.experience.keep_days = config.experience_days
         if hasattr(self, "notifications"):
             self.notifications.configure(mode=config.notifications, blocked_windows=config.blocked_windows)
+        if hasattr(self, "lookout"):
+            self.lookout._blocked_windows = config.blocked_windows
         if hasattr(self, "coding_agents"):
             self.coding_agents.configure(config.agent_projects, config.agent_timeout_s)
+        if getattr(self, "_aim_offsets", None) is not None:
+            new_offsets = {k: (int(v[0]), int(v[1])) for k, v in config.aim_offsets.items()}
+            if new_offsets != self._aim_offsets:
+                self._aim_offsets.clear()
+                self._aim_offsets.update(new_offsets)
+                self._calibrated.clear()
         if getattr(self, "_writer", None) is not None and self._writer is not None:
             self._writer._name = config.your_name
         if getattr(self, "_workflow", None) is not None and self._workflow is not None:
@@ -546,17 +621,25 @@ class Session:
             roots=lambda: [*default_roots(), *extra],
         )
 
+    def _brain_client(self) -> httpx.Client:
+        """Return one reusable loopback HTTP client for the brain server (CR54)."""
+        if getattr(self, "_brain_http", None) is None:
+            self._brain_http = local_client(brain_base_url(self.config.brain_url), timeout=BRAIN_TIMEOUT_S)
+        assert self._brain_http is not None  # noqa: S101 - initialized directly above
+        return self._brain_http
+
     def _lineup(self) -> tuple[tuple[ModelSpec, ...], Lineup | None]:
         """Return the models to start; with ``brain_start = "auto"``, plan them together with the brain first."""
+        self._lineup_free_mib: int | None = None
         wanted = ALL_MODELS if self.config.use_decision_model else (HOLO,)
         if not (self.config.brain and self.config.brain_start == "auto"):
             return wanted, None
-        if probe(local_client(brain_base_url(self.config.brain_url))):
+        if probe(self._brain_client()):
             log.info("a brain already answers at %s; it is used, not started", self.config.brain_url)
             return wanted, None
-        lineup = plan_lineup(
-            free_vram_mib(), memory_mib()[0], want_brain=True, want_decider=self.config.use_decision_model
-        )
+        free_mib = free_vram_mib()
+        self._lineup_free_mib = free_mib
+        lineup = plan_lineup(free_mib, memory_mib()[0], want_brain=True, want_decider=self.config.use_decision_model)
         for note in lineup.notes:
             log.info("line-up: %s", note)
             self._status(note[0].upper() + note[1:])
@@ -578,7 +661,7 @@ class Session:
             self._status(f"The brain cannot start: {problem}")
             return
         self._status("Starting the brain")
-        client = local_client(brain_base_url(self.config.brain_url))
+        client = self._brain_client()
         if process.start(reserve_mib, ready=lambda: bool(probe(client))):
             self._brain_process = process
         else:
@@ -610,7 +693,7 @@ class Session:
                 "brain = 'strata' now means Magnitude: set brain = 'magnitude' and "
                 "brain_url = 'http://127.0.0.1:10100' in config.toml"
             )
-        client = local_client(brain_base_url(self.config.brain_url), timeout=BRAIN_TIMEOUT_S)
+        client = self._brain_client()
         name = probe(client)
         if name:
             self._status(f"Writing with {name}")
@@ -651,13 +734,24 @@ class Session:
         )  # fmt: skip
 
     def _warm_up(self) -> None:
-        """Make the first real request as fast as later ones: it would otherwise compile GPU code first."""
+        """Make the first real request as fast as later ones, warming planner and decider in parallel (CR54)."""
         assert self._planner is not None  # noqa: S101 - called by start()
-        self._planner.next_action(Situation("say hello", [], ["main"], [], [], Choices()))
-        if self._decider:
+        if not self._decider:
+            self._planner.next_action(Situation("say hello", [], ["main"], [], [], Choices()))
+            return
+        decider = self._decider
+
+        def _warm_decider() -> DeciderError | None:
             try:
-                self._decider.route("hello", [])
+                decider.route("hello", [])
+                return None
             except DeciderError as exc:
+                return exc
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="warmup") as pool:
+            dec_future = pool.submit(_warm_decider)
+            self._planner.next_action(Situation("say hello", [], ["main"], [], [], Choices()))
+            if (exc := dec_future.result()) is not None:
                 log.warning("decision model unavailable: %s", exc)
                 self._decider = None
 
@@ -713,9 +807,13 @@ class Session:
                 self._review_ask = ask
                 self._task_paused = getattr(interface, "task_paused", None)
                 try:
-                    return self._run_task_body(
+                    result = self._run_task_body(
                         goal, interface, on_step, on_plan, said, shown, hear_ms, background, origin
                     )
+                    # Centrally lock ExecutionLease for every route that returns requires_review (CR52).
+                    if result.requires_review and self.execution.review is None:
+                        ask(result.message)
+                    return result
                 finally:
                     self._review_ask = None
                     self._task_paused = None
@@ -756,11 +854,15 @@ class Session:
             spoken.add(change.said)
             root = change.constraints if change.constraints is not None else root
         if root is None:
+            if self._request_origin:
+                return Policy(words, self.config.blocked_windows, origin=self._request_origin)
             return Policy(words, self.config.blocked_windows)
         # The words of the request itself are not read again: a correction may have lifted what they ruled out.
         added = approved if said in spoken else words
         if added:
             root = root.combined(Constraints().update(added))
+        if self._request_origin:
+            return Policy(words, self.config.blocked_windows, origin=self._request_origin, constraints=root)
         return Policy(words, self.config.blocked_windows, constraints=root)
 
     def _run_task_body(
@@ -778,7 +880,7 @@ class Session:
         """Carry out one request for :meth:`run_task`, which owns the request-scoped state around it."""
         started = time.perf_counter()
         tell = on_plan or (lambda _text: None)
-        alone = said is None or said == goal
+        alone = not origin and (said is None or said == goal)
         mode = self.mode if alone else self.last_mode
         bg_wish = bg.understand(goal) if alone else None
         if bg_wish is not None and bg_wish.kind == "mode":
@@ -799,6 +901,45 @@ class Session:
             res = Result("done", self.forget_last_way())
             self.audit.result(res, time.perf_counter() - started)
             return res
+        # CR57: "that's wrong" / "ce n'est pas bon" demotes the way used or kept by the immediately preceding task.
+        if (
+            alone
+            and not origin
+            and experience.is_wrong_feedback(goal)
+            and getattr(self, "_last_way", None) is not None
+            and time.monotonic() - getattr(self, "_last_way_time", 0.0) <= WRONG_FEEDBACK_WINDOW_S
+        ):
+            if hasattr(self.audit, "begin"):
+                self.audit.begin(shown if shown is not None else goal, mode=mode, hear_ms=hear_ms)
+            key = self._last_way
+            self._last_way = None
+            store = getattr(self, "experience", None)
+            demoted = store.demote(key) if (key is not None and store is not None) else False
+            if demoted and key is not None:
+                # Skip replaying this request on the next attempt so it plans fresh instead of resetting failures.
+                self._skip_replay_request = key[0]
+            msg = (
+                "Okay, I noted that did not work and will plan it fresh next time."
+                if demoted
+                else experience.NOTHING_TO_FORGET
+            )
+            res = Result("done", msg)
+            self.audit.result(res, time.perf_counter() - started)
+            return res
+        # CR57: repeating the exact same request within 20 s of a learned replay demotes that way and plans fresh.
+        last_rep = getattr(self, "_last_replayed", None)
+        if (
+            alone
+            and not origin
+            and last_rep is not None
+            and time.monotonic() - last_rep[2] <= QUICK_REPEAT_DEMOTE_S
+            and experience.normalise(goal) == last_rep[0]
+        ):
+            store = getattr(self, "experience", None)
+            if store is not None:
+                store.demote((last_rep[0], last_rep[1]))
+            self._skip_replay_request = last_rep[0]
+            self._last_replayed = None
         # "Forget how you did that" is about the request that comes now; it tells which way it used or kept.
         self._last_way = None
 
@@ -822,7 +963,9 @@ class Session:
             )
         self._current_hear_ms = hear_ms
 
-        def carry_out(request: str, words: str) -> Result:
+        def carry_out(request: str, words: str, *, already: Sequence[str] = ()) -> Result:
+            if already:
+                return self._carry_out(request, words, interface, on_step, tell, already=already)
             return self._carry_out(request, words, interface, on_step, tell)
 
         def nested_carry_out(request: str, words: str) -> Result:
@@ -832,6 +975,24 @@ class Session:
                 return self._carry_out(request, words, interface, on_step, tell)
             finally:
                 self._nested_agents -= 1
+
+        # CR55: bounded in-memory resume when the owner says "continue"/"resume" after an interrupted/failed task.
+        if alone and not origin and mode == "act" and wants_resume(goal):
+            note = getattr(self, "_resume_note", None)
+            if note is not None:
+                self._resume_note = None
+                if time.monotonic() - note.saved_at > RESUME_TTL_S:
+                    expired = Result("fail", "Nothing recent to continue; that task was more than ten minutes ago.")
+                    self.audit.result(expired, time.perf_counter() - started)
+                    return expired
+                # Restore original "don't ..." constraints combined with any current ones.
+                self._request_constraints = note.constraints.combined(self._request_constraints or Constraints())
+                self._request_said = note.said
+                already = tuple(f"Already done before interruption (do not repeat): {s}" for s in note.completed_steps)
+                resumed = carry_out(note.goal, note.said, already=already)
+                self._remember_resume(note.goal, note.said, resumed, origin)
+                self.audit.result(resumed, time.perf_counter() - started)
+                return resumed
 
         # An answer or a correction belongs to an earlier request; it can be neither a routine nor the name of one.
         if self.preview is not None and not (alone and self.answers_preview(goal)):
@@ -859,7 +1020,7 @@ class Session:
             return result
         self.last_mode = "act"
         # An answer comes with the request it belongs to, and the job then starts again with it.
-        if alone or "(You asked:" in goal:
+        if not origin and (alone or "(You asked:" in goal):
             words = goal if said is None else said
             by_job = self.jobs.handle(goal, words, interface, tell, nested_carry_out, origin)
             if by_job is not None:
@@ -881,13 +1042,58 @@ class Session:
         elif command:
             result = self._routine(command, nested_carry_out, tell)
         else:
-            result = carry_out(goal, goal if said is None else said)
+            said_words = goal if said is None else said
+            result = carry_out(goal, said_words)
             if result.end == "done":
                 self._finished.append(goal if alone else None)
+                self._resume_note = None
+                if alone and not origin and any(s.replayed for s in result.steps) and self._last_way is not None:
+                    self._last_replayed = (self._last_way[0], self._last_way[1], time.monotonic())
+                else:
+                    self._last_replayed = None
+            else:
+                self._last_replayed = None
+                self._remember_resume(goal, said_words, result, origin)
             if self.macros and alone:
                 self.macros.did(goal, result)
         self.audit.result(result, time.perf_counter() - started)
         return result
+
+    def _remember_resume(self, goal: str, said: str, result: Result, origin: str) -> None:
+        """Keep a sanitized 10-min RAM-only resume note when an owner task stops/fails after >=1 step (CR55)."""
+        if result.end == "done" or result.requires_review or result.end == "ask":
+            self._resume_note = None
+            return
+        if origin or result.end not in {"stopped", "fail"}:
+            return
+        from openskydive.redact import holds_key
+
+        if (
+            not result.steps
+            or any(s.password or s.outcome.refused or s.outcome.limit for s in result.steps)
+            or holds_secret(goal)
+            or holds_secret(said)
+            or holds_key(goal)
+            or holds_key(said)
+        ):
+            self._resume_note = None
+            return
+        completed = [s for s in result.steps if s.outcome.status in {"ok", "unverified"} and not s.password]
+        if not completed:
+            return
+        summaries = tuple(
+            f"{s.call.tool} {s.target[0]} {clean(s.target[1], 40)}".strip() if s.target[1] else s.call.tool
+            for s in completed[-10:]
+        )
+        constraints = getattr(self, "_request_constraints", None) or Constraints()
+        self._resume_note = ResumeNote(
+            goal=goal,
+            said=said,
+            completed_steps=summaries,
+            constraints=constraints,
+            target_app=getattr(self, "background_app", ""),
+            saved_at=time.monotonic(),
+        )
 
     # --- modes, scope and previews (CR12) ----------------------------------------------------------------------------
 
@@ -1477,16 +1683,28 @@ class Session:
         return record
 
     def clear_recent_requests(self) -> None:
-        """Forget remembered recent requests (for routines) and numbers when wiping history (CR14)."""
+        """Forget recent requests, resume note, and numbers when wiping history (CR14/CR55)."""
         self._finished.clear()
+        self._resume_note = None
         self.recent.hide()
 
     def hands(self, kind: type[D], policy: Policy, interface: Interface) -> D:
         """Make the part that reads and operates the desktop under ``policy``."""
         assert self._uia is not None  # noqa: S101 - start() came first
+        if getattr(self, "_aim_offsets", None) is None:
+            self._aim_offsets = {k: (int(v[0]), int(v[1])) for k, v in self.config.aim_offsets.items()}
+        if getattr(self, "_calibrated", None) is None:
+            self._calibrated = set()
+        if getattr(self, "_woken", None) is None:
+            self._woken = set()
         extra: dict[str, Any] = (
-            {"send_grace_s": self.config.send_grace_s, "aim_offsets": self.config.aim_offsets}
-            if kind is Desktop
+            {
+                "send_grace_s": self.config.send_grace_s,
+                "aim_offsets": self._aim_offsets,
+                "calibrated": self._calibrated,
+                "woken": self._woken,
+            }
+            if issubclass(kind, Desktop)
             else {}
         )
         return kind(
@@ -1786,8 +2004,12 @@ class Session:
         win = windows.describe(hwnd)
         if win.minimized or win.elevated or Policy("", self.config.blocked_windows).is_sensitive(win):
             return None
+        if self.scope is not None and not self.scope.holds(win, screens.read_layout()):
+            return None
         if self._watching_uia is None:
             self._watching_uia = Uia()
+        if hasattr(self._watching_uia, "watch_text"):
+            return self._watching_uia.watch_text(hwnd, OCR_MIN_CONTROLS)
         elements, _ = self._watching_uia.snapshot(hwnd, [], "", beyond=False)
         named_count = sum(1 for e in elements if not e.offscreen and e.name.strip())
         has_doc_text = any(e.type == "Document" and e.value.strip() for e in elements)
@@ -1801,22 +2023,31 @@ class Session:
         """Read a watched window with local OCR when UI Automation exposes no readable body text (CR15)."""
         win = windows.describe(hwnd)
         policy = Policy("", self.config.blocked_windows)
-        if win.minimized or win.elevated or policy.is_sensitive(win):
+        if win.minimized or win.elevated or policy.is_sensitive(win) or win32.capture_blocked(hwnd):
             return None
         layout = screens.read_layout()
+        if self.scope is not None and not self.scope.holds(win, layout):
+            return None
         monitor = layout.monitor_of(win.rect)
         region = monitor.rect.intersect(win.rect) if monitor else layout.main.rect
         if region.area <= 0:
             return None
-        mask = [
-            w.rect for w in windows.list_windows(frozenset({os.getpid()})) if not w.minimized and policy.is_sensitive(w)
-        ]
+        own_pids = frozenset({os.getpid()})
+        all_windows = windows.list_windows(own_pids)
+        mask = [w.rect for w in all_windows if not w.minimized and policy.is_sensitive(w)]
+        # Also mask any non-popup window lying in front of the watched window so background OCR never reads it (CR51).
+        popups = set(windows.popups_of(win, own_pids))
+        for w in all_windows:
+            if w.hwnd == win.hwnd:
+                break
+            if not w.minimized and w.hwnd not in popups:
+                mask.append(w.rect)
         if (bar := self.bar_rect()) is not None:
             mask.append(bar)
         if self._ocr is None:
             self._ocr = Ocr()
         try:
-            result = self._ocr.read_region(region, mask=mask, hwnd=hwnd)
+            result = self._ocr.read_region(region, mask=list(dict.fromkeys(mask)), hwnd=hwnd)
         except OcrError as exc:
             log.info("lookout OCR failed: %s", exc)
             return None
@@ -1829,6 +2060,8 @@ class Session:
         interface: Interface,
         on_step: Callable[[Step], None] | None,
         on_plan: Callable[[str], None],
+        *,
+        already: Sequence[str] = (),
     ) -> Result:
         """Carry out one request that is not about routines.
 
@@ -1908,6 +2141,8 @@ class Session:
                     outcome = hands.perform(call, seen, goal)
                 except Stopped:
                     return Result("stopped", "Stopped.")
+                except Interrupted:
+                    return Result("fail", "You took over the mouse or keyboard, so I stopped repeating.")
                 except GuardDead as exc:
                     return Result("fail", f"I had to stop: {exc}.")
                 step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, mode="act", hear_ms=hear_ms)
@@ -1919,9 +2154,24 @@ class Session:
         mode = self.macros
 
         def work_on_screen(request: str, found: str = "", *, root_agent: bool = False) -> Result:
-            learner = self._learner(request, said, found, gate)
-            agent = self.agent(hands, record, on_plan, found, hear_ms=hear_ms, learner=learner, steerable=root_agent)
-            result = agent.run(request)
+            remote_or_agent = bool(getattr(self, "_request_origin", ""))
+            skip_req = getattr(self, "_skip_replay_request", "")
+            skip_replay = bool(skip_req and experience.normalise(request) == skip_req)
+            if skip_replay:
+                self._skip_replay_request = ""
+            learner = None if (already or remote_or_agent or skip_replay) else self._learner(request, said, found, gate)
+            agent = self.agent(
+                hands,
+                record,
+                on_plan,
+                found,
+                hear_ms=hear_ms,
+                memory=not remote_or_agent,
+                hidden=policy.is_sensitive if remote_or_agent else None,
+                learner=learner,
+                steerable=root_agent,
+            )
+            result = agent.run(request, already=already if root_agent else ())
             # Completed records merge here, on this thread, instead of sharing counters across threads (R15).
             self._merge_timings(agent.timings)
             if hasattr(hands, "timings"):
@@ -1934,6 +2184,8 @@ class Session:
         def run_macro(name: str, inputs: str) -> Result:
             return mode.run_part(name, inputs, _MacroHands(self, interface, record, on_plan, said))
 
+        if already:
+            return work_on_screen(goal, root_agent=not getattr(self, "_nested_agents", 0))
         saved = mode.store.load()
         named = {name: saved[name].description for name in macro_words.mentioned(said, saved)}
         result = self._workflow.run(goal, said, hands, errand_on_screen, record, on_plan, named, run_macro)
@@ -1961,6 +2213,8 @@ class Session:
             outcome = hands.perform(call, seen, goal)
         except Stopped:
             return Result("stopped", "Stopped.")
+        except Interrupted:
+            return Result("fail", "You took over the mouse or keyboard, so I stopped there.")
         except GuardDead as exc:
             return Result("fail", f"I had to stop: {exc}.")
         step = Step(1, call, outcome, 0.0, (time.perf_counter() - started) * 1000, mode="act", hear_ms=hear_ms)
@@ -1980,7 +2234,12 @@ class Session:
         decider = getattr(self, "_decider", None)
         if store is None or not self.config.experience or decider is None or request != said or found:
             return None
-        return experience.Learner(store, request, gate=gate, on_way=lambda key: setattr(self, "_last_way", key))
+
+        def _remember_way(key: tuple[str, str] | None) -> None:
+            self._last_way = key
+            self._last_way_time = time.monotonic() if key is not None else 0.0
+
+        return experience.Learner(store, request, gate=gate, on_way=_remember_way)
 
     # --- other agents over MCP (CR11) ---------------------------------------------------------------------------------
 
@@ -2061,8 +2320,12 @@ class Session:
         on_plan: Callable[[str], None],
         on_place: Callable[[str], None],
         stops_before: int | None = None,
+        observe: str = "default",
     ) -> str:
         """Carry out one action of ``client``, judged exactly like a step of the planner, and tell what happened.
+
+        ``observe`` controls post-action snapshot depth: ``"default"`` (full UIA snapshot), ``"focus"`` (active window
+        and monitor only, zero UIA), or ``"none"`` (verdict and effect only) (CR57).
 
         Raises:
             AgentError: for an action it may not use, names that are not on the screen now, Preview or Guide mode, or
@@ -2072,7 +2335,9 @@ class Session:
         self._only_in_act_mode()
         self.guard.clear_stop(stops_before)
         with self._agent_drives(client):
-            return self._agent_act(client, action, args, interface, on_plan, on_place)
+            if observe == "default":
+                return self._agent_act(client, action, args, interface, on_plan, on_place)
+            return self._agent_act(client, action, args, interface, on_plan, on_place, observe=observe)
 
     def _agent_act(
         self,
@@ -2082,6 +2347,7 @@ class Session:
         interface: Interface,
         on_plan: Callable[[str], None],
         on_place: Callable[[str], None],
+        observe: str = "default",
     ) -> str:
         """Carry out the action for :meth:`agent_act`, which holds the desktop meanwhile."""
         desk, policy = self._agent_hands(client, interface)
@@ -2100,27 +2366,47 @@ class Session:
                 outcome = Outcome(
                     "unverified",
                     "the person used the mouse or keyboard, so it may be unfinished",
-                    effect=EffectStatus.OBSERVED,
+                    effect=EffectStatus.UNKNOWN,
                 )
             except GuardDead as exc:
                 result = Result("fail", str(exc))
                 raise mcp_host.AgentError(f"OpenSkyDive had to stop: {exc}") from None
             element = seen.element(call.args["element"]) if "element" in call.args else None
             act_ms = (time.perf_counter() - started) * 1000
-            password = element is not None and element.password
+            from openskydive.policy import is_secret_field
+
+            password = element is not None and (element.password or is_secret_field(element))
             step = Step(1, call, outcome, 0.0, act_ms, target_of(call, seen), password=password)
             self.audit.step(step)
+            if outcome.requires_review:
+                # Unknown effect: lock the desktop lease BEFORE checking Stopped so review is never skipped (CR52/M4).
+                result = review_result([step])
+                if self._review_ask is not None:
+                    self._review_ask(outcome.text)
+                self.guard.check_running()
+                raise mcp_host.AgentError(f"{describe_call(call, seen)} -> {outcome}\n{mcp_host.REVIEW_OPEN}")
             # A stop may arrive right after the action completed: keep the step in the log and still tell the agent
             # that the person stopped it.
             result = Result("stopped", "Stopped.", [step])
             self.guard.check_running()
-            if outcome.requires_review:
-                # Unknown effect: the owner checks before this client may act again (round 3, R09).
-                result = review_result([step])
-            else:
-                result = Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
+            result = Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
         finally:
             self.audit.result(result, time.perf_counter() - started)
+        if observe == "none":
+            return f"{describe_call(call, seen)} -> {outcome} [effect: {outcome.effect.value}]"
+        if observe == "focus":
+            after_win = desk.observe_windows() if hasattr(desk, "observe_windows") else desk.observe("", beyond=False)
+            active = after_win.active
+            if active is None:
+                focus_line = "Active window: none"
+            elif policy.is_sensitive(active):
+                focus_line = "Active window: hidden (sensitive or blocked)"
+            else:
+                focus_line = (
+                    f'Active window: "{clean(active.title)}" ({clean(active.exe, 60)}) '
+                    f"on {after_win.screen_name(active)}"
+                )
+            return f"{describe_call(call, seen)} -> {outcome} [effect: {outcome.effect.value}]\n{focus_line}"
         after = desk.observe("", beyond=False)
         return (
             f"{describe_call(call, seen)} -> {outcome}\n\n{mcp_host.describe(mcp_host.view_of(after, policy), after)}"
@@ -2220,6 +2506,10 @@ class Session:
         for connection in (self._uia, self._watching_uia):
             if connection:
                 connection.close()
+        self._resume_note = None
+        if getattr(self, "_brain_http", None) is not None and self._brain_http is not None:
+            self._brain_http.close()
+            self._brain_http = None
         if getattr(self, "_ocr", None) is not None and self._ocr is not None:
             self._ocr.close()
         self.engine.stop()

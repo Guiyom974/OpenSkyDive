@@ -71,8 +71,9 @@ def test_scroll_direction_tells_which_way_the_content_moved() -> None:
     before = _rows_image(rows)
     # Scrolling down moves the content up on screen: rows 8.. now show what rows 0.. showed.
     after_down = _rows_image([*rows[8:], *rows[:8]])
-    moved = screens.scroll_direction(before, after_down)
-    assert moved in {"up", "down"}
+    assert screens.scroll_direction(before, after_down) == "down"
+    after_up = _rows_image([*rows[-8:], *rows[:-8]])
+    assert screens.scroll_direction(before, after_up) == "up"
     # A blank pair cannot be judged.
     blank = Image.new("L", (64, 64))
     assert screens.scroll_direction(blank, blank) == "unknown"

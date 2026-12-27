@@ -68,10 +68,13 @@ def target_folder(text: str, roots: Iterable[Path]) -> Path:
     """Turn "Documents/Invoices" or a full path into a folder inside one of ``roots``.
 
     Raises:
-        DownloadError: if the folder would lie outside every root, also through a link.
+        DownloadError: if the folder is UNC/device/NUL-bearing or would lie outside every root, also through a link.
     """
+    raw = text.strip().strip('"')
+    if not raw or "\x00" in raw or raw.replace("/", "\\").startswith("\\\\"):
+        raise DownloadError("UNC, device, and NUL-bearing folder paths are not allowed")
     real_roots = [root.resolve() for root in roots]
-    given = Path(text.strip().strip('"'))
+    given = Path(raw)
     if not given.is_absolute():
         first, *rest = given.parts or ("",)
         root = next((r for r in real_roots if r.name.casefold() == first.casefold()), None)

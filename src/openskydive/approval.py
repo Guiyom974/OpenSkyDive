@@ -12,10 +12,25 @@ Entry points: :class:`RealClick`, :func:`click_counts`, :func:`keys_count`, :fun
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
 from openskydive.geometry import Point, Rect
+from openskydive.language import fold
+
+# Polite acknowledgements that must NEVER count as spoken approval (CR56).
+_THANKS_WORDS = frozenset({"thanks", "thank", "merci", "danke", "gracias", "grazie", "obrigado", "obrigada"})
+_EXPLICIT_YES_WORDS = frozenset(
+    {"yes", "yeah", "yep", "oui", "ouais", "confirm", "confirme", "approve", "si", "ja", "sim", "tak", "ano"}
+)
+
+
+def is_polite_non_approval(text: str) -> bool:
+    """Return whether ``text`` is a polite thanks/acknowledgement that must never approve a confirmation (CR56)."""
+    tokens = set(re.findall(r"[a-z]+", fold(text.casefold())))
+    return bool(tokens & _THANKS_WORDS) and not bool(tokens & _EXPLICIT_YES_WORDS)
+
 
 # A click this early was meant for whatever was there before the question.
 ARM_S = 0.7
@@ -87,13 +102,23 @@ def keys_count(shown: float, talk_down: float, enter_down: float, now: float) ->
     return talk_down > shown and enter_down > shown + ARM_S and armed(shown, now)
 
 
-def speech_counts(shown: float, talk_down: float, now: float, *, strict: bool, hands_free: bool = False) -> bool:
-    """Return whether a spoken yes approves: never for a strict question, else only if recorded after it appeared.
+def speech_counts(
+    shown: float,
+    talk_down: float,
+    now: float,
+    *,
+    strict: bool,
+    hands_free: bool = False,
+    text: str = "",
+) -> bool:
+    """Return whether a spoken yes approves: never for a strict question, hands-free, or polite thanks (R7, CR56).
 
     ``talk_down`` is when the talk key went down, or when hands-free speech started if ``hands_free`` is true. While
     listening hands-free the microphone is open, so a spoken yes never approves either: anyone nearby could say it and
     the bar's Yes (or the talk key with Enter) must be used instead (R7).
     """
     if strict or hands_free:
+        return False
+    if text and is_polite_non_approval(text):
         return False
     return talk_down > shown and armed(shown, now)

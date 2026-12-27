@@ -12,5 +12,11 @@
   {"phrase": "only work in Excel", "expect": "scope:program"},
   {"phrase": "stay on this screen", "expect": "scope:screen"},
   {"phrase": "you may use everything", "expect": "scope:everything"},
-  {"phrase": "what is the weather like today", "expect": "none"}
+  {"phrase": "what is the weather like today", "expect": "none"},
+  {"phrase": "arrête", "expect": "turns:stop"},
+  {"phrase": "detente", "expect": "turns:stop"},
+  {"phrase": "停止", "expect": "turns:stop"},
+  {"phrase": "멈춰", "expect": "turns:stop"},
+  {"phrase": "clique", "expect": "turns:dangling"},
+  {"phrase": "écris", "expect": "turns:dangling"}
 ]

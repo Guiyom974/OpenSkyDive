@@ -99,17 +99,21 @@ class Condition(_Part):
 
 
 class OpenPage(_Part):
-    """Open a web address and wait until the page has loaded."""
+    """Open a web address and wait until the page has loaded, optionally verifying host/text (CR57)."""
 
     do: Literal["open_page"] = "open_page"
     address: Short
+    expect_host: str = Field(default="", max_length=200)
+    expect_text: str = Field(default="", max_length=200)
 
 
 class ClickResult(_Part):
-    """Click a link on the page: the one called ``name``, or the first result if that is empty."""
+    """Click a link on the page: the one called ``name``, or the first result if empty; optional host/text check."""
 
     do: Literal["click_result"] = "click_result"
     name: str = Field(default="", max_length=200)
+    expect_host: str = Field(default="", max_length=200)
+    expect_text: str = Field(default="", max_length=200)
 
 
 class Wait(_Part):
@@ -329,7 +333,7 @@ class Macro(_Part):
     @model_validator(mode="after")
     def _no_orders_from_pages(self) -> Macro:
         """What a page says may be compared and noted. It must never become a request or decide where to go next."""
-        steering = (Request, OpenPage, WriteField, Fill, DraftMail, Download)
+        steering = (Request, OpenPage, ClickResult, WriteField, Fill, DraftMail, Download)
         for _, step in outline(self):
             used = placeholders(step) & (PAGE_VALUES | FOUND_VALUES) if isinstance(step, steering) else set()
             if used or (isinstance(step, SetCell) and "page.text" in placeholders(step)):

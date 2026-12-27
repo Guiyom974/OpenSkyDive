@@ -59,10 +59,16 @@ class Document:
 def from_address(address: str, roots: Sequence[Path]) -> Path | None:
     """Return the file that a browser shows at a ``file:`` address, if it lies in the user's folders."""
     parts = urlsplit(address)
-    if parts.scheme != "file":
+    if parts.scheme != "file" or parts.netloc.casefold() not in {"", "localhost"}:
         return None
-    path = Path(unquote(parts.path).lstrip("/"))
-    return path if _inside(path, roots) and path.is_file() else None
+    raw = unquote(parts.path).lstrip("/")
+    if not raw or "\x00" in raw or raw.replace("/", "\\").startswith("\\\\"):
+        return None
+    path = Path(raw)
+    try:
+        return path if _inside(path, roots) and path.is_file() else None
+    except (OSError, ValueError):
+        return None
 
 
 def from_title(title: str, find: Callable[[str], Path | None]) -> Path | None:

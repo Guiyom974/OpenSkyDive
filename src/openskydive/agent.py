@@ -6,11 +6,12 @@ import logging
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 from openskydive import background as bg
-from openskydive import limits, takeover
+from openskydive import limits, pages, takeover
 from openskydive.decider import Choice, Decider, DeciderError
 from openskydive.desktop import NO_ANSWER, EffectStatus, Outcome
 from openskydive.experience import REPLAYED, Learner, NeedsStrictQuestionError, Way, awaits_text, refind
@@ -28,9 +29,9 @@ from openskydive.modes import (
 from openskydive.ocr import is_password_label
 from openskydive.planner import Planner, PlannerError, Situation, clock
 from openskydive.policy import is_secret_field
-from openskydive.quick import first_site, quick_call
+from openskydive.quick import first_site, quick_call, window_quick_call
 from openskydive.recent import Recent
-from openskydive.state import Snapshot, Window, clean
+from openskydive.state import Element, Snapshot, Window, clean
 from openskydive.timing import Timings
 from openskydive.tips import tip_for
 from openskydive.tools import FINAL_TOOLS, Call, Choices
@@ -38,7 +39,24 @@ from openskydive.tools import FINAL_TOOLS, Call, Choices
 log = logging.getLogger(__name__)
 
 MAX_STEPS = 20
+# Owner may approve up to two +20 carry-on extensions (hard ceiling 60 steps total, CR55).
+MAX_CARRY_ON = 2
 HISTORY = 6
+# Read-only tools whose failure/no-effect does not count as a failed mutating side effect for premature-done checks.
+_READ_ONLY_TOOLS = frozenset(
+    {"look", "wait", "annotate", "clear_annotations", "show_numbers", "search_web", "remember"}
+)
+
+
+def _mutating_step_no_effect(step: Step) -> bool:
+    """Return whether ``step`` is a mutating action that failed or visibly had no effect (CR55)."""
+    if step.call.tool in _READ_ONLY_TOOLS:
+        return False
+    if step.outcome.status == "failed":
+        return True
+    return step.outcome.status == "unverified" and "nothing changed" in step.outcome.text.casefold()
+
+
 # A screen that has barely changed for this many steps in a row ends the task: the agent is going in circles (R1).
 CIRCLES_STEPS = 8
 MAX_FOUND = 3000
@@ -184,12 +202,12 @@ def _is_password_target(call: Call, seen: Snapshot, ocr_password_hwnd: int | Non
         "element" in call.args
         and (element := seen.element(call.args["element"])) is not None
         and (
-            element.password
+            is_secret_field(element)
             or (element.ocr and (is_password_label(element.name) or is_password_label(element.ocr_line)))
         )
     ):
         return True
-    return call.tool == "press" and seen.focused is not None and seen.focused.password
+    return call.tool in {"press", "hold"} and seen.focused is not None and is_secret_field(seen.focused)
 
 
 def _clicked_where(call: Call) -> tuple[str, str]:
@@ -254,11 +272,15 @@ class RunState:
     version: Version | None = None
     achieved: set[str] = field(default_factory=set)
     tried: Counter[tuple[int, str]] = field(default_factory=Counter)
+    # Last outcome status for each (screen signature, call) pair so repeat checks do not inspect an unrelated step.
+    tried_status: dict[tuple[int, str], str] = field(default_factory=dict)
+    # (hwnd, stable_control_key, text) already written with ok/unverified status to prevent duplicate "add" writes.
+    written_fields: set[tuple[int, object, str]] = field(default_factory=set)
     opened: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     places: list[int] = field(default_factory=list)
     # The no-progress guard (R1): the last coarse screen shape and how many steps left it barely changed.
-    quiet_shape: tuple[int, str, frozenset[tuple[str, str]]] | None = None
+    quiet_shape: tuple[int, str, frozenset[tuple[str, str, str, bool | None, bool | None, bool | None]]] | None = None
     quiet_steps: int = 0
     finished: float = 0.0
     doubted: bool = False
@@ -273,6 +295,13 @@ class RunState:
     before_planning: int = 0
     # The way that worked before and is being replayed, if any.
     way: Way | None = None
+    # CR55: controls visible on the previous step (for [NEW] delta tagging), human-handoff signatures already paused
+    # for, premature-done rejection counter, and task-wide carry-on budget (persists across mid-task corrections).
+    prev_controls: frozenset[tuple[str, str]] | None = None
+    handoff_seen: set[str] = field(default_factory=set)
+    false_done_rejects: int = 0
+    step_limit: int = MAX_STEPS
+    carry_ons: int = 0
 
 
 class Agent:
@@ -370,6 +399,8 @@ class Agent:
         # The owner asked for web options instead of questions: at most three searches per task, one per question.
         self._search_left = 3
         self._researched: set[str] = set()
+        # Memoize _shown(seen) for the current Snapshot so finish check + _situation reuse one pass (CR53).
+        self._shown_cache: tuple[Snapshot, tuple[list[str], list[str], Choices]] | None = None
 
     def run(self, goal: str, already: Sequence[str] = ()) -> Result:
         """Work on ``goal`` until it is done, needs the user, fails or is stopped.
@@ -398,10 +429,10 @@ class Agent:
                 self._learner.finish(result.end, self._verified, planned=self._learning)
             return result
         finally:
-            # Every way out, also an error that is passed on, stops corrections from reaching this ended loop.
-            if self._control is not None:
+            # Only the root steerable loop owns and detaches TaskControl; nested agents leave parent steering intact.
+            if self._control is not None and self._steerable:
                 self._control.detach()
-                self._bind_hands(None)
+            self._bind_hands(None)
             # Keys held across actions are released when the task ends, however it ends (R4).
             release = getattr(self._hands, "release_held", None)
             if release is not None:
@@ -520,16 +551,72 @@ class Agent:
 
     def _run(self, goal: str, steps: list[Step], history: list[str]) -> Result:
         """Run the planning attempts of one task with one :class:`RunState` (round 3, R11)."""
-        state = RunState(goal, steps, history, self._hands.observe(goal))
-        fresh = True
-        while True:
-            result = self._attempt(state, fresh=fresh)
-            fresh = False
-            settled = self._settled(state, result)
-            if settled is not None:
-                return settled
+        prefetched_route: Future[Choice | None] | None = None
+        route_pool: ThreadPoolExecutor | None = None
+        try:
+            if (
+                not history
+                and self._hidden is None
+                and self._mode == "act"
+                and not self._background
+                and "observe" not in getattr(self._hands, "__dict__", {})
+                and hasattr(self._hands, "observe_windows")
+                and hasattr(self._hands, "complete_observe")
+            ):
+                win_seen = self._hands.observe_windows()
+                # Element-free quick commands (shortcuts, scroll, open URL/app/settings) run with zero UIA cost (CR54).
+                if (fast := window_quick_call(goal, win_seen, self._hands.is_app, self._recent)) is not None:
+                    state = RunState(goal, steps, history, win_seen)
+                    quick = self._run_quick(state, fast)
+                    if quick is not None:
+                        settled = self._settled(state, quick)
+                        if settled is not None:
+                            return settled
+                        state.seen = self._hands.observe(state.goal)
+                        fresh = False
+                    else:
+                        state.seen = self._hands.observe(state.goal)
+                        fresh = True
+                else:
+                    # Overlap GPU Decider.route() with CPU UIA complete_observe() on fresh tasks (CR54).
+                    if self._decider is not None:
+                        titles = [clean(w.title) for w in win_seen.windows[:8]]
 
-    def _attempt(self, state: RunState, *, fresh: bool) -> Result:
+                        def _route_bg(decider: Decider = self._decider) -> Choice | None:
+                            try:
+                                return decider.route(goal, titles)
+                            except DeciderError as exc:
+                                log.warning("no routing: %s", exc)
+                                return None
+
+                        route_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route-overlap")
+                        prefetched_route = route_pool.submit(_route_bg)
+                    seen = self._hands.complete_observe(win_seen, goal)
+                    state = RunState(goal, steps, history, seen)
+                    fresh = True
+            else:
+                state = RunState(goal, steps, history, self._hands.observe(goal))
+                fresh = True
+            while True:
+                result = self._attempt(state, fresh=fresh, prefetched_route=prefetched_route)
+                prefetched_route = None
+                fresh = False
+                settled = self._settled(state, result)
+                if settled is not None:
+                    return settled
+        finally:
+            if prefetched_route is not None:
+                prefetched_route.cancel()
+            if route_pool is not None:
+                route_pool.shutdown(wait=False)
+
+    def _attempt(
+        self,
+        state: RunState,
+        *,
+        fresh: bool,
+        prefetched_route: Future[Choice | None] | None = None,
+    ) -> Result:
         """Try the task once from the screen as it is now: quick command, replay, direct answer, then planning."""
         steps, history = state.steps, state.history
         # Until the loop takes corrections, nothing can make a step out of date.
@@ -541,9 +628,13 @@ class Agent:
         # The counters of one attempt start afresh; the finished steps and what they said stay.
         state.achieved.clear()
         state.tried.clear()
+        state.tried_status.clear()
+        state.written_fields.clear()
         state.opened.clear()
         state.skipped.clear()
         state.places.clear()
+        state.quiet_shape = None
+        state.quiet_steps = 0
         state.unknown_clicks.clear()
         state.finished = 0.0
         state.doubted = False
@@ -551,6 +642,9 @@ class Agent:
         state.examples = ""
         state.learner = None
         state.way = None
+        state.prev_controls = None
+        state.handoff_seen.clear()
+        state.false_done_rejects = 0
         # Only a fresh request can be a quick command or a question; one that is under way goes on with the planner.
         if not history and self._hidden is None:
             tried_quickly = len(steps)
@@ -581,7 +675,7 @@ class Agent:
         # In Preview and Guide a question such as "where do I turn on dark mode?" is meant to be shown, not answered.
         elif acting and not history:
             try:
-                direct = self._without_planning(state)
+                direct = self._without_planning(state, prefetched_route=prefetched_route)
             except PlanSuperseded:
                 direct = None
             if direct is not None:
@@ -589,7 +683,21 @@ class Agent:
                 return direct
         if state.learner is not None:
             state.examples = state.learner.examples()
-        while len(steps) < MAX_STEPS:
+        while True:
+            if len(steps) >= state.step_limit:
+                if acting and self._hidden is None and state.carry_ons < MAX_CARRY_ON:
+                    ask_carry_on = getattr(self._hands, "ask_carry_on", None)
+                    if callable(ask_carry_on):
+                        try:
+                            carry = bool(ask_carry_on(len(steps), MAX_STEPS))
+                        except PlanSuperseded:
+                            # The owner spoke a correction while the carry-on prompt was open; re-enter turn handling.
+                            continue
+                        if carry:
+                            state.carry_ons += 1
+                            state.step_limit += MAX_STEPS
+                            continue
+                return Result("fail", f"I stopped after {len(steps)} steps without finishing.", steps)
             self._watch.check_running()
             if self._control is not None:
                 # A paused task waits here, between steps, until the owner says how to go on (round 3, R03).
@@ -599,11 +707,46 @@ class Agent:
                 for change in changes:
                     state.goal = self._apply_change(change, history)
                     state.learner, state.examples, state.doubted, state.finished = None, "", False, 0.0
+                    state.quiet_shape, state.quiet_steps = None, 0
+                    state.false_done_rejects = 0
                 if changes:
                     state.seen = self._hands.observe(state.goal)
                     self._notify_target(state.seen)
+            # CR55: Never click or solve CAPTCHA/2FA prompts; pause for the physical human to complete them.
+            if (
+                acting
+                and (challenge := pages.needs_human_handoff(state.seen)) is not None
+                and challenge.signature not in state.handoff_seen
+            ):
+                state.handoff_seen.add(challenge.signature)
+                if challenge.element is not None:
+                    hl = getattr(self._hands, "highlight_rect", None)
+                    if callable(hl):
+                        hl(challenge.element.rect)
+                handoff_msg = (
+                    "This page asks for human verification — complete it yourself and say 'continue', "
+                    "or 'stop' to cancel."
+                    if challenge.kind == "captcha"
+                    else "This page asks for a verification code (2FA) — complete it yourself and say 'continue', "
+                    "or 'stop' to cancel."
+                )
+                if self._control is not None:
+                    pause = self._control.pause(handoff_msg)
+                    self._on_pause(pause)
+                    self._control.wait_runnable(self._watch.check_running)
+                    state.seen = self._hands.observe(state.goal)
+                    self._notify_target(state.seen)
+                    continue
+                return Result("ask", handoff_msg, steps)
             goal = state.goal
-            situation = self._situation(goal, history, state.seen, state.finished >= FINISHED_MIN, state.examples)
+            situation = self._situation(
+                goal,
+                history,
+                state.seen,
+                state.finished >= FINISHED_MIN,
+                state.examples,
+                prev_controls=state.prev_controls,
+            )
             started = time.perf_counter()
             try:
                 if not steps and not history and self._hidden is None and (site := first_site(goal)) is not None:
@@ -617,18 +760,22 @@ class Agent:
                 # The owner changed the request while this was being planned; nothing failed, plan again.
                 continue
             plan_ms = (time.perf_counter() - started) * 1000
-            if (
-                call.tool == "done"
-                and acting
-                and len(steps) > state.before_planning
-                and not state.doubted
-                and state.finished < UNFINISHED_MAX
-            ):
-                # Ask once for a second look; if the planner insists, it is probably right.
-                state.doubted = True
-                history.append("done -> NOT ACCEPTED: a part of the goal still seems to be missing")
-                state.finished = 1.0
-                continue
+            if call.tool == "done" and acting and len(steps) > state.before_planning:
+                last_step = steps[-1]
+                # CR55: Reject premature done right after a failed or no-effect mutating step (up to 2 times).
+                if _mutating_step_no_effect(last_step) and state.false_done_rejects < 2:
+                    state.false_done_rejects += 1
+                    history.append(
+                        "done -> NOT ACCEPTED: Your last action did not succeed; check the current screen or try "
+                        "another way before saying done."
+                    )
+                    continue
+                if not state.doubted and state.finished < UNFINISHED_MAX:
+                    # Ask once for a second look; if the planner insists, it is probably right.
+                    state.doubted = True
+                    history.append("done -> NOT ACCEPTED: a part of the goal still seems to be missing")
+                    state.finished = 1.0
+                    continue
             if call.tool in FINAL_TOOLS:
                 if (
                     acting
@@ -667,7 +814,20 @@ class Agent:
                 continue
             # A decision made here without touching the desktop; None means that the hands carry the call out.
             decided: Outcome | None = None
-            if acting and name in state.achieved:
+            if (
+                acting
+                and call.tool == "click"
+                and "element" in call.args
+                and (el := state.seen.element(call.args["element"])) is not None
+                and pages.is_captcha_control(el)
+            ):
+                decided = Outcome(
+                    "failed",
+                    "I do not click CAPTCHA or human-verification checkboxes; complete it yourself.",
+                    refused=True,
+                    effect=EffectStatus.NOT_DISPATCHED,
+                )
+            elif acting and name in state.achieved:
                 state.skipped[name] += 1
                 if state.skipped[name] >= 2:
                     # A new tab makes every try look like a new screen: repeating an achieved step is still repeating.
@@ -681,7 +841,28 @@ class Agent:
                 )
             elif state.tried[signature, str(call)] == 2 and self._mode == "preview":
                 decided = Outcome("ok", ALREADY_SHOWN, effect=EffectStatus.NOT_DISPATCHED)
-            elif state.tried[signature, str(call)] == 2 and steps[-1].outcome.status == "unverified":
+            elif (
+                acting
+                and call.tool == "write"
+                and call.args.get("mode") == "add"
+                and state.seen.active is not None
+                and (el := state.seen.element(call.args["element"])) is not None
+                and (
+                    state.seen.active.hwnd,
+                    el.runtime_id or (el.type, el.name, el.automation_id, el.rect),
+                    str(call.args["text"]),
+                )
+                in state.written_fields
+            ):
+                decided = Outcome(
+                    "ok",
+                    "that text was already added to this field; if nothing else is missing, use done",
+                    effect=EffectStatus.NOT_DISPATCHED,
+                )
+            elif (
+                state.tried[signature, str(call)] == 2
+                and state.tried_status.get((signature, str(call))) == "unverified"
+            ):
                 decided = Outcome(
                     "unverified",
                     "already done once; repeating it adds nothing. If nothing else is missing, use done",
@@ -701,12 +882,13 @@ class Agent:
                     "Look at what changed, or use done",
                     effect=EffectStatus.NOT_DISPATCHED,
                 )
+            prev_controls = frozenset((e.type, e.name) for e in state.seen.reachable() if e.name.strip())
             step = self._execute_one(state, call, plan_ms=plan_ms, outcome=decided, announce=False)
             if result := self._record_outcome(state, step, dispatched=decided is None):
                 return result
             if result := self._observe_after(state, step, check_goal=True):
                 return result
-        return Result("fail", f"I stopped after {MAX_STEPS} steps without finishing.", steps)
+            state.prev_controls = prev_controls
 
     def _execute_one(
         self,
@@ -779,6 +961,24 @@ class Agent:
                 learner.handed_over(way, number, "the effect of the last step is not known")
             return self._review_stop(step, state.steps)
         if dispatched:
+            if outcome.status == "ok":
+                state.false_done_rejects = 0
+            state.tried_status[state.seen.signature(), str(call)] = outcome.status
+            if (
+                call.tool == "write"
+                and outcome.status in {"ok", "unverified"}
+                and state.seen.active is not None
+                and "element" in call.args
+                and "text" in call.args
+                and (written_el := state.seen.element(call.args["element"])) is not None
+            ):
+                stable_key: object = written_el.runtime_id or (
+                    written_el.type,
+                    written_el.name,
+                    written_el.automation_id,
+                    written_el.rect,
+                )
+                state.written_fields.add((state.seen.active.hwnd, stable_key, str(call.args["text"])))
             if learner is not None:
                 learner.saw(call, state.seen, outcome, interrupted=self._interrupted)
             if call.tool in CLICKS and outcome.status == "unverified":
@@ -818,7 +1018,10 @@ class Agent:
         started = time.perf_counter()
         observed = False
         try:
-            state.seen = self._hands.observe(state.goal)
+            # Reuse the freshly settled snapshot from Desktop._verify() instead of running a duplicate observe() (CR54).
+            settled_fn = getattr(self._hands, "last_settled_snapshot", None)
+            reused = settled_fn(state.goal) if callable(settled_fn) else None
+            state.seen = reused if reused is not None else self._hands.observe(state.goal)
             self._notify_target(state.seen)
             observed = True
             if check_goal:
@@ -1072,26 +1275,50 @@ class Agent:
         history.append(f"(a way that worked before stops at step {number}: {why}; go on from here)")
 
     def _situation(
-        self, goal: str, history: list[str], seen: Snapshot, seems_finished: bool, examples: str = ""
+        self,
+        goal: str,
+        history: list[str],
+        seen: Snapshot,
+        seems_finished: bool,
+        examples: str = "",
+        *,
+        prev_controls: frozenset[tuple[str, str]] | None = None,
     ) -> Situation:
         names = [seen.layout.name_of(m) for m in seen.layout.monitors]
         main = seen.layout.name_of(seen.layout.main)
         screens = [f"{n} (laptop screen, has the taskbar)" if n == main and len(names) > 1 else n for n in names]
         usable = seen.reachable()
         window_lines, element_lines, choices = self._shown(seen)
-        lines = window_lines, element_lines
+        # Pair each formatted line with its exact Element before any [NEW] popup promotion so tags stay aligned (M1).
+        paired: list[tuple[Element | None, str]] = [
+            (usable[idx] if idx < len(usable) else None, line) for idx, line in enumerate(element_lines)
+        ]
+        if prev_controls is not None and self._mode == "act" and self._hidden is None:
+            new_popups: list[tuple[Element | None, str]] = []
+            rest: list[tuple[Element | None, str]] = []
+            for el, line in paired:
+                if el is not None:
+                    is_new = bool(el.name.strip()) and (el.type, el.name) not in prev_controls
+                    tagged = f"{line} [NEW]" if is_new else line
+                    if is_new and el.in_popup:
+                        new_popups.append((el, tagged))
+                    else:
+                        rest.append((el, tagged))
+                else:
+                    rest.append((None, line))
+            paired = new_popups + rest
         if self._background and self._mode == "act":
             learned = getattr(self._hands, "learned_foreground", None)
             annotated: list[str] = []
-            by_key = {e.key(): e for e in usable}
-            for line in lines[1]:
-                matched = next((e for key, e in by_key.items() if line.startswith(key)), None)
-                if matched is not None:
-                    _, tag = bg.element_background_capable(matched, seen.active, learned=learned)
+            for el, line in paired:
+                if el is not None:
+                    _, tag = bg.element_background_capable(el, seen.active, learned=learned)
                     annotated.append(f"{line} [{tag}]")
                 else:
                     annotated.append(line)
-            lines = (lines[0], annotated)
+            lines = (window_lines, annotated)
+        else:
+            lines = (window_lines, [line for _, line in paired])
         tip = tip_for(seen.active.exe, self._own_tips) if seen.active else ""
         note = {"preview": PREVIEW_NOTE, "guide": GUIDE_NOTE}.get(
             self._mode, bg.BACKGROUND_NOTE if self._background else ""
@@ -1137,18 +1364,26 @@ class Agent:
         window in front, as :func:`openskydive.mcp_host.view_of` leaves them out of what the agent sees itself. The
         numbers stay those of ``seen``, so every action is validated and carried out on the full snapshot.
         """
+        cached = getattr(self, "_shown_cache", None)
+        if cached is not None and cached[0] is seen:
+            return cached[1]
         choices = choices_for(seen, background=self._background)
         window_lines, element_lines = seen.window_lines(), seen.element_lines()
         hidden = self._hidden
         if hidden is None:
-            return window_lines, element_lines, choices
+            result = (window_lines, element_lines, choices)
+            self._shown_cache = (seen, result)
+            return result
         shown = {i for i, w in enumerate(seen.windows, 1) if not hidden(w)}
         window_lines = [line for i, line in enumerate(window_lines, 1) if i in shown]
         windows = {key: n for key, n in choices.windows.items() if n in shown}
         if seen.active is not None and hidden(seen.active):
             note = f"({HIDDEN_FRONT}; switch_window to a listed window)"
-            return window_lines, [note], Choices(windows=windows, screens=choices.screens)
-        return window_lines, element_lines, replace(choices, windows=windows)
+            result = (window_lines, [note], Choices(windows=windows, screens=choices.screens))
+        else:
+            result = (window_lines, element_lines, replace(choices, windows=windows))
+        self._shown_cache = (seen, result)
+        return result
 
     def _telling(self, call: Call, seen: Snapshot, number: int) -> str:
         """Say what is about to happen: what the agent does, what a preview shows, or what the person should do."""
@@ -1174,6 +1409,10 @@ class Agent:
         found = quick_call(state.goal, state.seen, self._hands.is_app, self._recent)
         if found is None:
             return None
+        return self._run_quick(state, found)
+
+    def _run_quick(self, state: RunState, found: Any) -> Result | None:
+        """Execute a resolved quick command and return the task result, or ``None`` to fall back to planning."""
         call, message, plan_if_failed = found
         if call.tool in FINAL_TOOLS:
             return self._finish(call, state.steps)
@@ -1184,6 +1423,7 @@ class Agent:
             after = self._hands.observe(state.goal)
             step.check_ms = (time.perf_counter() - check_started) * 1000
             self._capture_picture(step, after)
+        steps.append(step)
         outcome = step.outcome
         if outcome.requires_review:
             # The effect of this step is unknown: stop before anything can be built on it (round 3, R09).
@@ -1191,12 +1431,10 @@ class Agent:
         self._on_step(step)
         if outcome.limit:
             # Another way would only run into the same limit, which only the user can lift.
-            steps.append(step)
             return Result("fail", f"{outcome.limit}.", steps)
         if outcome.status == "failed" and plan_if_failed:
             # The planner sees the whole screen and may know another way, so it starts afresh; the attempt stays in
             # the task's steps, as the audit and the history already showed it.
-            steps.append(step)
             return None
         if (
             outcome.status in {"ok", "unverified"}
@@ -1206,20 +1444,27 @@ class Agent:
         ):
             # "Again" must never carry out for real what a preview or a pointer only showed.
             self._recent.did(call)
-        steps.append(step)
         return self._finish(Call("done", {"message": message}), steps)
 
-    def _without_planning(self, state: RunState) -> Result | None:
+    def _without_planning(
+        self, state: RunState, *, prefetched_route: Future[Choice | None] | None = None
+    ) -> Result | None:
         """Answer questions that need no action on the computer; ``None`` means plan normally."""
         if self._decider is None:
             return None
         seen, goal = state.seen, state.goal
-        try:
-            shown = [w for w in seen.windows if self._hidden is None or not self._hidden(w)]
-            route: Choice = self._decider.route(goal, [clean(w.title) for w in shown[:8]])
-        except DeciderError as exc:
-            log.warning("no routing: %s", exc)
-            return None
+        route: Choice | None
+        if prefetched_route is not None:
+            route = prefetched_route.result()
+            if route is None:
+                return None
+        else:
+            try:
+                shown = [w for w in seen.windows if self._hidden is None or not self._hidden(w)]
+                route = self._decider.route(goal, [clean(w.title) for w in shown[:8]])
+            except DeciderError as exc:
+                log.warning("no routing: %s", exc)
+                return None
         log.info("route %s %.2f", route.option, route.probability)
         if route.option == "answer" and route.probability >= ANSWER_MIN:
             return Result("done", self._planner.answer(goal), state.steps)
@@ -1250,6 +1495,8 @@ class Agent:
             return Result("fail", _left(last.outcome), steps)
         if last is not None and last.outcome.status == "failed":
             return Result("fail", f"The last step did not work: {last.outcome.text}.", steps)
+        if last is not None and _mutating_step_no_effect(last):
+            return Result("fail", f"The last step had no effect: {last.outcome.text}.", steps)
         if last is not None and last.outcome.status == "unverified":
             return Result("done", f"{message.rstrip('. ')}. I could not check the last step.", steps)
         return Result("done", message, steps)
@@ -1270,16 +1517,26 @@ def choices_for(seen: Snapshot, *, background: bool = False) -> Choices:
     program = seen.active.exe.casefold() if seen.active else ""
     # A calculator takes sums through any element, and File Explorer takes a new name on the file itself.
     extra = {"calculatorapp.exe": {"Text", "Button"}, "explorer.exe": {"ListItem", "DataItem"}}.get(program, set())
-    return Choices(
-        elements={e.key(): e.id for e in usable},
-        fields={
-            e.key(): e.id
-            for e in usable
-            if e.takes_text
+    elements: dict[str, int] = {}
+    fields: dict[str, int] = {}
+    secret_fields: dict[str, int] = {}
+    # Single pass computing e.key() and secret classification once per element (CR53).
+    for e in usable:
+        key = e.key()
+        elements[key] = e.id
+        secret = is_secret_field(e)
+        if secret:
+            secret_fields[key] = e.id
+        elif (
+            e.takes_text
             or (not e.ocr and e.type in extra)
             or (background and not e.ocr and "RangeValue" in e.patterns and "RangeReadOnly" not in e.patterns)
-        },
-        secret_fields={e.key(): e.id for e in usable if is_secret_field(e)},
+        ):
+            fields[key] = e.id
+    return Choices(
+        elements=elements,
+        fields=fields,
+        secret_fields=secret_fields,
         windows=seen.window_keys(),
         screens=[seen.layout.name_of(m) for m in seen.layout.monitors],
     )
@@ -1291,23 +1548,33 @@ def _going_in_circles(places: list[int]) -> bool:
     return len(last) == 6 and len(set(last)) == 2 and all(a != b for a, b in zip(last, last[1:], strict=False))
 
 
-def _screen_shape(seen: Snapshot) -> tuple[int, str, frozenset[tuple[str, str]]]:
-    """Return a coarse fingerprint of a screen for the no-progress guard (R1).
+def _screen_shape(
+    seen: Snapshot,
+) -> tuple[int, str, frozenset[tuple[str, str, str, bool | None, bool | None, bool | None]]]:
+    """Return a coarse fingerprint of a screen for the no-progress guard (R1, CR52).
 
-    The active window and the set of its control names and types; not values, positions or the clock, so a ticking
-    clock or a moved cursor is not progress.
+    Includes visible control names/types plus editable field values (excluding secrets) and toggle/selection states so
+    multi-field form filling counts as real progress while ticking clocks or moved cursors still do not.
     """
     active = seen.active
-    names = frozenset((e.type, e.name) for e in seen.elements if not e.offscreen and e.name)
-    return (active.hwnd if active else 0, active.title if active else "", names)
+    items = frozenset(
+        (
+            e.type,
+            e.name,
+            e.value[:80] if (e.takes_text and not is_secret_field(e)) else "",
+            e.on,
+            e.selected,
+            e.expanded,
+        )
+        for e in seen.elements
+        if not e.offscreen and (e.name or e.takes_text)
+    )
+    return (active.hwnd if active else 0, active.title if active else "", items)
 
 
 def _barely_changed(
-    before: tuple[int, str, frozenset[tuple[str, str]]] | None, after: tuple[int, str, frozenset[tuple[str, str]]]
+    before: tuple[int, str, frozenset[tuple[str, str, str, bool | None, bool | None, bool | None]]] | None,
+    after: tuple[int, str, frozenset[tuple[str, str, str, bool | None, bool | None, bool | None]]],
 ) -> bool:
-    """Return whether two screen shapes are the same screen: same window and the same control names.
-
-    A moved control, a ticking value or a changed field value is not progress, so it leaves the shape unchanged;
-    a control or a line of text appearing or disappearing is.
-    """
+    """Return whether two screen shapes show no meaningful change in controls, editable field text, or toggles."""
     return before == after

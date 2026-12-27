@@ -14,8 +14,9 @@ import json
 import logging
 import os
 import shutil
-import ssl
 import tempfile
+import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -23,6 +24,7 @@ from typing import Any, Protocol
 import httpx
 
 from openskydive.chat import ChatError, Route, as_route
+from openskydive.loopback import default_ssl_context
 from openskydive.processes import ProcessError, run
 from openskydive.redact import holds_key
 
@@ -35,6 +37,9 @@ MAX_ANSWER_TOKENS = 8000
 # What Poe charges: 1,000,000 points cost 30 US dollars.
 POINTS_PER_DOLLAR = 1_000_000 / 30
 _POE_HOST = "api.poe.com"
+_POE_PRICE_TTL_S = 600.0
+_POE_PRICE_LOCK = threading.Lock()
+_POE_PRICE_CACHE: dict[str, tuple[float, tuple[float, float]]] = {}
 
 
 class HelperError(RuntimeError):
@@ -313,8 +318,8 @@ class PoeHelper(Helper):
         if not key:
             raise HelperError(self.problem())
         _guarded(prompt)
-        # Windows' own certificate store; certificates are always checked.
-        transport = self._transport or _OnlyPoe(verify=ssl.create_default_context())
+        # Windows' own certificate store (cached once per process); certificates are always checked (CR54).
+        transport = self._transport or _OnlyPoe(verify=default_ssl_context())
         with httpx.Client(
             base_url=f"https://{_POE_HOST}", headers={"Authorization": f"Bearer {key}"}, transport=transport,
             timeout=httpx.Timeout(ANSWER_TIMEOUT_S, connect=15), trust_env=False, follow_redirects=False,
@@ -351,15 +356,26 @@ class PoeHelper(Helper):
         return text
 
     def _prices(self, client: httpx.Client) -> tuple[float, float]:
-        """Return the price in dollars of one token sent and one received."""
+        """Return the price in dollars of one token sent and one received, cached for 10 minutes (CR54)."""
+        key = self._model.casefold()
+        now = time.monotonic()
+        if self._transport is None:
+            with _POE_PRICE_LOCK:
+                cached = _POE_PRICE_CACHE.get(key)
+                if cached is not None and now - cached[0] < _POE_PRICE_TTL_S:
+                    return cached[1]
         models = self._checked(client.get("/v1/models"))["data"]
-        entry = next((m for m in models if str(m["id"]).casefold() == self._model.casefold()), None)
+        entry = next((m for m in models if str(m["id"]).casefold() == key), None)
         if entry is None:
             raise HelperError(f"Poe has no model called {self._model}")
         pricing = entry.get("pricing") or {}
         if pricing.get("prompt") is None or pricing.get("completion") is None:
             raise HelperError(f"Poe does not say what {self._model} costs, so I do not use it")
-        return float(pricing["prompt"]), float(pricing["completion"])
+        prices = (float(pricing["prompt"]), float(pricing["completion"]))
+        if self._transport is None:
+            with _POE_PRICE_LOCK:
+                _POE_PRICE_CACHE[key] = (now, prices)
+        return prices
 
     @staticmethod
     def _checked(response: httpx.Response) -> dict[str, Any]:

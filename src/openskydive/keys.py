@@ -19,7 +19,8 @@ KEYS: dict[str, int] = {
 
 _ALIASES = {
     "control": "ctrl", "strg": "ctrl", "option": "alt", "windows": "win", "super": "win", "cmd": "ctrl", "meta": "win",
-    "return": "enter", "escape": "esc", "del": "delete", "ins": "insert", "pgup": "pageup", "pgdn": "pagedown",
+    "return": "enter", "numpad_enter": "enter", "kp_enter": "enter", "numpadenter": "enter",
+    "escape": "esc", "del": "delete", "ins": "insert", "pgup": "pageup", "pgdn": "pagedown",
     "spacebar": "space", "arrowleft": "left", "arrowright": "right", "arrowup": "up", "arrowdown": "down",
     "=": "plus", "-": "minus", ",": "comma", ".": "period",
 }  # fmt: skip

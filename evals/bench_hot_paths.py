@@ -131,7 +131,10 @@ def uia_stages(runs: int) -> dict[str, dict[str, float]]:
         shown = reader._call(controls)
         reader._descendants = lambda _hwnd: shown  # type: ignore[method-assign] - stands in for a window's tree
         module._frame_of = lambda _hwnd: Rect(0, 0, 2560, 1600)
-        return {"uia: read 400 controls": timed(lambda: reader.snapshot(1, [], "save the report"), runs)}
+        return {
+            "uia: read 400 controls": timed(lambda: reader.snapshot(1, [], "save the report"), runs),
+            "uia: beyond=True (no missing words)": timed(lambda: reader.snapshot(1, [], "Button 5", beyond=True), runs),
+        }
     finally:
         reader.close()
 
@@ -158,11 +161,51 @@ def text_stages(runs: int) -> dict[str, dict[str, float]]:
     before, after = make_snapshot(1), make_snapshot(2)
     many = list(make_snapshot(3, 800).elements)
     choices = agent_module.choices_for(before)
+
+    from openskydive.planner import Choices, Situation
+
+    def kv_prefix_check() -> float:
+        shared_mem = "- Prefer metric units.\n- Use ISO dates."
+        shared_found = "Sheet rows loaded: 42 items from Q4 budget."
+        shared_ex = "Past ways that worked:\n- open quarterly report -> click Save"
+        s1 = Situation(
+            goal="save the quarterly report",
+            history=[],
+            screens=["main"],
+            windows=["* 1. Report - Word"],
+            elements=['1 Button "Save"', '2 Button "Print"'],
+            choices=Choices(),
+            memory=shared_mem,
+            found=shared_found,
+            examples=shared_ex,
+        ).prompt()
+        s2 = Situation(
+            goal="save the quarterly report",
+            history=["click(element=1) -> ok"],
+            screens=["main"],
+            windows=["* 1. Report - Word"],
+            elements=['1 Button "Save"', '2 Button "Print"'],
+            choices=Choices(),
+            memory=shared_mem,
+            found=shared_found,
+            examples=shared_ex,
+        ).prompt()
+        prefix = 0
+        for a, b in zip(s1, s2, strict=False):
+            if a != b:
+                break
+            prefix += 1
+        share = prefix / max(1, min(len(s1), len(s2)))
+        if share < 0.7:
+            raise RuntimeError(f"KV prefix share regressed below 0.7: {share:.2f}")
+        return share
+
     return {
         "text: one step's prompt": timed(one_step, runs),
         "text: grammar schema": timed(lambda: action_schema(choices), runs),
         "text: describe a change": timed(lambda: describe_change(before, after, None), runs),
         "text: rank 800 controls": timed(lambda: rank(many, "save the report number 77"), runs),
+        "prompt: KV prefix shared share": timed(kv_prefix_check, runs),
     }
 
 
@@ -248,10 +291,103 @@ def speech_stages(runs: int) -> dict[str, dict[str, float]]:
         mouth.close()
         return (begun[1] - ended[0]) * 1000
 
+    def barge_in_100_frames() -> None:
+        vad = SimpleNamespace(speech_probability=lambda _frame: 0.9)
+        detector = voice.BargeInDetector(vad)  # type: ignore[arg-type]
+        rng = np.random.default_rng(7)
+        echo_ref = rng.normal(0.0, 0.08, FRAME * 6).astype(np.float32)
+        mic_frame = echo_ref[:FRAME] * 0.5
+        for _ in range(100):
+            detector.feed(mic_frame, echo_ref)
+
     gaps = sorted(gap_between_sentences() for _ in range(5))
     return {
         "speech: 20 s capture, live words": timed(long_capture, max(5, runs // 6), 1),
         "speech: silence between sentences": {"p50": statistics.median(gaps), "p95": gaps[-1]},
+        "speech: BargeInDetector 100 frames": timed(barge_in_100_frames, max(5, runs // 4), 1),
+    }
+
+
+def infra_stages(runs: int) -> dict[str, dict[str, float]]:
+    """Time CR53/CR54 local infrastructure hot paths: SSL context reuse, Experience cache, single-pass windows."""
+    import datetime as dt
+    import tempfile
+
+    from openskydive import experience, loopback, windows
+    from openskydive.geometry import Rect
+    from openskydive.state import Window
+
+    def ssl_reuse_5x() -> None:
+        for _ in range(5):
+            client = loopback.local_client("http://127.0.0.1:19999")
+            client.close()
+
+    # Build a synthetic 200-way ExperienceStore in a temporary directory, warm cache, and time cache hits.
+    with tempfile.TemporaryDirectory() as tmp:
+        store_path = Path(tmp) / "experience.json"
+        today = dt.date.today()
+        store = experience.ExperienceStore(store_path, keep_days=90, today=lambda: today)
+        ways = [
+            experience.Way(
+                request=f"open quarterly budget report number {i}",
+                program="excel.exe",
+                worked=True,
+                steps=(experience.StoredStep(tool="press", exe="excel.exe", args={"keys": "ctrl+s"}),),
+                created=today,
+                used=today,
+            )
+            for i in range(200)
+        ]
+        store._write(ways)
+        store.ways()  # warm cache
+        exp_times = timed(
+            lambda: store.similar("open quarterly budget report number 42", "excel.exe", worked=True, limit=3),
+            runs,
+        )
+
+    # Single-pass window enumeration using pre-enumerated synthetic handles (no live Win32 dependency).
+    handles = list(range(1001, 1041))
+    orig_user32 = windows.user32
+    orig_cloaked = windows._is_cloaked
+    orig_pid = windows._pid_of
+    orig_cls = windows.win32.class_name
+    orig_txt = windows.win32.window_text
+    orig_desc = windows.describe
+    orig_rect = windows.rect_of
+    try:
+        fake_user32 = SimpleNamespace(
+            IsWindowVisible=lambda _h: True,
+            GetWindowLongPtrW=lambda _h, _i: 0,
+            GetWindow=lambda _h, _c: 0,
+            GetAncestor=lambda _h, _f: 0,
+        )
+        windows.user32 = fake_user32  # type: ignore[assignment]
+        windows._is_cloaked = lambda _h: False  # type: ignore[assignment]
+        windows._pid_of = lambda h: 2000 + (h % 5)  # type: ignore[assignment]
+        windows.win32.class_name = lambda _h: "Notepad"  # type: ignore[assignment]
+        windows.win32.window_text = lambda h: f"Document {h}"  # type: ignore[assignment]
+        windows.describe = lambda h, **_kw: Window(h, f"Document {h}", "notepad.exe", 2000, Rect(0, 0, 800, 600))  # type: ignore[assignment]
+        windows.rect_of = lambda _h: Rect(0, 0, 800, 600)  # type: ignore[assignment]
+        target_win = Window(1020, "Document 1020", "notepad.exe", 2000, Rect(0, 0, 800, 600))
+
+        def single_pass() -> None:
+            windows.list_windows(handles=handles)
+            windows.popups_of(target_win, handles=handles)
+
+        win_times = timed(single_pass, runs)
+    finally:
+        windows.user32 = orig_user32
+        windows._is_cloaked = orig_cloaked
+        windows._pid_of = orig_pid
+        windows.win32.class_name = orig_cls
+        windows.win32.window_text = orig_txt
+        windows.describe = orig_desc
+        windows.rect_of = orig_rect
+
+    return {
+        "http: 5x local_client SSL reuse": timed(ssl_reuse_5x, max(5, runs // 2), 1),
+        "store: ExperienceStore 200-way cache hit": exp_times,
+        "windows: single-pass observe enumeration": win_times,
     }
 
 
@@ -285,7 +421,7 @@ def main() -> int:
 
     print(f"source: {Path(openskydive.__file__).parent}")
     stages: dict[str, dict[str, float]] = {}
-    for group in (text_stages, picture_stages, uia_stages, speech_stages):
+    for group in (text_stages, picture_stages, uia_stages, speech_stages, infra_stages):
         stages.update(group(max(5, options.runs)))
     for name, times in stages.items():
         print(f"  {name:<38} p50 {times['p50']:9.3f} ms   p95 {times['p95']:9.3f} ms")

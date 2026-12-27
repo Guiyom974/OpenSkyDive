@@ -6,9 +6,17 @@ wrong setting or a redirect cannot send screen content elsewhere.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
+import ssl
 
 import httpx
+
+
+@functools.cache
+def default_ssl_context() -> ssl.SSLContext:
+    """Cache one verified default SSL context per process to avoid reloading Windows certs (~450 ms, CR54)."""
+    return ssl.create_default_context()
 
 
 class NonLocalAddressError(RuntimeError):
@@ -43,15 +51,15 @@ class LoopbackTransport(httpx.HTTPTransport):
 def local_client(base_url: str, api_key: str = "", timeout: float = 30.0) -> httpx.Client:
     """Create a reusable client for one local model server.
 
-    One client is kept per server because building a client costs about 450 ms on Windows. Environment proxies are
-    ignored: a proxy would be a way out of the machine.
+    Reuses the cached verified SSL context so creating clients takes sub-millisecond instead of ~450 ms on Windows
+    (CR54). Environment proxies are ignored: a proxy would be a way out of the machine.
     """
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     return httpx.Client(
         base_url=base_url,
         headers=headers,
         timeout=timeout,
-        transport=LoopbackTransport(),
+        transport=LoopbackTransport(verify=default_ssl_context()),
         trust_env=False,
         follow_redirects=False,
     )

@@ -19,16 +19,26 @@ from openskydive.tools import Call
 # About a minute and a half of speech. A longer page is cut after a whole sentence.
 MAX_SPOKEN = 1500
 
-_PLEASE = r"(?:(?:please|ok|okay|hey|can you|could you|would you)[,]?\s+)*"
+_PLEASE = (
+    r"(?:(?:please|ok|okay|hey|can you|could you|would you|"
+    r"s['’]il te pla[iî]t|s['’]il vous pla[iî]t|stp|svp|peux[- ]tu|pourrais[- ]tu|pouvez[- ]vous)[,]?\s+)*"
+)
 _READ = re.compile(
-    _PLEASE + r"read (?:me )?(?:"
-    r"(?:this|the) (?:window|page|document|screen)(?: (?:aloud|out loud|to me))?"
-    r"|(?:this|it) (?:aloud|out loud|to me)"
-    r")(?:[,]?\s+please)?[.!?]*",
+    _PLEASE
+    + r"(?:"
+    + r"read (?:me )?(?:"
+    + r"(?:this|the) (?:window|page|document|screen)(?: (?:aloud|out loud|to me))?"
+    + r"|(?:this|it) (?:aloud|out loud|to me)"
+    + r")"
+    + r"|lis(?:[- ]moi)? (?:"
+    + r"(?:cette |la |ce |cet )?(?:fen[eê]tre|page|document|[eé]cran)(?: [aà] voix haute)?"
+    + r"|(?:[cç]a|ceci|cela) [aà] voix haute"
+    + r")"
+    + r")(?:[,]?\s+(?:please|s['’]il te pla[iî]t|s['’]il vous pla[iî]t|stp|svp))?[.!?]*",
     re.IGNORECASE,
 )
-# The words after "dictate" are typed exactly as they were heard, so nothing is stripped from them.
-_DICTATE = re.compile(_PLEASE + r"dictate(?:\s*[:,]\s*|\s+)(?P<text>\S.*)", re.IGNORECASE | re.DOTALL)
+# The words after "dictate" / "dicte" are typed exactly as they were heard, so nothing is stripped from them (CR56).
+_DICTATE = re.compile(_PLEASE + r"(?:dictate|dicte)(?:\s*[:,]\s*|\s+)(?P<text>\S.*)", re.IGNORECASE | re.DOTALL)
 
 
 def wants_reading(request: str) -> bool:
