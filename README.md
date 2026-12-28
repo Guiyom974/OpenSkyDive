@@ -148,7 +148,7 @@ uv run python evals/bench_hot_paths.py         # local work around the models, o
 uv run python evals/live_tasks.py --repeat 2   # live: also prints how much faster the replayed tasks were
 ```
 
-Last full run, 27 December 2026: 3,398 unit tests passed, 16 were skipped (Docker sandbox off and symlink rights), and 0 failed. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
+Last full run, 28 December 2026: 3,475 unit tests passed, 16 were skipped (Docker sandbox off and symlink rights), and 6 failed. The six are the HTTPS tests of the phone remote: the antivirus on the test PC replaces the certificate even on loopback, and they fail the same way on the code from before that day's change. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
 
 ## Models and licences
 

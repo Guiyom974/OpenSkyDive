@@ -52,7 +52,8 @@ settings (display, sound, colours, network) are in the app Settings. For a web a
 4. Otherwise do the next missing step with the listed elements. After typing a search, press enter. Files and folders \
 open with kind=double. In a calculator, write the whole sum at once, such as 7*8=, to any element. \
 Things inside a picture or drawing are never listed elements: use click_by_sight for them. In Paint or canvas apps, \
-use sketch once for everything that should be drawn, and draw only for exact shapes. \
+use sketch once for everything that should be drawn, draw only for exact shapes, and fill to colour something that \
+is already there: one fill for each thing, without clicking a colour or a tool first. \
 Use drag for sliders or dragging items. \
 When asked to "show me where ..." or highlight something without clicking, use annotate \
 (and clear_annotations to clear). \
@@ -74,6 +75,8 @@ Action: fail(message="Slack is not installed.")
 - "press the yellow star in the photo", the star is not listed. Action: click_by_sight(what="the yellow star")
 - "draw a giraffe next to a lake" (Paint active). Action: sketch(what="a giraffe next to a lake")
 - "draw a circle in the middle" (Paint active). Action: draw(shapes="circle 500,500 200")
+- "color the roof red and the door brown" (Paint active). \
+Action: fill(what="the roof", colour="red"), and next fill(what="the door", colour="brown")
 - "show me where the Save button is". Action: annotate(target='Button "Save" [12]', style="circle", label="Save here")
 - "put chrome on the main screen", w3 "News - Chrome" on left. Action: \
 move_window(window="Chrome: News [3]", screen="main")

@@ -76,9 +76,7 @@ ANSWER_MIN, LOOK_MIN = 0.70, 0.60
 # finished one below 0.05 except a request that had failed.
 FINISHED_MIN, UNFINISHED_MAX = 0.6, 0.05
 # Actions whose result stays, so repeating one with the same words can only be a mistake.
-LASTING = frozenset(
-    {"open_app", "open_url", "write", "move_window", "arrange_window", "remember", "clear_annotations", "sketch"}
-)
+LASTING = frozenset("open_app open_url write move_window arrange_window remember clear_annotations sketch fill".split())
 
 # Everyday commands that "again" may repeat. A click is left out: what lies under it may have changed.
 REPEATABLE = frozenset({"scroll", "press"})
@@ -244,6 +242,7 @@ def progress(call: Call, seen: Snapshot) -> str:
         "click_by_sight": lambda: f"Looking for {clean(args['what'], 50)}",
         "sketch": lambda: f"Drawing {clean(args['what'], 60)}",
         "draw": lambda: "Drawing on the canvas",
+        "fill": lambda: f"Colouring {clean(args['what'], 50)} {args['colour']}",
         "drag": lambda: f"Dragging to {clean(args['end'], 40)}",
         "annotate": lambda: f"Highlighting {clean(args['label'], 50)}",
         "clear_annotations": lambda: "Clearing highlights",

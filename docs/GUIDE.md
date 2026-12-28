@@ -63,6 +63,7 @@ Everything you can say, press and click, in full. New here? Start with the [READ
 ## Drawing
 
 - **Pictures**: Draw things and whole scenes in colour in MS Paint (`sketch`), such as "a lighthouse by the sea with two sailboats".
+- **Colouring** (Paint): "color the fish yellow", "fill the water with blue", "make the roof dark red", "I want the door to be brown" (`fill`). It finds the thing by sight, takes a second look with the whole shape in view, chooses the colour and the Fill tool, clicks inside the outline and checks that the area changed. If the outline has gaps, it first closes them with straight lines in the same colour, and for water, ground or sky it extends the drawn line to both edges of the sheet. Attached parts with their own outline, such as the fin of a fish, are coloured too when the second look clearly recognises them; details inside, such as an eye, stay as they are. Lines that do not help and colour that runs out are taken back. "Undo" takes back one line or one coloured part at a time.
 - **Exact shapes & mouse drag**: Draw lines, rectangles, triangles, polylines, polygons, circles, ellipses, and arcs (`draw`), or drag sliders and items (`drag`), with continuous guard checks and automatic mouse-button release on abort.
 
 ## Documents, Office and mail

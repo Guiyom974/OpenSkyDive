@@ -30,12 +30,37 @@ On 24 December 2026 the picture work was spread over several processor cores wit
 
 The laptop's speed varies about twofold between runs, so only figures measured side by side compare. A step also waits for the model, which these numbers leave out.
 
+On 28 December 2026 a live test failed: the app chose yellow and the Fill tool for a drawn fish but never clicked the fish. Replayed with the real models on a frame of that recording, the vision model pointed inside the fish, and the second look refused it, because a close look at the middle of a large outline shows blank paper:
+
+| Second look at the spot (0.5 is needed) | Close look | Whole shape in view |
+| --- | --- | --- |
+| "the fish", inside the fish | 0.29 | 0.98 |
+| "the water", inside the fish | not measured | 0.07 |
+| "the water", just below the waves | 0.72 | 0.97 |
+
+With the new action, the planning model answered "color the fish yellow and the water blue" with fill fish yellow, fill water blue, done. This was a replay with a made-up list of Paint's buttons; the whole task has not been repeated on a real desktop yet.
+
+For parts that touch a thing, the second look has to be sure (0.8). On the recorded fish and on a house and a boat drawn for the test:
+
+| Marked part | Asked for | Score |
+| --- | --- | --- |
+| fin; strip under it | "the fish" | 0.89; 0.96 |
+| eye | "the fish" | 0.95, so details inside a shape are left out by their position instead |
+| roof; wall | "the house" | 0.95; 0.99 |
+| wall | "the roof" | 0.004 |
+| door | "the wall" | 0.71 |
+| sail | "the boat" | 0.03, so the sail keeps its colour |
+
+Closing gaps was tried on the recorded drawing with parts of the lines rubbed out: small and wide gaps, three at once, a missing piece of the tail, of the fin and of the head were all closed, in 0.4 to 2.2 seconds.
+
+These are single measurements on a few pictures, not a benchmark.
+
 ## Known limits
 
 - **It can say "done" when the result is wrong.** For a drawing it checks that the planned lines are on the sheet, not that the picture looks right. Look at the result.
 - Drawings come from a library, so every cat looks like the same cat. It cannot copy a photo or a style.
 - "Undo that" takes back the last line of a drawing, not all of it.
-- Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so.
+- Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so. Colouring a drawn thing does nothing there and says so.
 - Watching compares words; it does not judge whether something is finished. In a browser the watched tab must stay in front of its window, and the window must not be minimized.
 - A routine stops at the first request that fails or needs an answer.
 - Drafts of macros by the small model can be wrong: 5 of 8 new descriptions were right on the first run. Read the summary and say "test it" before you save.

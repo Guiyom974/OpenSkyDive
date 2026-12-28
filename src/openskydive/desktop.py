@@ -19,10 +19,12 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Literal, Protocol, TypeVar
 
 from mss.exception import ScreenShotError
+from PIL import Image
 
 from openskydive import apps, background, deixis, files, limits, scope, screens, takeover, win32, windows
 from openskydive import office as office_mod
 from openskydive.approval import QuestionExpired
+from openskydive.areas import Area, Side, area_at, filled_share, spilled_share
 from openskydive.background import (
     FOREGROUND_IDLE_S,
     FOREGROUND_QUESTION,
@@ -45,6 +47,7 @@ from openskydive.keys import UnknownKeyError, parse, parse_hold
 from openskydive.language import fold
 from openskydive.memory import MemoryStore
 from openskydive.ocr import OCR_MIN_CONTROLS, Ocr, OcrError, is_password_label, phrase_clusters, word_matches
+from openskydive.outlines import Line, lines_to_close, parts_beside, with_lines
 from openskydive.pages import (
     BROWSERS,
     ComposeForm,
@@ -171,6 +174,35 @@ _PAINT_COLOURS = {
     "black": "Black", "grey": "Gray", "brown": "Brown", "red": "Red", "orange": "Orange", "yellow": "Gold",
     "green": "Green", "blue": "Turquoise", "purple": "Purple", "pink": "Rose",
 }  # fmt: skip
+# The swatch for each colour of the fill tool. An area shows its colour well, so yellow is Paint's real yellow here.
+_FILL_SWATCHES = {
+    "black": "Black", "white": "White", "gray": "Gray", "light gray": "Light gray", "red": "Red",
+    "dark red": "Dark red", "orange": "Orange", "yellow": "Yellow", "gold": "Gold", "light yellow": "Light yellow",
+    "green": "Green", "light green": "Lime", "blue": "Turquoise", "light blue": "Light turquoise",
+    "dark blue": "Indigo", "purple": "Purple", "pink": "Rose", "brown": "Brown",
+}  # fmt: skip
+_BUCKET = re.compile(r"fill(?: with colou?r)?(?: \(b\))?", re.IGNORECASE)
+# "paint the fish yellow" colours something that is there; a pen, a shape or a tool that is named means something else.
+_COLOURS_A_THING = re.compile(
+    rf"\b(?:colou?r|paint|fill|make|turn|want|like)\b.*\b(?:the|my|this|that|its)\b.*\b(?:{'|'.join(_FILL_SWATCHES)}|grey)\b"
+)
+_BY_HAND = re.compile(r"\b(?:draw|write|sketch|brush|pen|pencil|text|tool|button|select|choose|pick|click|swatch)\b")
+# So much of the area must have taken the new colour; Paint needs a moment for a large one.
+FILLED_MIN, FILL_WAIT_S = 0.9, 2.0
+# More than this outside the area means that the colour ran out of it.
+SPILLED = 0.05
+# An attached part is coloured only on a clear yes: on real drawings the fin of a fish got 0.89 for "the fish", the wall
+# of a house 0.004 for "the roof", and the most doubtful one, a door for "the wall", 0.71.
+PART_MIN = 0.8
+# Lines drawn with a thick pen take this much off an area.
+PEN_SLACK = 24
+# Stands for a closing line in the copy of the sheet on which it is tried out.
+_RIM = (255, 0, 255)
+# A thing with one of these names lies below or above the line that is drawn for it.
+_BELOW_ITS_LINE = frozenset("water sea ocean lake river pond ground grass floor soil earth sand".split())
+_ABOVE_ITS_LINE = frozenset("sky air".split())
+# These are meant to be open areas, so there is nothing to tell the user about it.
+_OPEN_THINGS = frozenset("background sky air sheet page paper canvas everything rest outside".split())
 SPOT_PX, SPOT_CHANGED = 120, 0.01
 # Above this share of changed pixels around a spot found by sight, the decision to click is stale (CR22).
 STALE_SPOT = 0.05
@@ -383,6 +415,20 @@ def _refused(why: str) -> Outcome:
     return Outcome("failed", f"not allowed: {why}", refused=True, effect=EffectStatus.NOT_DISPATCHED)
 
 
+def _runs_out(area: Area, sheet: Rect, side: Side) -> bool:
+    """Return whether nothing closes ``area`` off; water must not reach the top of the sheet, sky not the bottom."""
+    if side == "below":
+        return area.box.top == sheet.top
+    if side == "above":
+        return area.box.bottom == sheet.bottom
+    return area.open
+
+
+def _within(point: Point, bounds: Rect) -> Point:
+    """Return the point of ``bounds`` nearest to ``point``."""
+    return Point(min(max(point.x, bounds.left), bounds.right - 1), min(max(point.y, bounds.top), bounds.bottom - 1))
+
+
 def _limited(scope: Scope) -> Outcome:
     """Build the outcome of an action outside the scope that the user set (CR12)."""
     return Outcome(
@@ -542,6 +588,7 @@ class Desktop:
         # Only this process has windows of ours (the bar). Child processes must not be excluded: apps we start are some.
         self._own_pids = frozenset({os.getpid()})
         self._target = 0
+        self._pointed_to_fill: tuple[str, int] = ("", 0)
         # Whether the interface was told that a wait began, so that it hears when the wait is over.
         self._told_waiting = False
         self._opened: set[int] = set()
@@ -615,6 +662,7 @@ class Desktop:
         listed = [w for w in everything if active_scope.holds(w, layout)] if active_scope else everything
         with self.timings.measure("foreground"):
             front = windows.foreground(self._own_pids)
+        front = self._behind_recorder(front, listed)
         active: Window | None = None
         if window:
             return listed, next((w for w in listed if w.hwnd == window and not w.minimized), None)
@@ -638,6 +686,19 @@ class Desktop:
         if active is None:
             active = next((w for w in listed if w.hwnd == self._target and not w.minimized), None)
         return listed, active
+
+    def _behind_recorder(self, front: int, listed: list[Window]) -> int:
+        """Return the window behind Snipping Tool's recording controls when those are in front, else ``front``.
+
+        While it records the screen, its controls keep the keyboard but are hidden from pictures; the request is about
+        the window being recorded. Its normal window is not hidden and stays what the user works in.
+        """
+        found = next((w for w in listed if w.hwnd == front), None)
+        if found is None or found.exe.casefold() != "snippingtool.exe" or self._policy.user_means(found):
+            return front
+        if not win32.capture_blocked(front):
+            return front
+        return next((w.hwnd for w in listed if not w.minimized and w.exe.casefold() != "snippingtool.exe"), front)
 
     def observe_windows(self) -> Snapshot:
         """Lightweight observation with monitors, windows and active window only — zero UIA cost (CR54)."""
@@ -1411,11 +1472,33 @@ class Desktop:
         if not windows.exists(window.hwnd) or windows.describe(window.hwnd).title != window.title:
             raise NeedsFreshLookError("the window changed before I could act")
 
+    def _fill_is_meant(self, chosen: Element, window: Window, goal: str) -> bool:
+        """Return whether a click on Paint's bucket or a swatch is the start of colouring a drawn thing by hand.
+
+        That went wrong in a live test: colours and tools were clicked, the drawing never. Said twice for each task, so
+        a click that is really meant still comes through.
+        """
+        if window.exe.casefold() != "mspaint.exe":
+            return False
+        swatch = chosen.type == "ListItem" and chosen.name in _FILL_SWATCHES.values()
+        wish = goal.casefold()
+        if not (swatch or _BUCKET.fullmatch(chosen.name.strip())):
+            return False
+        if not _COLOURS_A_THING.search(wish) or _BY_HAND.search(wish):
+            return False
+        said = self._pointed_to_fill[1] if self._pointed_to_fill[0] == goal else 0
+        self._pointed_to_fill = (goal, said + 1)
+        return said < 2
+
     def _do_click(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = self._active(seen)
         chosen = seen.element(call.args["element"])
         assert chosen is not None  # noqa: S101 - the number was checked against this snapshot
         kind = call.args["kind"]
+        if self._fill_is_meant(chosen, window, goal):
+            return failed(
+                "use fill(what, colour) for this: it takes colour and tool, closes gaps and clicks the drawing"
+            )
         element = self._recheck(chosen, seen)
         if not self._running_bg:
             self._ui.highlight(element.rect)
@@ -2548,6 +2631,17 @@ class Desktop:
 
     def _canvas_rect(self, seen: Snapshot, window: Window) -> Rect:
         region = self._visible_region(seen)
+        img = screens.mask_rects(screens.capture(region), region, self._sensitive_rects(seen))
+        return screens.find_canvas(img, region, self._ribbon_bottom(seen, region))
+
+    def _sheet_rect(self, seen: Snapshot, window: Window) -> Rect:
+        """Return the sheet up to its edges, also when it is coloured already; else the safe part of it."""
+        region = self._visible_region(seen)
+        img = screens.mask_rects(screens.capture(region), region, self._sensitive_rects(seen))
+        return screens.find_sheet(img, region, self._ribbon_bottom(seen, region)) or self._canvas_rect(seen, window)
+
+    def _ribbon_bottom(self, seen: Snapshot, region: Rect) -> int | None:
+        """Return where the toolbar of the active window ends, or ``None`` if none is listed."""
         top_limit = region.top + int(region.height * 0.42)
         ribbon = [
             e.rect.bottom
@@ -2556,9 +2650,7 @@ class Desktop:
             and e.type in {"Button", "TabItem", "MenuItem", "ComboBox", "SplitButton", "RadioButton"}
             and region.top <= e.rect.bottom <= top_limit
         ]
-        ribbon_bottom = max(ribbon) + 8 if ribbon else None
-        img = screens.mask_rects(screens.capture(region), region, self._sensitive_rects(seen))
-        return screens.find_canvas(img, region, ribbon_bottom)
+        return max(ribbon) + 8 if ribbon else None
 
     def _resolve_spot(self, spec: str, seen: Snapshot, region: Rect, mask: list[Rect]) -> Point:
         if coords := re.fullmatch(r"\s*(\d{1,4})\s*,\s*(\d{1,4})\s*", spec):
@@ -2697,6 +2789,207 @@ class Desktop:
         names = {*_PENS, *_PAINT_COLOURS.values()}
         elements, _ = self._uia.snapshot(window.hwnd, [], " ".join(sorted(names)))
         return [e.rect for e in elements if e.name in names and e.type in {"ListItem", "Button", "RadioButton"}]
+
+    def _do_fill(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Colour one drawn thing with Paint's bucket: find it, look a second time, click inside it, check the result.
+
+        The steps belong together. Left to a planner, the colour and the tool were chosen again and again while the
+        click on the drawing never came (live report). Like a person would, it first closes gaps in the outline with
+        short lines, and then also colours what is attached, such as the fin of a fish.
+        """
+        if self._grounder is None:
+            return failed("the vision model is off because GPU memory is short")
+        window = self._active(seen)
+        if window.exe.casefold() != "mspaint.exe":
+            return failed("fill works only in Paint; choose the app's own fill tool and use click_by_sight")
+        self._require_fresh(seen)
+        if stop := self._approve(self._policy.draw(window)):
+            return stop
+        if win32.capture_blocked(window.hwnd):
+            return failed("this window is hidden from screen capture, so I cannot see what is on it")
+        what, colour = call.args["what"], call.args["colour"]
+        since = self._ready(window)
+        region, mask = self._visible_region(seen), self._picture_mask(seen)
+        sheet = self._sheet_rect(seen, window)
+        try:
+            first = self._grounder.find(region, what, mask)
+            second = self._grounder.find(region, what, mask)
+        except GrounderError as exc:
+            return failed(str(exc))
+        if max(abs(first.x - second.x), abs(first.y - second.y)) > AIM_AGREE_PX:
+            return failed(f'I am not sure where "{clean(what)}" is: two looks disagreed; look again')
+        spot = Point((first.x + second.x) // 2, (first.y + second.y) // 2)
+        named = words(what)
+        side: Side = "below" if named & _BELOW_ITS_LINE else "above" if named & _ABOVE_ITS_LINE else ""
+        picture = screens.capture(sheet)
+        area = area_at(picture, sheet, spot, side)
+        if area is None:
+            return failed(f'I could not find "{clean(what)}" on the sheet')
+        lines: list[Line] = []
+        if _runs_out(area, sheet, side) and (side or not named & _OPEN_THINGS):
+            lines = [
+                (_within(start, region), _within(end, region))
+                for start, end in lines_to_close(picture, sheet, area, side)
+            ]
+            # Any other colour than the paper will do here: this copy only shows what the lines would close.
+            planned = with_lines(picture, sheet, lines, _RIM)
+            shut = area_at(planned, sheet, area.inside)
+            if lines and shut is not None:
+                picture, area = planned, shut
+            elif not side:
+                return failed(f"the outline of {clean(what, 40)} is open, and I found no short line that closes it")
+        if self._scope is not None and not all(
+            self._scope.holds_point(point, seen.layout) for point in (area.inside, *(p for line in lines for p in line))
+        ):
+            return _limited(self._scope)
+        parts: list[Area] = []
+        if self._decider is not None:
+            try:
+                view = screens.marked_view(area.inside, area.box, region, mask)
+                if self._decider.matches(what, screens.to_jpeg(view)) < MATCH_MIN:
+                    return failed(f'I could not find "{clean(what)}" on the sheet')
+                if not side and not area.open:
+                    parts = self._attached(what, picture, sheet, area, seen, mask)
+            except DeciderError as exc:
+                log.info("no second opinion: %s", exc)
+        self._ui.highlight(area.box, *(part.box for part in parts))
+        # Before any line is drawn: without the tool or the colour there must not be one either.
+        if (trouble := self._take_bucket(colour, window, since)) is not None:
+            return failed(trouble)
+        if lines:
+            if (trouble := self._draw_closing(lines, area, sheet, side, window, seen.layout, since)) is not None:
+                return failed(trouble)
+            if (trouble := self._take_bucket(colour, window, since)) is not None:
+                return failed(trouble)
+        result = self._pour(area, sheet, window, seen.layout, since, redrawn=bool(lines))
+        if result == "spilled":
+            return failed(f"the colour ran out of {clean(what, 40)} through a gap, so I took it back")
+        if result == "unchanged":
+            return no_effect(f'"{clean(what)}" did not change; it may already be {colour}')
+        done = sum(self._pour(part, sheet, window, seen.layout, since, redrawn=bool(lines)) == "" for part in parts)
+        notes = []
+        if lines:
+            notes.append(f"I drew {len(lines)} line{'s' if len(lines) > 1 else ''} first to close it off.")
+        elif _runs_out(area, sheet, side) and not named & _OPEN_THINGS:
+            notes.append(f"Nothing closes off {clean(what, 40)}, so the colour spread around it. Say undo to go back.")
+        if done:
+            notes.append(f"I coloured {done} attached part{'s' if done > 1 else ''} as well.")
+        if done < len(parts):
+            notes.append("One attached part did not take the colour.")
+        return verified(f"{clean(what)} is {colour} now", " ".join(notes))
+
+    def _attached(
+        self, what: str, picture: Image.Image, sheet: Rect, area: Area, seen: Snapshot, mask: list[Rect]
+    ) -> list[Area]:
+        """Return the closed areas next to ``area`` that the second look clearly takes for ``what`` as well."""
+        if self._decider is None:
+            return []
+        found = []
+        for part in parts_beside(picture, sheet, area):
+            if self._scope is not None and not self._scope.holds_point(part.inside, seen.layout):
+                continue
+            view = screens.marked_view(part.inside, area.box.union(part.box), self._visible_region(seen), mask)
+            if self._decider.matches(what, screens.to_jpeg(view)) >= PART_MIN:
+                found.append(part)
+        return found
+
+    def _draw_closing(
+        self, lines: list[Line], area: Area, sheet: Rect, side: Side, window: Window, layout: Layout, since: float
+    ) -> str | None:
+        """Draw ``lines`` in the colour of the fill and check that they close ``area``; return what went wrong.
+
+        In that colour they become the rim of the coloured area. Lines that do not help are taken back.
+        """
+        self._take_brush(window, since)
+        elements, _ = self._uia.snapshot(window.hwnd, [], "fill brushes pencil")
+        bucket = next((e for e in elements if e.type != "MenuItem" and _BUCKET.fullmatch(e.name.strip())), None)
+        if not any(e.name in _PENS for e in elements) or (bucket is not None and (bucket.on or bucket.selected)):
+            # Dragging with the bucket still in hand would colour whatever is under it.
+            return "I could not find a pen of Paint to close the outline with"
+        for line in lines:
+            self._require_free_path(list(line), window)
+        for line in lines:
+            self._require_free_path(list(line), window)
+            self._inputs.draw_path(line, layout, since)
+        deadline = time.monotonic() + FILL_WAIT_S
+        while True:
+            self._guard.check_running()
+            now = area_at(screens.capture(sheet), sheet, area.inside)
+            if now is not None and not _runs_out(now, sheet, side):
+                return None
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        for _line in lines:
+            self._take_back(window, since)
+        return "the lines I drew did not close the outline, so I took them back"
+
+    def _take_back(self, window: Window, since: float) -> None:
+        """Undo the last thing drawn in Paint."""
+        self._inputs.press(parse("ctrl+z"), window.hwnd, since)
+
+    def _pour(
+        self, area: Area, sheet: Rect, window: Window, layout: Layout, since: float, *, redrawn: bool
+    ) -> Literal["", "unchanged", "spilled"]:
+        """Click into ``area`` with the bucket and check what it did; colour that ran out is taken back.
+
+        Args:
+            area: The area as it was planned.
+            sheet: The whole sheet.
+            window: Paint.
+            layout: The monitors.
+            since: When the user last had the mouse.
+            redrawn: Lines were added, so the area may differ from the plan by the width of a pen.
+        """
+        self._point_at(area.inside)
+        self._require_same_window(window)
+        self._require_hit(area.inside, window)
+        before = screens.capture(sheet)
+        still = area_at(before, sheet, area.inside)
+        slack = PEN_SLACK if redrawn else 0
+        if still is None or any(abs(new - old) > slack for new, old in zip(still.box, area.box, strict=True)):
+            raise NeedsFreshLookError("the drawing changed before I could colour it; look again")
+        self._inputs.click(area.inside, "left", layout, since)
+        after, deadline = before, time.monotonic() + FILL_WAIT_S
+        while (share := filled_share(before, after, still)) < FILLED_MIN and time.monotonic() < deadline:
+            self._guard.check_running()
+            time.sleep(0.1)
+            after = screens.capture(sheet)
+        if spilled_share(before, after, still) > SPILLED:
+            self._take_back(window, since)
+            return "spilled"
+        return "" if share >= FILLED_MIN else "unchanged"
+
+    def _take_bucket(self, colour: str, window: Window, since: float) -> str | None:
+        """Choose Paint's Fill tool and ``colour``, and make sure that both are chosen; return what went wrong.
+
+        A wrong colour on the drawing is worse than none, so unlike for a pen nothing is filled then.
+        """
+        name = _FILL_SWATCHES[colour]
+
+        def read() -> tuple[Element | None, Element | None, bool]:
+            elements, _ = self._uia.snapshot(window.hwnd, [], f"fill color {name}")
+            bucket = next((e for e in elements if e.type != "MenuItem" and _BUCKET.fullmatch(e.name.strip())), None)
+            swatch = next((e for e in elements if e.type == "ListItem" and e.name == name), None)
+            return bucket, swatch, any(e.name == f"Color 1: {name}" for e in elements)
+
+        bucket, swatch, coloured = read()
+        if bucket is None:
+            return "I could not find the Fill tool of Paint"
+        if swatch is None and not coloured:
+            return f"I could not find the colour {colour} in Paint"
+        if swatch is not None and not coloured:
+            self._click_at(swatch, window, "left", since)
+        if not (bucket.on or bucket.selected):
+            self._click_at(bucket, window, "left", since)
+        time.sleep(BRUSH_READY_S)
+        bucket, _swatch, coloured = read()
+        if not coloured:
+            return f"Paint did not take the colour {colour}"
+        # Not every version reports which tool is chosen; one that says "off" is believed.
+        if bucket is None or (bucket.on is False and not bucket.selected):
+            return "Paint did not take the Fill tool"
+        return None
 
     def _take_pen(self, colour: str, window: Window, since: float) -> None:
         """Choose a pen and its colour in Paint. Other apps keep what is selected there.
@@ -2986,6 +3279,8 @@ class Desktop:
                     log.info("no second opinion: %s", exc)
                     score = MATCH_MIN
                 if score < MATCH_MIN:
+                    score = self._wide_opinion(what, point, region, mask)
+                if score < MATCH_MIN:
                     return failed(f'I could not find "{clean(what)}" on the screen')
                 element = uia_future.result()
         else:
@@ -3028,6 +3323,23 @@ class Desktop:
                 outcome.effect,
             )
         return outcome
+
+    def _wide_opinion(self, what: str, point: Point, region: Rect, mask: list[Rect]) -> float:
+        """Return the second look's score with all of a large thing in view; 0.0 where the close look was enough.
+
+        The close look stands wherever it shows something. Only in the middle of an even area, where it shows a blank
+        square, is the whole area judged instead.
+        """
+        if self._decider is None or not screens.is_plain(point, region):
+            return 0.0
+        area = area_at(screens.mask_rects(screens.capture(region), region, mask), region, point)
+        if area is None or area.open:
+            return 0.0
+        try:
+            return self._decider.matches(what, screens.to_jpeg(screens.marked_view(point, area.box, region, mask)))
+        except DeciderError as exc:
+            log.info("no wide opinion: %s", exc)
+            return 0.0
 
     # --- whole pages and mails (used by openskydive.workflow) --------------------------------------------------------
 

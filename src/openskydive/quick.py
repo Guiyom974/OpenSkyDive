@@ -22,7 +22,7 @@ from openskydive.policy import holds_secret
 from openskydive.recent import Recent
 from openskydive.redact import holds_key
 from openskydive.state import ACTIONABLE, Element, Snapshot, word_list
-from openskydive.tools import Call
+from openskydive.tools import FILL_COLOURS, Call
 
 # Fixed addresses of Windows' own Settings app. Nothing the user says becomes part of an address.
 SETTINGS_PAGES = {
@@ -56,6 +56,22 @@ SETTINGS_PAGES = {
 }
 
 _SETTINGS = re.compile(r"(?:open|show|go to)(?: me)?(?: the)?(?: windows(?= (?!update)))? (.+?) settings(?: page)?")
+_COLOUR_NAMES = "|".join(sorted(FILL_COLOURS, key=len, reverse=True))
+# "paint a red car" asks for a new drawing, so after "paint" and "make" the thing must be a known one ("the ...").
+_COLOUR_IT = re.compile(
+    r"(?:i want you to |i(?:'d| would) like you to )?"
+    r"(?:(?:colou?r|fill)(?: in)? |(?:paint|make|turn|i want|i(?:'d| would) like) (?=the |my |this |that )"
+    r"|(?=the .+ should be ))(?P<what>.+?)"
+    rf"(?: in| with| as| to be| should be)?(?: the colou?r)? (?P<colour>{_COLOUR_NAMES})(?: colou?r| paint)?"
+)
+# Closing the outline is part of filling, so "and close the gaps" or "draw extra lines if needed" adds nothing.
+_MENDED = re.compile(
+    r"(?:,? and|,? but|,)? (?:close|draw|add)(?: (?:the|any|all|some|extra|missing|more|its|open)){0,2}"
+    r" (?:gaps?|lines?|outlines?)(?: first| (?:if|where|when) [^,;]+)?$"
+)
+# "make the brush yellow" chooses a colour for a tool; nothing on the sheet is meant.
+_PAINT_TOOL = re.compile(r"\b(?:brush|pen|pencil|line|text|letters?|tool)\b")
+_MORE_THAN_ONE = re.compile(rf",|;|\b(?:and|then|but|except|not|without|or|{_COLOUR_NAMES})\b")
 _POLITE = re.compile(
     r"^(?:(?:please|now|ok|okay|hey|can you|could you|would you)[,\s]+)+|\s+(?:please|now|for me|a bit|a little)$",
     re.IGNORECASE,
@@ -211,6 +227,8 @@ def quick_call(
                 return found
         if found := _label(text, seen, recent):
             return found
+        if found := _fill(request, seen):
+            return found
         # Only now, because a calculator really has a button "7".
         if recent.numbers_gone and (wanted := _CLICK.fullmatch(text)) and _number(wanted["what"]):
             return _explain("The numbers are gone.")
@@ -225,6 +243,21 @@ def quick_call(
         if is_app(name) and not running:
             return Quick(Call("open_app", {"name": name}), f"{name[0].upper()}{name[1:]} is open.")
     return None
+
+
+def _fill(request: str, seen: Snapshot) -> Quick | None:
+    """Recognise "color the fish yellow" in Paint. Two things, or anything else besides, is left to the planner."""
+    if seen.active is None or seen.active.exe.casefold() != "mspaint.exe":
+        return None
+    # A comma may separate two wishes, so it must not vanish with the other punctuation.
+    text = _plain(request.casefold().strip().rstrip(".!?")).replace("grey", "gray")
+    found = _COLOUR_IT.fullmatch(_MENDED.sub("", text))
+    if found is None:
+        return None
+    what = found["what"]
+    if _MORE_THAN_ONE.search(what) or _PAINT_TOOL.search(what) or word_list(what)[-1:] in (["it"], ["that"], ["this"]):
+        return None
+    return Quick(Call("fill", {"what": what, "colour": found["colour"]}), f"I coloured {what} {found['colour']}.")
 
 
 def settings_command(text: str) -> str | None:

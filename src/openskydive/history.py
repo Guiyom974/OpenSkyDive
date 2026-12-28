@@ -342,6 +342,7 @@ def _describe_tool(
         "click_by_sight": ("Cliqué à vue", "Clicked by sight"),
         "sketch": ("Dessiné une image", "Drew a picture"),
         "draw": ("Dessiné des formes", "Drew shapes"),
+        "fill": ("Colorié une partie du dessin", "Coloured part of a drawing"),
         "drag": ("Glissé à l'écran", "Dragged on screen"),
         "annotate": ("Mis en évidence une commande", "Highlighted a control"),
         "clear_annotations": ("Effacé les repères", "Cleared highlights"),

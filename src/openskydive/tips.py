@@ -24,7 +24,8 @@ _TIPS: dict[str, str] = {
     "notepad.exe": "Save: press ctrl+s. To add a line, write with mode=add; no extra enter is needed.",
     "mspaint.exe": (
         "Use sketch(what=...) once to draw things, animals or scenes; it picks pen and colours itself. Use draw only "
-        "for exact lines and shapes. Undo: ctrl+z."
+        "for exact lines and shapes. Colour something already drawn: fill(what=..., colour=...), with nothing "
+        "before it; it closes open outlines itself. Undo: ctrl+z."
     ),
     "calculatorapp.exe": (
         'Use write once with the whole sum as text, such as "12*34=", to any element. Then read the display.'

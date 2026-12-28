@@ -38,7 +38,7 @@ BACKGROUND_NOTE = (
     "Background mode is on: keep working in the target window without taking the user's mouse or focus. "
     "Actions marked [background] (UIA Invoke, Toggle, SelectionItem, ExpandCollapse, Value/RangeValue write, Scroll, "
     "switch_window, move_window, arrange_window) run silently in the background. "
-    "Actions marked [needs foreground] (typing without ValuePattern, press, click_by_sight, drag, draw, sketch, "
+    "Actions marked [needs foreground] (typing without ValuePattern, press, click_by_sight, drag, draw, sketch, fill, "
     "open_app, open_url) pause to ask the user first, so prefer [background] actions whenever possible."
 )
 

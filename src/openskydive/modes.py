@@ -49,7 +49,7 @@ LOOKING = frozenset({"look", "annotate", "clear_annotations", "show_numbers", "w
 OPENS_ANOTHER = frozenset({"open_app", "open_url", "switch_window"})
 # Steps without a control that change neither the window nor the control with the keyboard; Guide also watches a
 # coarse picture of the window for them.
-WATCHED_BY_PICTURE = frozenset({"scroll", "press", "drag", "draw", "sketch", "click_by_sight"})
+WATCHED_BY_PICTURE = frozenset({"scroll", "press", "drag", "draw", "sketch", "fill", "click_by_sight"})
 # How long preview marks stay on the screen; the list stays on the bar until the user answers.
 PREVIEW_MARK_S = 120.0
 # How long a preview can wait for "go ahead"; after that the screen has most likely moved on.
@@ -247,6 +247,7 @@ def instruction(call: Call, seen: Snapshot) -> str:
         "arrange_window": lambda: _ARRANGED.get(str(args["how"]), "Arrange {}").format(window),
         "sketch": lambda: f"Draw {clean(args['what'], 60)}",
         "draw": lambda: "Draw the shapes on the canvas",
+        "fill": lambda: f"Colour {clean(args['what'], 50)} {args['colour']} with the Fill tool",
         "drag": lambda: f"Drag from {clean(args['start'], 30)} to {clean(args['end'], 30)}",
         "remember": lambda: f'Remember "{clean(args["note"], 60)}"',
         "office": lambda: f"Run Office {clean(args['op'].replace('_', ' '), 40)}",
@@ -431,7 +432,8 @@ class Marker:
         window = seen.windows[call.args["window"] - 1] if "window" in call.args else seen.active
         element: Element | None = seen.element(call.args["element"]) if "element" in call.args else None
         target = Target(element.type, element.name, element.rect) if element else None
-        spot = self._desk.spot_by_sight(call.args["what"], seen) if call.tool == "click_by_sight" else None
+        by_sight = call.tool in {"click_by_sight", "fill"}
+        spot = self._desk.spot_by_sight(call.args["what"], seen) if by_sight else None
         return Planned(len(self.planned) + 1, call, instruction(call, seen), window, target, spot)
 
     @staticmethod
@@ -452,7 +454,7 @@ class Marker:
         if call.tool in {"switch_window", "move_window", "arrange_window"}:
             # The title bar: where a person would grab or look at the window.
             return Rect(window.rect.left, window.rect.top, window.rect.right, window.rect.top + TITLE_BAR_PX), "box"
-        if call.tool in {"scroll", "press", "draw", "sketch", "drag"}:
+        if call.tool in {"scroll", "press", "draw", "sketch", "fill", "drag"}:
             half = ARROW_BOX_PX // 2
             centre = window.rect.center
             return Rect(centre.x - half, centre.y - half, centre.x + half, centre.y + half), "arrow"

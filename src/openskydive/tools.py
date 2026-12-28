@@ -39,6 +39,11 @@ _ELEMENT = {"type": "string", "from": "elements"}
 _FIELD = {"type": "string", "from": "fields"}
 _SECRET_FIELD = {"type": "string", "from": "secret_fields"}
 _WINDOW = {"type": "string", "from": "windows"}
+# Plain colour names; the hands know which swatch of the paint app each one is.
+FILL_COLOURS = (
+    "black", "white", "gray", "light gray", "red", "dark red", "orange", "yellow", "gold", "light yellow", "green",
+    "light green", "blue", "light blue", "dark blue", "purple", "pink", "brown",
+)  # fmt: skip
 _SCREEN = {"type": "string", "from": "screens"}
 
 
@@ -114,6 +119,12 @@ TOOLS: dict[str, Tool] = {
         "line x1,y1 x2,y2; rect x1,y1 x2,y2; triangle x1,y1 x2,y2 x3,y3; poly x1,y1 x2,y2 ...; "
         "polygon x1,y1 x2,y2 x3,y3; circle cx,cy r; ellipse cx,cy rx,ry; arc cx,cy r a1 a2",
         {"shapes": _STR},
+    ),
+    "fill": Tool(
+        "colour one thing that is already on the sheet of a paint app, like a paint bucket; it takes the colour and "
+        "the tool itself and closes gaps in the outline. what: the thing or part, "
+        "such as the fish, the roof, the water, the background",
+        {"what": _SHORT, "colour": {"type": "string", "enum": list(FILL_COLOURS)}},
     ),
     "drag": Tool(
         "drag the mouse from start to end in the active window (each is 'x,y' in 0..1000 window coordinates "

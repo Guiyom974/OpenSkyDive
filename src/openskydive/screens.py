@@ -261,6 +261,10 @@ def mask_rects(image: Image.Image, region: Rect, blocked: Sequence[Rect]) -> Ima
     return masked
 
 
+# Pixels at each edge of a sheet that may belong to its frame.
+SHEET_FRAME = 3
+
+
 def _longest_run(flags: np.ndarray, max_gap: int = 16) -> tuple[int, int] | None:
     """Return ``(start, end)`` of the longest mostly-True slice, bridging gaps up to ``max_gap``."""
     indices = np.flatnonzero(flags)
@@ -279,6 +283,37 @@ def _longest_run(flags: np.ndarray, max_gap: int = 16) -> tuple[int, int] | None
     if cur_end - cur_start > best_end - best_start:
         best_start, best_end = cur_start, cur_end
     return best_start, best_end
+
+
+def find_sheet(image: Image.Image, region: Rect, ribbon_bottom: int | None = None) -> Rect | None:
+    """Return the whole sheet of a paint app inside ``region``, or ``None`` if there is no margin around it.
+
+    :func:`find_canvas` looks for white, so once the water is blue it takes the white fish for the sheet. This looks for
+    what does not have the colour of the margin instead. A few pixels at the edges are left out, as they belong to the
+    frame.
+    """
+    pixels = np.asarray(image.convert("RGB")).astype(np.int16)
+    height, width = pixels.shape[:2]
+    top = max(0, ribbon_bottom - region.top) if ribbon_bottom is not None else int(0.24 * height)
+    if width < 80 or height - top < 80:
+        return None
+    work = pixels[top:]
+    side = max(4, width // 100)
+    margin = np.concatenate((work[:, :side].reshape(-1, 3), work[:, -side:].reshape(-1, 3)))
+    colours, counts = np.unique(margin, axis=0, return_counts=True)
+    drawn = np.abs(work - colours[int(np.argmax(counts))]).max(axis=2) > 6
+    columns = _longest_run(drawn.mean(axis=0) >= 0.5, max_gap=2)
+    if columns is None or columns[0] == 0 or columns[1] == width:
+        return None
+    rows = _longest_run(drawn[:, columns[0] : columns[1]].mean(axis=1) >= 0.95, max_gap=2)
+    if rows is None or columns[1] - columns[0] < 0.2 * width or rows[1] - rows[0] < 0.2 * (height - top):
+        return None
+    return Rect(
+        region.left + columns[0] + SHEET_FRAME,
+        region.top + top + rows[0] + SHEET_FRAME,
+        region.left + columns[1] - SHEET_FRAME,
+        region.top + top + rows[1] - SHEET_FRAME,
+    )
 
 
 def find_canvas(image: Image.Image, region: Rect, ribbon_bottom: int | None = None) -> Rect:
@@ -345,6 +380,37 @@ def marked_crop(point: Point, bounds: Rect, size: int = 420, mask: Sequence[Rect
     for half, width, colour in ((31, 5, "white"), (30, 3, "magenta")):
         draw.rectangle((x - half, y - half, x + half, y + half), outline=colour, width=width)
     return image
+
+
+def marked_view(
+    point: Point, around: Rect, bounds: Rect, mask: Sequence[Rect] = (), *, margin: int = 120, longest: int = 640
+) -> Image.Image:
+    """Return a picture of all of ``around`` with the magenta square of :func:`marked_crop` at ``point``.
+
+    A close look at the middle of something large shows nothing but its colour: at the right spot inside a drawn fish
+    the decision model gave 0.29, and 0.98 once it saw the whole fish. The square is drawn after shrinking, so that it
+    always looks the same to the model.
+    """
+    region = bounds.intersect(
+        Rect(around.left - margin, around.top - margin, around.right + margin, around.bottom + margin)
+    )
+    image = mask_rects(capture(region), region, mask)
+    factor = min(1.0, longest / max(region.width, region.height))
+    if factor < 1.0:
+        size = (max(1, round(region.width * factor)), max(1, round(region.height * factor)))
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    x, y = round((point.x - region.left) * factor), round((point.y - region.top) * factor)
+    draw = ImageDraw.Draw(image)
+    for half, width, colour in ((31, 5, "white"), (30, 3, "magenta")):
+        draw.rectangle((x - half, y - half, x + half, y + half), outline=colour, width=width)
+    return image
+
+
+def is_plain(point: Point, bounds: Rect, half: int = 30) -> bool:
+    """Return whether there is only one colour around ``point``, so that a close look cannot tell what it belongs to."""
+    region = bounds.intersect(Rect(point.x - half, point.y - half, point.x + half, point.y + half))
+    pixels = np.asarray(capture(region))
+    return bool((pixels.max(axis=(0, 1)).astype(np.int16) - pixels.min(axis=(0, 1)) <= 6).all())
 
 
 def drawn_share(before: Image.Image, after: Image.Image, strokes: Sequence[Sequence[Point]], region: Rect) -> float:

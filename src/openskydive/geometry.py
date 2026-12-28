@@ -60,6 +60,15 @@ class Rect(NamedTuple):
             min(self.bottom, other.bottom),
         )
 
+    def union(self, other: Rect) -> Rect:
+        """Return the smallest rectangle that holds both."""
+        return Rect(
+            min(self.left, other.left),
+            min(self.top, other.top),
+            max(self.right, other.right),
+            max(self.bottom, other.bottom),
+        )
+
     def probe_points(self) -> list[Point]:
         """Return the middle and then eight points around it, to look for a spot that is not covered."""
         xs = (self.left + self.width // 2, self.left + self.width // 6, self.left + self.width * 5 // 6)
