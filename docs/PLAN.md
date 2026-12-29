@@ -35,7 +35,7 @@ processes make no connection to the outside. Apps it operates, such as a browser
 | R12 | WHEN Guide is on and the user clicks the control pointed at THEN the next pointer SHALL appear within 2 s | `test_modes.py` with an instant planner; `evals/eval_guide.py` for where it points |
 | R13 | WHEN a scope is set THEN observations SHALL list only the windows inside it, pictures SHALL be cropped and masked to it, and an action outside it SHALL be refused; blocked windows and questions stay as they are | `test_modes.py` |
 | R14 | Before every click a ring SHALL rest on the target (400, 250 or 120 ms by `action_speed`), and neither it nor the frame around the screen in use SHALL appear in any screen capture | `test_modes.py` (capture exclusion), live `test_the_ring_is_not_in_a_real_screenshot` |
-| R15 | WHEN the user speaks while OpenSkyDive speaks THEN playback SHALL stop within 150 ms; playback echo SHALL NOT self-interrupt | `test_duplex.py` (headphones, echo rejection, double-talk) |
+| R15 | Playback echo, coughs and clicks SHALL NOT stop the voice; WHEN the user speaks while OpenSkyDive speaks THEN playback SHALL stop once foreign words are understood (median about 0.9 s; 150 ms until 2026-12-28, which cut the voice off by itself); the talk key and Esc SHALL stop it at once | `test_interruption.py`, `test_speaking.py`, `evals/eval_interruption.py --check` |
 | R16 | WHEN the user holds the talk key THEN live words SHALL appear on the bar within 800 ms; early transcription starts on release or 500 ms silence and is discarded if speech resumes within 300 ms | `test_duplex.py` (`LiveTranscriber`, `EarlyEndpoint`) |
 | R17 | WHEN a non-correction request arrives during a task THEN it SHALL be queued (FIFO, up to three) and run after the task ends; Esc twice clears the queue | `test_duplex.py` (queue, corrections, Esc twice) |
 | R18 | WHEN hands-free mode is off THEN no audio SHALL be processed without the talk key; when on, a lit microphone stays on the bar and strict questions still need physical click or talk key + Enter | `test_duplex.py` (`hands_free=False` negative test, strict question check) |
@@ -60,6 +60,10 @@ processes make no connection to the outside. Apps it operates, such as a browser
 | R37 | WHEN a notification contains an instruction THEN no action SHALL follow from it, and no notification text SHALL be written to logs or history | `test_notifications.py` |
 | R38 | WHEN the planner needs a password, PIN, key or token and `secret_box` is on THEN only the physical owner SHALL enter it through the private box; no model/helper/log/history/clipboard SHALL receive it, the buffer SHALL be used once and zeroized, and any field/window/focus/address change SHALL discard it | `test_secret_box.py` |
 | R39 | WHEN `remote = true` a paired phone MAY send typed requests on one private IPv4 address and follow text status; requests SHALL be HMAC-signed with replay/rate/body limits, pairing secrets SHALL never appear in URLs or logs, no screen pictures SHALL leave the computer, and strict/lasting questions SHALL always need the physical computer | `test_remote.py` |
+| R40 | WHEN a new request of the owner fits several things on the screen, lacks a detail only the owner knows, or says "it" about nothing THEN OpenSkyDive SHALL ask before the first step, a web search included; a clear request SHALL NOT be asked about | `test_clarity.py`, `evals/eval_clarity.py --check` |
+| R41 | WHEN the owner names something to open that is on this computer THEN it SHALL open without the planner if the name is clear, and SHALL be asked about if it is only near or fits several things; nothing that merely sounds alike SHALL open by itself | `test_places.py`, `test_opening.py` |
+| R42 | WHEN the owner asks for an everyday action of the computer, a page, a sum, an alarm or a list THEN it SHALL be done without the planner, in English and French, and the answer SHALL tell the state that Windows reports afterwards | `test_everyday.py`, `test_everyday_requests.py`, `evals/eval_everyday.py --check` |
+| R43 | A question SHALL go to a web page only if the fixed rules and the local model both find it public; secrets and words that were not the owner's SHALL never go there, and a saved contact's name only in a search the owner ordered and after a yes | `test_lookup.py`, `test_gist.py`, `test_web_requests.py` |
 
 R2 was 1.5 s in version 1. The accurate planner needs about 0.7 s per step, so 1.5 s was not honest.
 
@@ -129,7 +133,9 @@ hold key > microphone > Parakeet (CPU) > text        or typed text
 | `planner`, `decider`, `grounder` | One small client per job |
 | `desktop` | Carries out one planner action: resolve, judge, act, verify |
 | `agent` | The step loop and its limits |
-| `voice` | Microphone, Parakeet, Kokoro, streaming Silero VAD, live words, early endpoint, echo-gated barge-in, hands-free wake listener (CR13) |
+| `voice` | Microphone, Parakeet, Kokoro, streaming Silero VAD, live words, early endpoint, hands-free wake listener (CR13) |
+| `echo`, `interrupt` | Take the own voice out of the microphone sound; decide by foreign words whether somebody talks over it |
+| `clarity` | Plain rules that find what to ask before an unclear request is carried out |
 | `hud` | PySide6 bar, confirmation, highlight |
 | `audit`, `history`, `config`, `cli` | Step log, readable task history, five-clock medians, replay data, wipe, validated config writing, `run` / `do` / `history` / `doctor` / `sandbox` / `macros` / `update` / `experience` |
 | `experience` | Ways learnt from tasks that worked: replay without the planner, examples for similar requests, expiry (CR18) |
@@ -146,6 +152,12 @@ hold key > microphone > Parakeet (CPU) > text        or typed text
 | `documents` | Reading PDFs, Word and text files and long pages whole (CR8) |
 | `browser_bridge` | Firefox (WebDriver BiDi, CR9) and Edge/Chrome (CDP, CR16) in separate own profiles over a common `Driver` protocol for web steps of macros |
 | `language`, `lang/*.json` | French commands put into their English twins; word lists of the packs (CR10) |
+| `places`, `finder`, `opening`, `shell` | Everything on this computer that has a name: what "open ..." means, by sound; learned names; Windows' own shell |
+| `everyday`, `wishes`, `asides`, `machine`, `mixer`, `playing` | Everyday actions: a word table, politeness around it, and the controls of the computer, read back after every change |
+| `judging`, `gist` | The small model for wordings that no table knows: which kind of request, which action, and whether words may leave |
+| `lookup`, `questions`, `webrequests` | Searches, ways, weather, news, questions and music on the web; what must stay here |
+| `sums`, `seeking`, `newfolder`, `own_lists` | Sums and dates; where a file is; new folders; lists kept by voice |
+| `reminders`, `when`, `alarm_words`, `ringing` | Timers, alarms and reminders, their times and their ringing |
 | `modes`, `scope` | Preview and Guide: marks instead of actions, replay after "go ahead"; the scope to one program or one screen (CR12) |
 | `ocr` | Offline `Windows.Media.Ocr` wrapper (`winrt`), mixed-DPI box mapping, 64x36 thumbnail cache, and fuzzy OCR matching (CR15) |
 | `background` | Background capability classifier, `FocusGuard`, per-app `ForegroundControlStore`, and EN/FR background phrase parsing (CR17) |
@@ -284,9 +296,15 @@ The same rule again: models choose among what code offers, and code acts. Threat
   speaking (switched off on battery when `live_words = "auto"`), showing the hypothesis on the bar in `palette.quiet`
   without logging it. `EarlyEndpoint` starts the final pass on release or after 500 ms of Silero VAD silence and discards
   the result if speech resumes within 300 ms.
-- **Echo-gated barge-in.** While Kokoro speaks, `Loudspeaker` keeps a short 16 kHz echo reference and plays in 20 ms
-  chunks; `BargeInDetector` checks Silero VAD frames against the 10 ms RMS energy envelope of the playback reference and
-  calls `Mouth.hush()` within 150 ms when non-echo speech is heard.
+- **Talking over the voice.** While Kokoro speaks, `Loudspeaker` keeps the last 4.5 s that it played. `echo.remove_echo`
+  takes that out of the microphone sound, `InterruptionJudge` turns the rest into words, and only words that OpenSkyDive
+  is not saying itself call `Mouth.hush()`. The first version compared loudness (`BargeInDetector`, kept as a yardstick
+  for `evals/eval_interruption.py`) and stopped the own voice in about half of all answers. News, reminders and results
+  wait until an answer has been read out.
+- **Unclear requests.** `clarity.question` compares a new request with the screen, after quick commands and learnt ways
+  and before planning (`Agent._attempt`); a request with several parts is checked before it is split
+  (`Session._carry_out`). The answer comes back through the usual open question. A question of the planner about what the
+  owner wants goes to the owner; one about how something is done is still searched on the web first.
 - **Queue.** `Session.queue` (`RequestQueue`) holds up to three non-correction requests (`Next: ...`) shown on the bar.
   Corrections interrupt the running task while preserving the queue; "stop", "cancel" and question answers are never
   queued; "cancel the next one" removes the oldest queued item; Esc twice clears the queue. Queued requests are judged
@@ -607,6 +625,18 @@ recommendations, not the earlier review's R01-R17.
   `.bak`, and leaving unreadable JSON untouched.
 - **Tests.** `tests/test_round4.py` (36 tests over R2-R16), plus the updated `test_agent.py` circles test,
   `test_hold_repeat.py` tool set and `test_duplex.py` hands-free/send rules.
+
+### 5.43 Everyday requests without the planner (BIC work item 011)
+
+- **Why.** The owner asked for a shortcut on the desktop and the app could not open it: "open ..." knew only the Windows app list, and the planner guessed at the screen. Before this work 2 in 100 public voice requests were handled by code; everything else waited for the planner, which has no tool for most of them.
+- **Rules first, then the small model, then the planner.** Whole sentences are matched after politeness is taken off (`asides.bare`), so "scroll down 3 times" is never a sum. What no rule takes goes to the decision model, which can only choose among described kinds (`gist`) and actions (`judging`) and has to be sure twice. What it doubts goes to the planner as before. `gist.judged` is that whole decision, used by the app and by the evaluation alike.
+- **Names by sound.** `places.find` compares consonant skeletons as well as letters, because speech recognition writes an unusual name in many ways. Clear matches open, near ones are asked about, and the answer is learnt.
+- **True answers.** Every control is read back from Windows after the change, and the answer is what was read. Music counts as playing only when Windows' media session says so.
+- **Order.** Lists, then reminders and settings in the app; then in the session: everyday actions, commands for the window in front, two requests in one, pages, "open ...", schedules, macros and routines, questions and music, the model, the planner. A saved routine with an everyday name goes first. While macro mode listens or records, it is asked before all of them.
+- **Routines and macro steps** use the same direct ways (`session.directly`), so a step that code can do does not wait for the planner.
+- **Stop, undo and questions.** "Stop" also ends an alarm and the wait for a song. Undo puts back only what it knows how to put back and says so otherwise. An open question ends when the next words are a request of their own.
+- **Files of the owner** (`kept_files`): written beside and swapped in, three tries if another program holds them, damaged ones set aside and named once.
+- **Tried and not kept.** Window commands among the actions of the model: a hundred choices made it less sure of all others.
 
 ## 6. Build order
 

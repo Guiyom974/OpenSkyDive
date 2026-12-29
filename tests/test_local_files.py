@@ -217,3 +217,23 @@ def test_the_session_offers_a_list_and_opens_the_chosen_one(home: dict[str, Path
     assert done.end == "done" and opened == [done.message.removeprefix("Opened ").rstrip(".")]
     assert session._open_file("open 2") is None  # the list is used up
     assert session._open_file("open notepad") is None
+
+
+def test_what_can_run_is_not_among_the_files_and_not_opened_from_the_internet(
+    home: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(os, "startfile", lambda path: opened.append(path), raising=False)
+    for name in ("bonus.pif", "bonus.url", "bonus.msc", "bonus.application", "bonus.chm"):
+        file = home["Downloads"] / name
+        file.write_bytes(b"x")
+        with pytest.raises(PermissionError):
+            open_file(file, roots(home))
+    script = home["Downloads"] / "bonus.py"
+    script.write_bytes(b"x")
+    Path(f"{script}:Zone.Identifier").write_text("[ZoneTransfer]\nZoneId=3\n", encoding="utf-8")
+    with pytest.raises(PermissionError, match="internet"):
+        open_file(script, roots(home))
+    assert opened == []
+    index = files.FileIndex(lambda: roots(home))
+    assert [found.path.name for found in index.files()] == ["bonus.py"]

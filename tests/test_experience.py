@@ -713,7 +713,9 @@ def session(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: ExperienceSt
     running.audit = Audit(tmp_path / "log")
     # Stand-ins for what start() makes: no request here is a workflow or a macro.
     workflow = SimpleNamespace(run=lambda *_a: None, update_contacts=lambda _c: None)
-    macros = SimpleNamespace(store=SimpleNamespace(load=dict), handle=lambda *_a: None, did=lambda *_a: None)
+    macros = SimpleNamespace(
+        store=SimpleNamespace(load=dict), expects=lambda *_a: False, handle=lambda *_a: None, did=lambda *_a: None
+    )
     running._decider = Judge()  # type: ignore[assignment] - a decider stand-in
     running._workflow = workflow  # type: ignore[assignment] - a workflow stand-in
     running.macros = macros  # type: ignore[assignment] - a macro mode stand-in

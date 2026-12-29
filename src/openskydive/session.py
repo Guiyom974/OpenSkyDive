@@ -20,32 +20,41 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, cast
 
 import httpx
+from comtypes import COMError
 
 from openskydive import (
     agents_voice,
     apps,
+    clarity,
     deixis,
     direct,
     documents,
+    errands,
     experience,
     files,
+    gist,
     inputs,
+    judging,
     language,
     lookout,
     macro_words,
     mcp_host,
     modes,
     notifications,
+    places,
     repeat,
     routines,
     schedule,
     scope,
     screens,
+    shell,
+    typed_undo,
     win32,
     windows,
+    wishes,
 )
 from openskydive import background as bg
 from openskydive.agent import UNANSWERED, Agent, Hands, Result, Step, describe_call, progress, review_result, target_of
@@ -62,8 +71,10 @@ from openskydive.desktop import Desktop, EffectStatus, Interface, Outcome, Quest
 from openskydive.downloads import default_roots
 from openskydive.engine import ALL_MODELS, HOLO, PLANNER_SLOT, VISION_SLOT, Engine, ModelSpec, free_vram_mib
 from openskydive.errands import Mail, Note, Writer
+from openskydive.everyday import Everyday
 from openskydive.execution import WAIT_S, DesktopBusy, ExecutionLease, ReviewRequired
 from openskydive.extract import ModelChooser
+from openskydive.finder import Finder, LearnedNames
 from openskydive.geometry import Layout, Rect
 from openskydive.grounder import Grounder
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
@@ -81,7 +92,9 @@ from openskydive.lineup import (
     plan_lineup,
     port_of,
 )
+from openskydive.lookup import Lookup
 from openskydive.loopback import brain_base_url, local_client
+from openskydive.machine import Machine
 from openskydive.macro_maker import Maker
 from openskydive.macro_mode import MacroMode
 from openskydive.macro_run import MacroRunner, MacroTools, Pause, Turn
@@ -89,7 +102,9 @@ from openskydive.macros import Macro, MacroStore, outline, step_text
 from openskydive.memory import MemoryStore
 from openskydive.modes import Marker, Mode, Planned, Preview
 from openskydive.ocr import OCR_MIN_CONTROLS, Ocr, OcrError
+from openskydive.opening import Opener, why_not
 from openskydive.paths import DATA_DIR, EXPERIENCE_PATH, HISTORY_PICTURES_DIR, LOG_DIR
+from openskydive.places import Place
 from openskydive.planner import Planner, Situation
 from openskydive.policy import OUTWARD, Policy, Tier, holds_secret, is_ordinary_action, is_safe_watch_target
 from openskydive.recent import Recent
@@ -103,6 +118,7 @@ from openskydive.tools import Call, Choices
 from openskydive.uia import Uia, UiaError
 from openskydive.waiver import Waiver
 from openskydive.webdesk import WebDesk
+from openskydive.webrequests import WebRequests
 from openskydive.workflow import Workflow
 
 log = logging.getLogger(__name__)
@@ -112,8 +128,12 @@ D = TypeVar("D", bound=Desktop)
 # How many finished requests "save the last three requests as a routine" can reach back to.
 REMEMBERED = 10
 MAX_QUEUED = 3
+# "Open this, open that and turn it up": more parts than this are a plan of their own.
+MAX_PARTS = 5
 # A whole web page from the brain takes under a minute at about 150 tokens per second.
 BRAIN_TIMEOUT_S = 120.0
+# Reading the app list again takes a second or two, so one name that nobody knows does not do it each time.
+KEEP_APPS_S = 60.0
 # Output of a Magnitude server that the app started; its run log, not content.
 BRAIN_LOG = DATA_DIR / "log" / "brain-server.log"
 # How long the screen is watched after a coding agent finishes, and how much must change to call it changed (R11).
@@ -257,6 +277,12 @@ def _known_folder(name: str) -> Path | None:
     return next((root for root in default_roots() if root.name.casefold() == name.casefold()), None)
 
 
+def _drives_and_home() -> list[Path]:
+    """Return where folders can be opened by name, besides the user's own: the drives and the home folder."""
+    home = shell.folder_of("home")
+    return [*(Path(drive.root) for drive in shell.drives()), *([home] if home is not None else [])]
+
+
 class _Recorded:
     """Passes confirmations on to the interface and records the answers.
 
@@ -333,6 +359,44 @@ class _Recorded:
             self._audit.confirmation(strict, approved)
 
 
+class _Hands:
+    """The desktop for everyday requests, made only when one of them has to open something."""
+
+    def __init__(self, make: Callable[[], Desktop]) -> None:
+        self._make = make
+
+    def open_place(self, place: places.Place, *, named: bool) -> Outcome:
+        """Open ``place`` as :meth:`openskydive.desktop.Desktop.open_place` does."""
+        return self._make().open_place(place, named=named)
+
+    def undo_typed(self) -> Outcome | None:
+        """Put back the text a task typed over, as :meth:`openskydive.desktop.Desktop.undo_typed` does (CR59)."""
+        put_back: Callable[[], Outcome | None] | None = getattr(self._make(), "undo_typed", None)
+        return put_back() if callable(put_back) else None
+
+
+class _Asks:
+    """Asks the owner the questions of an everyday request, and keeps each answer in the history.
+
+    A pause of confirmations is for the steps of a task; it never answers "Restart the computer?".
+    """
+
+    def __init__(self, interface: Interface, audit: Audit) -> None:
+        self._interface, self._audit = interface, audit
+
+    def confirm(self, question: Question) -> bool:
+        """Ask the owner and return whether they said yes."""
+        return _Recorded(self._interface, self._audit).confirm(question)
+
+
+def _window_in_front() -> int:
+    """Return the window the owner works in, also while they type a request into the bar; 0 if there is none."""
+    own = frozenset({os.getpid()})
+    if front := windows.foreground(own):
+        return front
+    return next((window.hwnd for window in windows.list_windows(own) if not window.minimized), 0)
+
+
 class _MacroHands:
     """What macro mode needs from the computer, for one request."""
 
@@ -340,12 +404,13 @@ class _MacroHands:
         self,
         session: Session,
         interface: Interface,
-        on_step: Callable[[Step], None],
+        on_step: Callable[[Step], None] | None,
         tell: Callable[[str], None],
         request: str,
     ) -> None:
-        self._session, self._interface, self._on_step, self._tell = session, interface, on_step, tell
-        self._request = request
+        self._session, self._interface, self._tell, self._request = session, interface, tell, request
+        # The interface's own, and the one that keeps each step in the history first.
+        self._shows_step, self._on_step = on_step, session._recorder(on_step)
 
     def front_sheet(self) -> SheetRef | None:
         return find_sheet(self._session.hands(WebDesk, Policy(self._request), self._interface).front_address())
@@ -366,8 +431,21 @@ class _MacroHands:
         def noted(turn: Turn, seconds: float) -> None:
             self._session.audit.turn(turn.index, turn.row, turn.state, seconds)
 
+        # A step without placeholders is the owner's own words, so it goes the way it goes when it is said. What a
+        # cell or a page filled in is not, and stays with the planner and its rules.
+        own_words = {step.text for _, step in outline(macro) if step.do == "request" and "{" not in step.text}
+
         def by_agent(request: str) -> Result:
-            return self._session.agent(desk, self._on_step, self._tell, steerable=False).run(request)
+            def planned(goal: str, _said: str, *, already: Sequence[str] = ()) -> Result:
+                agent = self._session.agent(desk, self._on_step, self._tell, steerable=False)
+                return agent.run(goal, already=already) if already else agent.run(goal)
+
+            direct = (
+                self._session.directly(request, self._interface, self._shows_step, self._tell, planned)
+                if request in own_words
+                else None
+            )
+            return direct or planned(request, request)
 
         runner = MacroRunner(
             desk, by_agent, self._session.guard, self._tell, self._session.pause, noted, self._session.macro_tools()
@@ -393,6 +471,8 @@ class Session:
     background: bool = False
     background_active: bool = False
     background_app: str = ""
+    # Saved macros and what is being recorded; there from start() on.
+    macros: MacroMode | None = None
     # The mode the last request ran in. An answer to its question or a correction of it runs in the same one, so a
     # one-off "show me first" never turns into acting when the user answers "which files?".
     last_mode: Mode = "act"
@@ -431,7 +511,6 @@ class Session:
         # The request and program of the way the last request used or kept, for "forget how you did that".
         self._last_way: tuple[str, str] | None = None
         self.recent = Recent()
-        self.macros: MacroMode | None = None
         # Holds a running macro between two steps; used from the interface thread.
         self.pause = Pause()
         self.macro_running = False
@@ -485,7 +564,31 @@ class Session:
         )
         # Called when the user asks to view the full answer of the last coding-agent run (CR26).
         self.on_agent_result: Callable[[agents_voice.AgentAnswer], None] = lambda _answer: None
-        self.file_index = files.FileIndex(lambda: self._folders())
+        self.file_index = files.FileIndex(lambda: self._folders(), more_folders=_drives_and_home)
+        self._apps_read = 0.0
+        self._opener = Opener(
+            Finder(
+                lambda: places.collect(self._installed),
+                lambda: [found.path for found in self.file_index.files()],
+                folders=lambda: self.file_index.folders(),
+                refresh=self._look_again,
+                learned=LearnedNames(),
+            )
+        )
+        machine = Machine()
+        self.everyday = Everyday(
+            machine,
+            window=_window_in_front,
+            is_app=self._opener.app_called,
+            app_seen=self._opener.app_seen,
+            folder=self._opener.folder_called,
+        )
+        self.web = WebRequests(
+            self._opener.app_called,
+            machine.track,
+            private=lambda: tuple(self.config.contacts),
+            check=lambda: self.guard.check_running(),
+        )
         # Called from the scheduler's thread with a schedule that is due; returns whether the interface took it (CR6).
         self.on_due: Callable[[schedule.Due], bool] = lambda _due: False
         self._scheduler = schedule.Scheduler(
@@ -546,7 +649,8 @@ class Session:
             uia_future = pool.submit(Uia)
             self.engine.start(wanted, free_mib=free_mib)
             self._uia = uia_future.result()
-            self._installed = index.result()
+            self._installed, self._apps_read = index.result(), time.monotonic()
+        self.file_index.prepare()
         if lineup is not None and "brain" in lineup.start:
             self._start_brain(lineup.brain_reserve_mib)
         holo = self.engine.client("holo")
@@ -744,6 +848,8 @@ class Session:
         def _warm_decider() -> DeciderError | None:
             try:
                 decider.route("hello", [])
+                if type(decider) is Decider:
+                    judging.which("hello", decider)  # its long list of actions is slow only the first time
                 return None
             except DeciderError as exc:
                 return exc
@@ -796,6 +902,7 @@ class Session:
         self._request_origin = origin
         self._request_lang = lang
         self._control = control
+        self._was_everyday = False
         try:
             # The one root of every request, also of a schedule or a phone: its routines, macros and plans run under it.
             with self.execution.enter(origin or "owner", wait_s=WAIT_S, check=self.guard.check_running) as driver:
@@ -810,6 +917,11 @@ class Session:
                     result = self._run_task_body(
                         goal, interface, on_step, on_plan, said, shown, hear_ms, background, origin
                     )
+                    everyday: Everyday | None = getattr(self, "everyday", None)
+                    if everyday is not None and not origin and not self._was_everyday:
+                        # "Undo that" and "what did you just do?" are about this one now.
+                        everyday.forget()
+                        everyday.remember(shown or self._request_said or goal, result.message)
                     # Centrally lock ExecutionLease for every route that returns requires_review (CR52).
                     if result.requires_review and self.execution.review is None:
                         ask(result.message)
@@ -853,17 +965,16 @@ class Session:
         if control is not None and (change := control.latest_change()) is not None:
             spoken.add(change.said)
             root = change.constraints if change.constraints is not None else root
+        contacts = tuple(self.config.contacts)
         if root is None:
-            if self._request_origin:
-                return Policy(words, self.config.blocked_windows, origin=self._request_origin)
-            return Policy(words, self.config.blocked_windows)
+            return Policy(words, self.config.blocked_windows, origin=self._request_origin, contacts=contacts)
         # The words of the request itself are not read again: a correction may have lifted what they ruled out.
         added = approved if said in spoken else words
         if added:
             root = root.combined(Constraints().update(added))
-        if self._request_origin:
-            return Policy(words, self.config.blocked_windows, origin=self._request_origin, constraints=root)
-        return Policy(words, self.config.blocked_windows, constraints=root)
+        return Policy(
+            words, self.config.blocked_windows, origin=self._request_origin, constraints=root, contacts=contacts
+        )
 
     def _run_task_body(
         self,
@@ -968,13 +1079,18 @@ class Session:
                 return self._carry_out(request, words, interface, on_step, tell, already=already)
             return self._carry_out(request, words, interface, on_step, tell)
 
-        def nested_carry_out(request: str, words: str) -> Result:
+        def nested_carry_out(request: str, words: str, *, already: Sequence[str] = ()) -> Result:
             # A routine part is nested in the task that runs the routine: its agent leaves the task's control open.
             self._nested_agents = getattr(self, "_nested_agents", 0) + 1
             try:
-                return self._carry_out(request, words, interface, on_step, tell)
+                return carry_out(request, words, already=already)
             finally:
                 self._nested_agents -= 1
+
+        def routine_part(request: str, words: str) -> Result:
+            # What is done without the planner when it is said is done without it in a routine too.
+            direct = self.directly(request, interface, on_step, tell, nested_carry_out)
+            return direct or nested_carry_out(request, words)
 
         # CR55: bounded in-memory resume when the owner says "continue"/"resume" after an interrupted/failed task.
         if alone and not origin and mode == "act" and wants_resume(goal):
@@ -1019,8 +1135,22 @@ class Session:
             self.audit.result(result, time.perf_counter() - started)
             return result
         self.last_mode = "act"
+        # A macro or a routine of the owner's own goes first, also if it is called "good morning".
+        # What macro mode waits for, a description or "save it", reaches it word for word.
+        for_macros = alone and self.macros is not None and self.macros.expects(goal)
+        has_everyday = alone and not origin and not for_macros and getattr(self, "everyday", None) is not None
+        if has_everyday and not self._runs_saved(goal) and schedule.understand(goal) is None:
+            direct_way = (
+                self._everyday(goal, shown, interface, on_step, hear_ms)
+                or self._in_front(goal, shown, carry_out)
+                or self._in_turn(goal, shown, interface, on_step, hear_ms, carry_out, tell)
+            )
+            if direct_way is not None:
+                self._keep(goal, direct_way)
+                self.audit.result(direct_way, time.perf_counter() - started)
+                return direct_way
         # An answer comes with the request it belongs to, and the job then starts again with it.
-        if not origin and (alone or "(You asked:" in goal):
+        if not origin and not for_macros and (alone or "(You asked:" in goal):
             words = goal if said is None else said
             by_job = self.jobs.handle(goal, words, interface, tell, nested_carry_out, origin)
             if by_job is not None:
@@ -1028,7 +1158,26 @@ class Session:
                     self._finished.append(None)  # a routine cannot repeat a job
                 self.audit.result(by_job, time.perf_counter() - started)
                 return by_job
-        about_schedules = (self._schedule(goal) or self._open_file(goal, interface)) if alone else None
+        # "Show me pictures of red pandas" is for the web and not the name of a folder; "play ..." may be a file here.
+        on_the_web = None
+        if has_everyday and not self._runs_saved(goal) and schedule.understand(goal) is None:
+            on_the_web = self._on_the_web(goal, shown, interface, on_step, tell, hear_ms, carry_out, late=False)
+        if on_the_web is not None:
+            self._keep(goal, on_the_web)
+            self.audit.result(on_the_web, time.perf_counter() - started)
+            return on_the_web
+        # An answer to "Which one do you mean?" comes with the request too.
+        by_name = None
+        if not origin and not for_macros:
+            by_name = self._open(goal, said, interface, on_step, hear_ms, alone=alone)
+        if by_name is not None:
+            if alone:
+                self._keep(goal, by_name)
+            elif by_name.end == "done" and by_name.steps:
+                self._finished.append(None)
+            self.audit.result(by_name, time.perf_counter() - started)
+            return by_name
+        about_schedules = self._schedule(goal) if alone else None
         about_macros = self._macro(goal, interface, on_step, tell) if alone and not about_schedules else None
         command = (
             routines.understand(goal, list(self.routines.load()))
@@ -1040,7 +1189,20 @@ class Session:
         elif about_macros:
             result = about_macros
         elif command:
-            result = self._routine(command, nested_carry_out, tell)
+            result = self._routine(command, routine_part, tell)
+        elif (
+            has_everyday
+            and (asked := self._on_the_web(goal, shown, interface, on_step, tell, hear_ms, carry_out)) is not None
+        ):
+            result = asked
+            self._keep(goal, result)
+        elif (
+            has_everyday
+            and (judged := self._judged(goal, shown, interface, on_step, tell, hear_ms, carry_out=carry_out))
+            is not None
+        ):
+            result = judged
+            self._keep(goal, result, again=False)  # the same words may be understood differently in a routine
         else:
             said_words = goal if said is None else said
             result = carry_out(goal, said_words)
@@ -1058,6 +1220,50 @@ class Session:
                 self.macros.did(goal, result)
         self.audit.result(result, time.perf_counter() - started)
         return result
+
+    def _keep(self, goal: str, result: Result, *, again: bool = True) -> None:
+        """Keep a request that was carried out without the planner for a routine and for the macro being recorded.
+
+        Args:
+            goal: The request by itself.
+            result: How it ended.
+            again: Whether the same words surely do the same in a routine.
+        """
+        if result.end == "done" and result.steps:
+            self._finished.append(goal if again else None)
+        if self.macros:
+            self.macros.did(goal, result)
+
+    def directly(
+        self,
+        goal: str,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        tell: Callable[[str], None],
+        carry_out: Callable[..., Result],
+    ) -> Result | None:
+        """Carry out one part of a routine or a macro without the planner, as when the owner says it by itself.
+
+        Args:
+            goal: The part, in the owner's own words.
+            interface: Asks for confirmations.
+            on_step: Called after every step.
+            tell: Called with a short description before a page is read.
+            carry_out: The planner, for what a part of the part needs.
+
+        Returns:
+            The result, or ``None`` if the planner has to do it.
+        """
+        if getattr(self, "everyday", None) is None or self._runs_saved(goal) or schedule.understand(goal) is not None:
+            return None
+        return (
+            self._everyday(goal, None, interface, on_step, 0.0)
+            or self._in_front(goal, None, carry_out)
+            or self._in_turn(goal, None, interface, on_step, 0.0, carry_out, tell)
+            or self._on_the_web(goal, None, interface, on_step, tell, 0.0, carry_out, late=False)
+            or self._open(goal, None, interface, on_step, 0.0, alone=True)
+            or self._on_the_web(goal, None, interface, on_step, tell, 0.0, carry_out)
+        )
 
     def _remember_resume(self, goal: str, said: str, result: Result, origin: str) -> None:
         """Keep a sanitized 10-min RAM-only resume note when an owner task stops/fails after >=1 step (CR55)."""
@@ -1304,7 +1510,8 @@ class Session:
         if self._request_constraints is not None:
             # "Go ahead, but don't send it" may add to what the previewed request ruled out.
             restricted = restricted.combined(self._request_constraints)
-        rules = Policy(preview.said, self.config.blocked_windows, constraints=restricted)
+        contacts = tuple(self.config.contacts)
+        rules = Policy(preview.said, self.config.blocked_windows, constraints=restricted, contacts=contacts)
         desk = self.hands(Desktop, rules, interface)
         record = self._recorder(on_step)
         steps: list[Step] = []
@@ -1546,7 +1753,342 @@ class Session:
         store.save([renewed if s == target else s for s in found])
         return Result("done", f'"{target.name}" runs until {renewed.expires:%d %B %Y}.')
 
-    def _open_file(self, request: str, interface: Interface | None = None) -> Result | None:
+    def knows_everyday(self, *said: str, meanwhile: bool = False) -> bool:
+        """Return whether the owner's words, in any of the wordings ``said``, are an everyday request for certain.
+
+        Args:
+            said: The words as they were said, and in English.
+            meanwhile: Count only what can be done while a task runs.
+        """
+        everyday: Everyday | None = getattr(self, "everyday", None)
+        if everyday is None or self.mode != "act":
+            return False
+        if any(self._runs_saved(text) or (self.macros and self.macros.expects(text)) for text in dict.fromkeys(said)):
+            return False
+        return everyday.knows(said, meanwhile=meanwhile)
+
+    def meanwhile(self, said: Sequence[str], interface: Interface, lang: str = "") -> Result | None:
+        """Do something small for the owner while a task runs: "turn it down", "what time is it".
+
+        It needs neither the mouse nor a window, so the task goes on undisturbed; ``None`` if it is nothing like that.
+        """
+        if not self.knows_everyday(*said, meanwhile=True):
+            return None
+        asks = _Asks(interface, self.audit)
+        return self.everyday.handle(said, None, asks, lambda _step: None, french=lang == "fr")
+
+    def _everyday(
+        self,
+        goal: str,
+        shown: str | None,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        hear_ms: float,
+    ) -> Result | None:
+        """Carry out an everyday request such as "turn it down" at once; ``None`` if ``goal`` is something else."""
+        everyday: Everyday | None = getattr(self, "everyday", None)
+        if everyday is None:
+            return None
+        said = (shown, goal) if shown else (goal,)
+        result = everyday.handle(
+            said,
+            _Hands(lambda: self.hands(Desktop, self.policy(goal), interface)),
+            _Asks(interface, self.audit),
+            self._recorder(on_step),
+            french=self._request_lang == "fr",
+            hear_ms=hear_ms,
+            limited=self.scope is not None,
+        )
+        self._was_everyday = result is not None
+        return result
+
+    def _in_front(self, goal: str, shown: str | None, carry_out: Callable[..., Result]) -> Result | None:
+        """Do something with the window or page in front, "put this on the left"; ``None`` if ``goal`` is not that."""
+        for said in filter(None, (shown, goal)):
+            wanted = wishes.meant(said) or ()
+            if len(wanted) == 1 and (command := wishes.IN_FRONT.get(wanted[0].do)):
+                return self._do_in_front(command, said, self._request_lang == "fr" or wanted[0].french, carry_out)
+        return None
+
+    def _do_in_front(self, command: str, said: str, french: bool, carry_out: Callable[..., Result]) -> Result:
+        """Carry out the plain ``command`` that ``said`` stands for; the policy goes by the words that were said."""
+        # "Undo that" and "a little more" are about the window now, and no longer about the volume from before.
+        self._was_everyday = False
+        result = carry_out(command, said)
+        # The app translates what it recognised as French itself; these words were French to the word table only.
+        if french and self._request_lang != "fr":
+            result = replace(result, message=language.reply(result.message, "fr"))
+        return result
+
+    def _on_the_web(
+        self,
+        goal: str,
+        shown: str | None,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        tell: Callable[[str], None],
+        hear_ms: float,
+        carry_out: Callable[..., Result],
+        *,
+        late: bool = True,
+    ) -> Result | None:
+        """Search, answer or play on the web; ``None`` if ``goal`` is about something else.
+
+        Args:
+            goal: The request.
+            shown: The words that were said, if ``goal`` is a translation; a site gets them and not the translation.
+            interface: Asks for confirmations.
+            on_step: Called after every step.
+            tell: Called with a short description before a page is read.
+            hear_ms: How long hearing the request took.
+            carry_out: The planner, which clicks the first result.
+            late: Whether everything on this computer was tried already, so that music and questions count too.
+        """
+        web: WebRequests | None = getattr(self, "web", None)
+        wanted = web.wants(*filter(None, (shown, goal))) if web is not None else None
+        if wanted is None or (wanted[0].kind in {"play", "facts"} and not late):
+            return None
+        found, said = wanted
+        decider = getattr(self, "_decider", None)
+        # Two locks: the fixed rules let the question through, and the small model must agree. No model is no yes.
+        if found.kind == "facts" and not (type(decider) is Decider and gist.may_leave(said, decider)):
+            log.info("a question stays on this computer: its answer may be private")
+            return None
+        return self._visit(found, said, goal, interface, on_step, tell, hear_ms, carry_out)
+
+    def _visit(
+        self,
+        found: Lookup,
+        said: str,
+        goal: str,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        tell: Callable[[str], None],
+        hear_ms: float,
+        carry_out: Callable[..., Result],
+    ) -> Result | None:
+        """Open the page of ``found`` and read, show or play what is there; ``None`` if it names somebody they know.
+
+        Args:
+            found: The page.
+            said: The words that it was understood from.
+            goal: The request, for the planner.
+            interface: Asks for confirmations.
+            on_step: Called after every step.
+            tell: Called with a short description before a page is read.
+            hear_ms: How long hearing the request took.
+            carry_out: The planner, which clicks the first result.
+        """
+        web: WebRequests | None = getattr(self, "web", None)
+        if web is None or web.keeps_here(found):
+            return None
+        if self._request_lang == "fr":
+            found = replace(found, french=True)
+        opener: Opener | None = getattr(self, "_opener", None)
+        if found.kind == "play" and not found.site and opener is not None and opener.has(found.about):
+            # A game, a song or a film of the owner's own.
+            return self._open(f"open {found.about}", None, interface, on_step, hear_ms, alone=True)
+        hands, record = self.hands(Desktop, self.policy(said), interface), self._recorder(on_step)
+        if found.kind == "play":
+
+            def start_first(done: str) -> Result:
+                return carry_out(goal, goal, already=[done])
+
+            return web.play(found, hands, record, start_first, hear_ms=hear_ms)
+        if found.kind in {"weather", "facts"} and self._workflow is not None:
+            result = self._workflow.look_up(said, found.site.casefold(), found.about, hands, record, tell)
+            if result.end == "fail" and result.steps and result.steps[-1].outcome.status == "ok":
+                told = (
+                    "La page est ouverte, mais je n'ai pas pu la résumer."
+                    if found.french
+                    else "The page is open, but I could not put it into words."
+                )
+                return replace(result, message=told)
+            return result
+        return web.show(found, hands, record, hear_ms=hear_ms)
+
+    def _judged(
+        self,
+        goal: str,
+        shown: str | None,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        tell: Callable[[str], None],
+        hear_ms: float,
+        *,
+        carry_out: Callable[..., Result],
+    ) -> Result | None:
+        """Carry out a request in unusual words, "nap time, computer" or "is it coat weather in Oslo".
+
+        Only the small decision model is asked: what is sure enough was measured with that one. It first says what
+        kind of request it is, so a task for a program goes to the planner without a second question.
+
+        Returns:
+            The result, or ``None`` if the model is in doubt or the request is one for the planner.
+        """
+        decider = getattr(self, "_decider", None)
+        if type(decider) is not Decider:
+            return None
+        said = shown or goal
+        wish = gist.judged(said, decider)
+        if wish is None:
+            return None
+        if isinstance(wish, Lookup):
+            log.info("request for the web by judgement: %s", wish.kind)
+            return self._visit(wish, said, goal, interface, on_step, tell, hear_ms, carry_out)
+        log.info("everyday request by judgement: %s", wish.do)
+        french = self._request_lang == "fr" or wish.french or clarity.is_french(said.casefold())
+        if command := wishes.IN_FRONT.get(wish.do):
+            return self._do_in_front(command, said, french, carry_out)
+        result = self.everyday.do(
+            (wish,),
+            said,
+            _Hands(lambda: self.hands(Desktop, self.policy(goal), interface)),
+            _Asks(interface, self.audit),
+            self._recorder(on_step),
+            french=french,
+            hear_ms=hear_ms,
+            limited=self.scope is not None,
+        )
+        self._was_everyday = result is not None
+        return result
+
+    def _in_turn(
+        self,
+        goal: str,
+        shown: str | None,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        hear_ms: float,
+        carry_out: Callable[..., Result],
+        tell: Callable[[str], None],
+    ) -> Result | None:
+        """Carry out "open Spotify and set the volume to 30" part by part, if each part is one that needs no planner.
+
+        What a part leaves undone goes to the planner, together with what was done already.
+        """
+        opener: Opener | None = getattr(self, "_opener", None)
+        if opener is None or opener.knows(goal):
+            return None
+        web: WebRequests | None = getattr(self, "web", None)
+        # "Open YouTube and search for cats" is one request, and so is "who are Simon and Garfunkel".
+        if web is not None and web.wants(*filter(None, (shown, goal))):
+            return None
+        parts = wishes.parts(goal)
+        if not 2 <= len(parts) <= MAX_PARTS:
+            return None
+        opens = False
+        for place, part in enumerate(parts):
+            if self.knows_everyday(part) or (web is not None and web.wants(part)):
+                opens = False
+            elif opener.knows(part):
+                opens = True
+            elif opens and opener.knows(f"open {part}"):
+                parts[place] = f"open {part}"  # "open Spotify and Notepad"
+            else:
+                return None
+        steps: list[Step] = []
+        told: list[str] = []
+
+        def record(step: Step) -> None:
+            steps.append(step)
+            if on_step is not None:
+                on_step(step)
+
+        try:
+            for place, part in enumerate(parts):
+                heard, self._steps_before = 0.0 if place else hear_ms, len(steps)
+                result = (
+                    self._everyday(part, None, interface, record, heard)
+                    or self._in_front(part, None, carry_out)
+                    or self._on_the_web(part, None, interface, record, tell, heard, carry_out, late=False)
+                    or self._open(part, None, interface, record, heard, alone=True)
+                    or self._on_the_web(part, None, interface, record, tell, heard, carry_out)
+                )
+                if result is None or result.end == "ask":
+                    if not place:
+                        return None
+                    done = [f"Already done (do not repeat): {earlier}" for earlier in parts[:place]]
+                    self._steps_before = 0
+                    rest = carry_out(goal, goal, already=done)
+                    return replace(rest, steps=[*steps, *rest.steps])
+                told.append(result.message)
+                if result.end != "done":
+                    return replace(result, message=" ".join(told), steps=steps)
+        finally:
+            self._steps_before = 0
+        return Result("done", " ".join(told), steps)
+
+    def _open(
+        self,
+        goal: str,
+        said: str | None,
+        interface: Interface,
+        on_step: Callable[[Step], None] | None,
+        hear_ms: float,
+        *,
+        alone: bool,
+    ) -> Result | None:
+        """Open what ``goal`` names, whatever kind of thing it is; ``None`` if it is about something else.
+
+        Args:
+            goal: The request, or an earlier one with the question and its answer.
+            said: Only the owner's own words, when ``goal`` has others too.
+            interface: Asks for confirmations.
+            on_step: Called after the step that opened something.
+            hear_ms: How long hearing the request took.
+            alone: Whether ``goal`` is a request by itself, without a question or an answer.
+        """
+        opener: Opener | None = getattr(self, "_opener", None)
+        if not alone and "(You asked:" not in goal:
+            return None
+        if alone and schedule.understand(goal) is not None:
+            return None
+        if opener is None:
+            return self._open_file(goal, interface, on_step) if alone else None
+        if alone and self._runs_saved(goal):
+            return None
+        wanted = files.understand(goal) if alone else None
+        # "Open 2" is about the list that was just shown, and an age tells files apart but not apps or folders.
+        if alone and (files.choice(goal) is not None or (wanted is not None and wanted.by_time)):
+            if about_file := self._open_file(goal, interface, on_step):
+                return about_file
+            wanted = None
+
+        def by_name(*, may_ask: bool, tell_missing: bool = True) -> Result | None:
+            return opener.handle(
+                goal,
+                self.hands(Desktop, self.policy(goal if said is None else said), interface),
+                self._recorder(on_step),
+                french=self._request_lang == "fr",
+                hear_ms=hear_ms,
+                may_ask=may_ask and self.scope is None,
+                tell_missing=tell_missing,
+            )
+
+        if wanted is None:
+            return by_name(may_ask=True)
+        # A kind of file was named: a list of those files is a better answer than a question about names.
+        # Whatever came of a thing that was found is the end of it, above all a no and a stop.
+        return by_name(may_ask=False, tell_missing=False) or self._open_file(goal, interface, on_step)
+
+    def _look_again(self) -> bool:
+        """Read the apps and files again for a request that found nothing; return whether anything was read."""
+        newer = self.file_index.renew()
+        if time.monotonic() - self._apps_read > KEEP_APPS_S:
+            try:
+                self._installed, self._apps_read = apps.installed() or self._installed, time.monotonic()
+                newer = True
+            except (OSError, COMError) as exc:
+                log.warning("the app list cannot be read again: %s", type(exc).__name__)
+        return newer
+
+    def _open_file(
+        self,
+        request: str,
+        interface: Interface | None = None,
+        on_step: Callable[[Step], None] | None = None,
+    ) -> Result | None:
         """Open a file of the user's by its name, or offer a short list (CR7); ``None`` if not about a file."""
         number = files.choice(request)
         wanted = None if number is not None else files.understand(request)
@@ -1562,6 +2104,8 @@ class Session:
         else:
             assert wanted is not None  # noqa: S101 - checked above
             found = index.search(wanted)
+            if not found and not wanted.says_file:
+                return None  # "the weather today" is not about a file
             if not found:
                 return Result("fail", "I found no such file in Documents, Desktop or Downloads.")
             winner = files.clear_winner(found, wanted)
@@ -1578,31 +2122,28 @@ class Session:
                 return Result("done", f"Which one? Say open 1 to {count}.", detail=files.describe(found), stays=True)
             path = winner.path
         index.offered = []
-        if self.scope is not None:
-            if self.scope.kind == "program" and files.opener_of(path) != self.scope.key:
-                return Result("fail", f"{self.scope.refusal()}.")
-            if (
-                self.scope.kind == "screen"
-                and interface is not None
-                and (getattr(self, "_uia", None) is not None or "hands" in self.__dict__)
-            ):
-                desk = self.hands(Desktop, self.policy(request), interface)
-                try:
-                    outcome = desk.open_file(path, self._folders())
-                except Stopped:
-                    return Result("stopped", "Stopped.")
-                except GuardDead as exc:
-                    return Result("fail", f"I had to stop: {exc}.")
-                if outcome.limit:
-                    return Result("fail", f"{outcome.limit}.")
-                if outcome.status == "failed":
-                    return Result("fail", outcome.text)
-                return Result("done", f"Opened {path.name}.")
-        try:
-            files.open_file(path, self._folders())
-        except (PermissionError, OSError) as exc:
-            return Result("fail", f"I could not open {path.name}: {exc}.")
-        return Result("done", f"Opened {path.name}.")
+        if self.scope is not None and self.scope.kind == "program" and files.opener_of(path) != self.scope.key:
+            return Result("fail", f"{self.scope.refusal()}.")
+        if getattr(self, "_uia", None) is None and "hands" not in self.__dict__:
+            # Nobody could be asked, so only what is harmless for certain opens.
+            if files.may_run(path):
+                return Result("fail", f"I could not open {path.name}: it may run a program.")
+            try:
+                files.open_file(path, self._folders())
+            except (PermissionError, OSError) as exc:
+                return Result("fail", f"I could not open {path.name}: {exc}.")
+            return Result("done", f"Opened {path.name}.")
+        place = Place(path.name, "file", str(path), where=path.parent.name)
+        # "The latest file" names nothing; whatever is the latest may be there without the owner's doing.
+        named = wanted is None or bool(wanted.name_words)
+        desk = self.hands(Desktop, self.policy(request), cast(Interface, interface))
+        call = Call("open_app", {"name": path.name})
+        step = Opener.do(call, lambda: desk.open_place(place, named=named), self._recorder(on_step), 0.0)
+        if isinstance(step, Result):
+            return step
+        if step.outcome.status in {"ok", "unverified"}:
+            return Result("done", f"Opened {path.name}.", [step])
+        return Result("fail", why_not(step.outcome, french=self._request_lang == "fr"), [step])
 
     def _read_document(self, desk: Any, question: str, plan: Callable[[str], None]) -> list[Note] | None:
         """Read the open PDF, Word or text file, or a long web page, whole (CR8); ``None`` for a short page.
@@ -1660,7 +2201,7 @@ class Session:
     ) -> Result | None:
         """Let macro mode answer ``request``; ``None`` if it has nothing to do with macros."""
         assert self.macros is not None  # noqa: S101 - start() came first
-        hands = _MacroHands(self, interface, self._recorder(on_step), tell, request)
+        hands = _MacroHands(self, interface, on_step, tell, request)
         try:
             return self.macros.handle(request, hands, tell)
         except Stopped:
@@ -1676,6 +2217,8 @@ class Session:
         """Return a function that logs a step and then tells the interface."""
 
         def record(step: Step) -> None:
+            if before := getattr(self, "_steps_before", 0):
+                step = replace(step, number=step.number + before)  # a later part of "open Spotify and mute the sound"
             self.audit.step(step)
             if on_step:
                 on_step(step)
@@ -1683,10 +2226,17 @@ class Session:
         return record
 
     def clear_recent_requests(self) -> None:
-        """Forget recent requests, resume note, and numbers when wiping history (CR14/CR55)."""
+        """Forget recent requests, resume note, numbers and typed-over text when wiping history (CR14/CR55/CR59)."""
         self._finished.clear()
         self._resume_note = None
         self.recent.hide()
+        typed_undo.clear()
+
+    def forget_names(self) -> int:
+        """Forget what the owner calls things ("the heron thing") and return how many names there were."""
+        opener: Opener | None = getattr(self, "_opener", None)
+        learned = opener.finder.learned if opener is not None else None
+        return learned.clear() if learned is not None else 0
 
     def hands(self, kind: type[D], policy: Policy, interface: Interface) -> D:
         """Make the part that reads and operates the desktop under ``policy``."""
@@ -1703,6 +2253,7 @@ class Session:
                 "aim_offsets": self._aim_offsets,
                 "calibrated": self._calibrated,
                 "woken": self._woken,
+                "finder": opener.finder if (opener := getattr(self, "_opener", None)) is not None else None,
             }
             if issubclass(kind, Desktop)
             else {}
@@ -1753,13 +2304,15 @@ class Session:
         memory: bool = True,
         hidden: Callable[[Window], bool] | None = None,
         steerable: bool = True,
+        unclear: Callable[[str, Snapshot], str] | None = None,
     ) -> Agent:
         """Make the agent for one request; in Preview and Guide, ``hands`` is a :class:`openskydive.modes.Marker`.
 
         ``memory`` puts the user's remembered notes into the prompt; a goal of another agent goes without them, since
         what the planner says goes back to that agent (CR11). ``hidden`` marks such a goal too: the windows it names
         stay out of the prompt, and the goal gets a :class:`openskydive.recent.Recent` of its own, so that the
-        person's numbers and "again" are never the agent's.
+        person's numbers and "again" are never the agent's. ``unclear`` finds what to ask about a request that can be
+        meant in several ways; it is given only for a fresh request of the owner.
         """
         assert self._planner is not None  # noqa: S101 - start() came first
         return Agent(
@@ -1785,6 +2338,7 @@ class Session:
             on_review=getattr(self, "_review_ask", None),
             on_pause=getattr(self, "_task_paused", None),
             steerable=steerable,
+            unclear=unclear,
         )
 
     def _routine(
@@ -2152,6 +2706,17 @@ class Session:
                 return Result("done" if outcome.status in {"ok", "unverified"} else "fail", outcome.text, [step])
 
         mode = self.macros
+        nested = bool(getattr(self, "_nested_agents", 0))
+
+        def unclear(request: str, seen: Snapshot) -> str:
+            return clarity.question(request, seen, is_app=hands.is_app, known=self.config.contacts)
+
+        # Only the owner's own new request is asked about: not an answer or a correction, nor a part of a routine, and
+        # not what a phone or another agent wants, to whom the titles on this screen would then be read out.
+        fresh = goal == said and not already and not nested and not self._request_origin
+        # A request with several parts is split before an agent sees it, and its first part may already send something.
+        if fresh and errands.may_have_parts(goal) and (asked := unclear(goal, hands.observe(goal))):
+            return Result("ask", asked)
 
         def work_on_screen(request: str, found: str = "", *, root_agent: bool = False) -> Result:
             remote_or_agent = bool(getattr(self, "_request_origin", ""))
@@ -2170,6 +2735,7 @@ class Session:
                 hidden=policy.is_sensitive if remote_or_agent else None,
                 learner=learner,
                 steerable=root_agent,
+                unclear=unclear if fresh and root_agent else None,
             )
             result = agent.run(request, already=already if root_agent else ())
             # Completed records merge here, on this thread, instead of sharing counters across threads (R15).
@@ -2185,11 +2751,11 @@ class Session:
             return mode.run_part(name, inputs, _MacroHands(self, interface, record, on_plan, said))
 
         if already:
-            return work_on_screen(goal, root_agent=not getattr(self, "_nested_agents", 0))
+            return work_on_screen(goal, root_agent=not nested)
         saved = mode.store.load()
         named = {name: saved[name].description for name in macro_words.mentioned(said, saved)}
         result = self._workflow.run(goal, said, hands, errand_on_screen, record, on_plan, named, run_macro)
-        return result or work_on_screen(goal, root_agent=not getattr(self, "_nested_agents", 0))
+        return result or work_on_screen(goal, root_agent=not nested)
 
     def _deixis(
         self,

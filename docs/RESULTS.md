@@ -55,14 +55,81 @@ Closing gaps was tried on the recorded drawing with parts of the lines rubbed ou
 
 These are single measurements on a few pictures, not a benchmark.
 
+On 28 and 29 December 2026 two complaints of the owner were measured: the voice stopped in the middle of an answer although nobody had spoken, and unclear requests were guessed at.
+
+Talking over the voice (`evals/eval_interruption.py --check`): made-up rooms, the real voice and speech recognition, sentences not used while building. No real microphone or loudspeaker was involved.
+
+| | Before | After |
+| --- | --- | --- |
+| Voice cut off by itself, nobody spoke | 54 to 56 of 64 answers | 0 of 64 |
+| Voice cut off by coughs and key clicks | 16 of 16 | 0 of 16 |
+| Somebody really talks over it: noticed | 23 of 36 | 35 of 36 |
+
+It now takes a median of 0.86 seconds until the voice stops, and 1.70 seconds in nine of ten cases.
+
+Unclear requests (`evals/eval_clarity.py`): made-up screens, the real local models, nothing carried out. "Asked" means before every step. The held-out requests were scored once and not used for improvements:
+
+| | Without the rules | With them |
+| --- | --- | --- |
+| Unclear requests asked about, development set | 0 of 32 | 30 of 32 |
+| Clear requests held up, development set | 0 of 61 | 0 of 61 |
+| Unclear requests asked about, held-out set | 3 of 29 | 25 of 29 |
+| Clear requests held up, held-out set | 1 of 56 | 1 of 56 |
+
+The two missed development requests ("remind me", "remind me about the contract") never reach the agent in the app: the reminders ask "When?" themselves. The rules take about a millisecond.
+
+## Everyday requests
+
+On 29 December 2026 the owner reported that the app could not open a shortcut on the desktop. Looking further, most everyday requests had no code at all: they waited for the planner, which has no tool for the volume, the weather or an alarm. The tables count requests that are understood and handed to the right action without the planner. Nothing was carried out on a real desktop: this measures understanding, and the actions were tested with stand-ins.
+
+**Requests written by others.** [MASSIVE 1.1](https://github.com/alexa/massive) has requests to voice assistants in many languages. The words and limits were chosen on its training and development parts. The test part stayed sealed until the code was final, and was scored once, on 30 December 2026:
+
+| | Requests for this app | Right | To the planner | Wrong | Private words to a web page | Previous version: taken at all |
+| --- | --- | --- | --- | --- | --- | --- |
+| English | 1,616 | 1,208 (74.8%) | 401 | 7 | 0 | 16, right or wrong |
+| French | 1,616 | 1,126 (69.7%) | 476 | 12 | 2 | 6, right or wrong |
+
+| The 1,358 others in each language | Left to the planner | Taken, and it fits | Wrong | To a web page although of a private kind |
+| --- | --- | --- | --- | --- |
+| English | 1,136 | 189 | 16 | 17 |
+| French | 1,146 | 171 | 19 | 22 |
+
+- "For this app" are 33 kinds of request: weather, news, facts, sums, music, volume, alarms, lists and so on. The 26 others are mail, calendar, orders, social media, lamps and the like, which belong to the planner or to no computer.
+- On the first 400 sentences of each development part it was right in 78.4% and 74.6% of the cases, so the development numbers were flattered by four to five points. The numbers in the table are the ones to trust.
+- Whatever is not understood goes to the planner as before. It is not lost, but slower and less certain.
+- "To a web page although of a private kind" counts by the label of the data set. Many of these are public all the same ("is it Friday"). About a dozen of the 41 in both languages were not: "am I free at four pm" in French, or a new tweet. **After the scoring, a fixed rule was added** that keeps questions about the owner's own time, posts and mailboxes on the computer. It was written from made-up sentences; on the 4,066 development sentences it stops 57 private ones and no public one. The test part was not scored again, so the table shows the version without this rule.
+- A wrong action is mostly a near one: "power off", meant for a socket, asks whether to shut the computer down.
+- The data set also has fragments that nobody could act on ("google", "none", "remove a list"). They are counted all the same.
+- The median time was 104 ms in English and 107 ms in French.
+
+**Phrases made up for this project,** in English and French, `evals/eval_everyday.py --check`, rules and the small model together, after the rule above was added:
+
+| | Actions right | To the planner | Wrong action | Near-misses taken for an action |
+| --- | --- | --- | --- | --- |
+| Before this work, all sets | 0 of 620 | 619 | 1 | 1 of 480 |
+| Development sets (`dev_a`, `dev_b`) | 404 of 420 | 16 | 0 | 0 of 220 |
+| Near-misses only, such as "the dark mode of my essay" | - | - | - | 0 of 200 |
+| `blind`, first sight, scored once | 166 of 200 | 33 | 1 | 1 of 60 |
+| `blind`, after the last improvements | 183 of 200 | 17 | 0 | 0 of 60 |
+
+15 of the 260 sentences in `blind` also were in a development set, so its first score is slightly flattered.
+
+**Names.** 138 spoken requests to open something with an unusual name, written down by the real speech recognition from a synthetic voice: 112 found the right thing, 15 were asked about with the right thing among the answers, 11 were not found, none was wrong.
+
 ## Known limits
 
+- Everyday requests in long or unusual sentences may still go to the planner, which is slower and less certain; of public requests to voice assistants, 25% in English and 29% in French do. Lamps, thermostats, calls and orders are beyond it.
+- A private question that sounds like a public one can still reach a search page ("latest events" for somebody's own calendar). How often is counted under [Everyday requests](#everyday-requests).
+- An alarm rings only while the computer is awake and the app is running. "Every day except tomorrow" is refused with a reason: only days of the week can be left out.
+- "Undo that" takes back one thing, the last one. A note about a program cannot be taken back, and the app says so.
+- It does not notice every unclear request: 4 of 29 new ones slipped through, such as "add this song to the playlist" with several playlists. It compares words with names, so a thing that is described in other words is left to the planner, which picks one.
+- The voice cannot tell you from somebody else in the room: another person or a TV can stop it.
 - **It can say "done" when the result is wrong.** For a drawing it checks that the planned lines are on the sheet, not that the picture looks right. Look at the result.
 - Drawings come from a library, so every cat looks like the same cat. It cannot copy a photo or a style.
 - "Undo that" takes back the last line of a drawing, not all of it.
 - Colours are chosen by their English names; in Paint in another language the drawing keeps the current colour, and the app says so. Colouring a drawn thing does nothing there and says so.
 - Watching compares words; it does not judge whether something is finished. In a browser the watched tab must stay in front of its window, and the window must not be minimized.
-- A routine stops at the first request that fails or needs an answer.
+- A routine stops at the first request that fails or needs an answer; after a "no" to one of its parts it goes on with the next.
 - Drafts of macros by the small model can be wrong: 5 of 8 new descriptions were right on the first run. Read the summary and say "test it" before you save.
 - Corrections, numbers, routines, macros and watching are understood in English and French only; other languages go to the models, which is slower. Macro descriptions in French are drafted well by the brain (9 of 10 French test cases) but less well by Holo alone (5 of 10).
 - Long or unfamiliar workflows can get stuck. A task pauses at 20 steps to ask whether to carry on for 20 more (up to a hard cap of 60 steps) and stops earlier if it goes in circles.

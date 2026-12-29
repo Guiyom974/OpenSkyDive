@@ -108,9 +108,39 @@ class Translation:
     code: str
 
 
+# Letters that Unicode does not take apart, the way people type them without the key for them.
+_PLAIN_LETTERS = str.maketrans(
+    {"ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D", "ı": "i", "ħ": "h", "Ħ": "H",
+     "æ": "ae", "Æ": "Ae", "œ": "oe", "Œ": "Oe", "ß": "ss", "þ": "th", "Þ": "Th"}
+)  # fmt: skip
+
+
 def fold(text: str) -> str:
-    """Return ``text`` without accents, so that "vérificateur" and "verificateur" compare equal."""
-    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    """Return ``text`` without accents, so that "vérificateur" and "verificateur" compare equal, as "œuf" and "oeuf"."""
+    plain = "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return plain if plain.isascii() else plain.translate(_PLAIN_LETTERS)
+
+
+def as_said(text: str, folded_words: str) -> str:
+    """Return ``folded_words`` the way they stand in ``text``, with their capitals, accents and signs.
+
+    Words that were taken out between them stay out: "call Anna at 5 and Bob" without "at 5" is "call Anna and Bob".
+    If they cannot be found again, ``folded_words`` comes back.
+    """
+    plain = text.replace("\u2019", "'")
+    said = list(re.finditer(r"\w+", plain))
+    known = [fold(word[0]).casefold() for word in said]
+    out, last = "", -1
+    for word in re.findall(r"\w+", folded_words):
+        at = next((i for i in range(last + 1, len(known)) if known[i] == word), None)
+        if at is None:
+            return folded_words
+        out += (plain[said[last].end() : said[at].start()] if at == last + 1 else " ") if out else ""
+        out += said[at][0]
+        last = at
+    # The signs of "C++" and "C#" belong to the word.
+    signs = re.match(r"[+#%°€$]*", plain[said[last].end() :]) if out else None
+    return out + (signs[0] if signs else "")
 
 
 def read_number(text: str, numbers: dict[str, int]) -> int | None:
@@ -173,6 +203,8 @@ class _Compiled:
             for pattern, translation in pack.replies.items()
             if "{" in pattern and "}" in pattern
         )
+        # The longest first, so that a short one is not found inside a longer one.
+        self.fixed_replies = sorted((said for said in pack.replies if "{" not in said), key=len, reverse=True)
 
     # Constrain placeholders used in joined notification replies so one template cannot span across items.
     # ``y`` is the exception: it is a trailing detail that must reach the end of the message (coding-agent notes).
@@ -193,7 +225,8 @@ class _Compiled:
             else re.escape(part)
             for part in parts
         )
-        return re.compile(regex)
+        # Up to a space or the end: a name such as "Lunch on Friday?, 09:12" goes on after its question mark.
+        return re.compile(regex + r"(?= |\Z)")
 
     def _expand(self, pattern: str) -> str:
         """Turn the placeholders of a rule into named groups."""
@@ -369,23 +402,21 @@ def secret_parts() -> tuple[str, ...]:
 
 
 def _translate_segments(message: str, compiled: _Compiled) -> str | None:
-    """Translate ``message`` as one or more space-joined reply templates; ``None`` if anything is unmatched."""
+    """Translate ``message`` as one or more space-joined replies; ``None`` if anything is unmatched."""
     rest = message
     out: list[str] = []
     while rest:
-        matched = False
-        for pattern, template in compiled.reply_templates:
-            if (match := pattern.match(rest)) is None:
-                continue
-            end = match.end()
-            if end < len(rest) and rest[end] != " ":
-                continue
-            out.append(template.format(**match.groupdict()))
-            rest = rest[end + 1 :] if end < len(rest) else ""
-            matched = True
-            break
-        if not matched:
+        fixed = next((said for said in compiled.fixed_replies if f"{rest} ".startswith(f"{said} ")), None)
+        if fixed is not None:
+            out.append(compiled.pack.replies[fixed])
+            rest = rest[len(fixed) + 1 :]
+            continue
+        found = next(((m, t) for pattern, t in compiled.reply_templates if (m := pattern.match(rest))), None)
+        if found is None:
             return None
+        match, template = found
+        out.append(template.format(**match.groupdict()))
+        rest = rest[match.end() + 1 :]
     return " ".join(out) if out else None
 
 

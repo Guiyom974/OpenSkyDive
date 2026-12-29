@@ -1,7 +1,8 @@
 """Opening files by name (CR7): "open the budget spreadsheet", "open the PDF I downloaded yesterday".
 
-An index of the names and dates of the files in Documents, Desktop and Downloads is built in memory (never written to
-disk) and kept for ten minutes. A request counts only if it names a kind of file, a file ending or a time, so "open
+An index of the names and dates of the files in the user's folders, and of the names of folders elsewhere, is built in
+memory (never written to disk). It is made in the background, again after ten minutes, and at once when a request finds
+nothing or asks for the newest file. A request counts only if it names a kind of file, a file ending or a time, so "open
 Excel" still opens the program. A clear winner opens with its usual program; otherwise the user gets a short numbered
 list and says "open 2". Programs and scripts are never opened this way.
 """
@@ -14,12 +15,14 @@ import datetime as dt
 import logging
 import os
 import re
+import threading
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
-from openskydive import win32
+from openskydive import shell, win32
 from openskydive.downloads import default_roots
 from openskydive.macros import BLOCKED_TYPES
 from openskydive.state import words
@@ -29,8 +32,28 @@ log = logging.getLogger(__name__)
 MAX_FILES = 20_000
 MAX_DEPTH = 5
 KEEP_INDEX_S = 600.0
+# A search that needs the newest files reads the folders again, unless that was just done.
+RENEW_AFTER_S = 10.0
+# Folders elsewhere, such as on a data drive, are known by name only, down to this depth and for at most this long.
+MAX_FOLDERS, FOLDER_DEPTH, FOLDERS_S = 5_000, 4, 2.0
 MAX_LISTED = 5
-_SKIPPED_DIRS = {"node_modules", "appdata", "__pycache__", ".git", ".venv", "venv", "$recycle.bin"}
+_SKIPPED_DIRS = {"node_modules", "appdata", "__pycache__", ".git", ".venv", "venv", "$recycle.bin", "site-packages"}
+# Folders of Windows and its programs at the top of a drive, which nobody opens by name.
+_SYSTEM_DIRS = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "users",
+        "perflogs",
+        "recovery",
+        "system volume information",
+        "msocache",
+        "windowsapps",
+        "onedrivetemp",
+    }
+)
 
 KINDS: dict[str, frozenset[str]] = {
     "spreadsheet": frozenset({"xlsx", "xls", "csv", "ods"}),
@@ -52,6 +75,25 @@ KINDS: dict[str, frozenset[str]] = {
     "text": frozenset({"txt", "md"}),
     "file": frozenset(),
 }
+# Files that people make, look at or listen to.
+DOCUMENTS = frozenset().union(*KINDS.values()) | frozenset(
+    "odg odf pages key numbers epub mobi htm html zip 7z rar psd ai svg tif tiff indd blend xcf kra als flp aup3 mscz "
+    "musicxml mid kdenlive prproj drp srt eml msg ics vcf ipynb drawio vsdx one mpg mpeg wmv m4v ogg opus aac".split()
+)
+# Pictures, drawings, tracks and models as cameras, phones, planners and printers make them: data and nothing else.
+_DATA = frozenset(
+    "jfif avif jxl heif dng cr2 cr3 nef arw orf rw2 raf raw dwg dxf gpx kml kmz geojson stl obj 3mf step stp ply glb "
+    "gltf fbx skp ttf otf ass vtt lrc m3u m3u8 cue mka mts m2ts 3gp flv aiff aif wma amr djvu cbz cbr fb2 azw3 xps "
+    "oxps gz tar bz2 xz zst parquet sqlite dbf bmp ico webm wps wpd dotx potx xltx".split()
+)
+# Text of programs and settings, which opens in an editor.
+_TEXTS = frozenset(
+    "json jsonl xml yaml yml toml ini cfg conf log tsv css scss c h cc cpp hpp cs java kt go rs rb swift ts tsx jsx "
+    "sql "
+    "tex bib diff patch".split()
+)
+# Scripts of languages that run only where somebody has installed them.
+_SCRIPTS = frozenset("py pyw pyz rb pl php sh bash ahk au3 lua r jl tcl".split())
 _PLURAL = {f"{kind}s": kind for kind in KINDS}
 _OPEN = re.compile(r"^(?:please\s+)?(?:open|show me|show|bring up|pull up)\s+(?P<what>.+?)[.!?]*$", re.IGNORECASE)
 _CHOICE = re.compile(r"^(?:open\s+)?(?:number\s+|the\s+)?(?P<n>[1-9])(?:st|nd|rd|th)?(?:\s+one)?[.!]?$", re.IGNORECASE)
@@ -69,6 +111,13 @@ class FileRequest:
     endings: frozenset[str]
     days: int = 0
     newest: bool = False
+    # Whether a kind of file was named: "today's weather" has only a time, and is not about a file.
+    says_file: bool = True
+
+    @property
+    def by_time(self) -> bool:
+        """Whether the request tells the file by its age, such as the latest one."""
+        return bool(self.days) or self.newest
 
 
 @dataclass(frozen=True)
@@ -101,7 +150,7 @@ def understand(text: str) -> FileRequest | None:
         return None
     if not name_words and not times:
         return None  # "open excel" or "open a document": a program, or nothing to look for
-    return FileRequest(name_words, frozenset(endings - BLOCKED_TYPES), days, newest)
+    return FileRequest(name_words, frozenset(endings - BLOCKED_TYPES), days, newest, bool(kinds or endings))
 
 
 def choice(text: str) -> int | None:
@@ -110,7 +159,32 @@ def choice(text: str) -> int | None:
     return int(match["n"]) - 1 if match else None
 
 
-def _walk(root: Path) -> Iterable[Found]:
+def folders_below(root: Path, limit: int = MAX_FOLDERS, seconds: float = FOLDERS_S) -> list[Path]:
+    """Return the folders below ``root``, those near the top first, without looking at any file."""
+    found: list[Path] = []
+    queue = deque([(root, 0)])
+    until = time.perf_counter() + seconds
+    while queue and len(found) < limit and time.perf_counter() < until:
+        folder, depth = queue.popleft()
+        try:
+            with os.scandir(folder) as listed:
+                below = [Path(e.path) for e in listed if e.is_dir(follow_symlinks=False) and not _is_skipped(e.name)]
+        except OSError:
+            continue
+        if folder == Path(folder.anchor):
+            below = [path for path in below if path.name.casefold() not in _SYSTEM_DIRS]
+        found += below
+        if depth + 1 < FOLDER_DEPTH:
+            queue.extend((path, depth + 1) for path in below)
+    return found[:limit]
+
+
+def _is_skipped(name: str) -> bool:
+    return name.startswith((".", "~$", "$")) or name.casefold() in _SKIPPED_DIRS
+
+
+def _walk(root: Path, folders: list[Path]) -> Iterable[Found]:
+    """Yield the files below ``root``, and add the folders on the way to ``folders``."""
     stack = [(root, 0)]
     while stack:
         folder, depth = stack.pop()
@@ -119,12 +193,12 @@ def _walk(root: Path) -> Iterable[Found]:
         except OSError:
             continue
         for entry in entries:
-            name = entry.name
-            if name.startswith((".", "~$", "$")):
+            if _is_skipped(entry.name):
                 continue
             try:
                 if entry.is_dir(follow_symlinks=False):
-                    if depth < MAX_DEPTH and name.casefold() not in _SKIPPED_DIRS:
+                    folders.append(Path(entry.path))
+                    if depth < MAX_DEPTH:
                         stack.append((Path(entry.path), depth + 1))
                 elif entry.is_file(follow_symlinks=False):
                     yield Found(Path(entry.path), entry.stat(follow_symlinks=False).st_mtime)
@@ -133,31 +207,75 @@ def _walk(root: Path) -> Iterable[Found]:
 
 
 class FileIndex:
-    """Names and dates of the user's files, in memory only."""
+    """Names and dates of the user's files, and the names of folders, in memory only."""
 
-    def __init__(self, roots: Callable[[], list[Path]] = default_roots, clock: Callable[[], float] = time.time) -> None:
-        """Index the folders that ``roots`` returns."""
-        self._roots, self._clock = roots, clock
+    def __init__(
+        self,
+        roots: Callable[[], list[Path]] = default_roots,
+        clock: Callable[[], float] = time.time,
+        more_folders: Callable[[], list[Path]] = list,
+    ) -> None:
+        """Index the files and folders below ``roots``, and only the folders below ``more_folders``."""
+        self._roots, self._more_folders, self._clock = roots, more_folders, clock
         self._files: list[Found] = []
-        self._built = -KEEP_INDEX_S
+        self._folders: list[Path] = []
+        # When the index was made; ``None`` before the first time.
+        self._built: float | None = None
+        self._lock = threading.Lock()
         # The last list shown to the user, for "open 2".
         self.offered: list[Path] = []
 
     def files(self) -> list[Found]:
-        """Return the index, building it again if it is older than ten minutes."""
-        if self._clock() - self._built > KEEP_INDEX_S:
+        """Return the index. One older than ten minutes is still returned, while a new one is made."""
+        if self._built is None:
+            self._build()
+        elif self._clock() - self._built > KEEP_INDEX_S:
+            self.prepare()
+        return self._files
+
+    def folders(self) -> list[Path]:
+        """Return the folders in the index, as :meth:`files` does with the files."""
+        self.files()
+        return self._folders
+
+    def prepare(self) -> threading.Thread:
+        """Make the index in the background, so that no request has to wait for it."""
+        maker = threading.Thread(target=self._build, name="file-index", daemon=True)
+        maker.start()
+        return maker
+
+    def renew(self) -> bool:
+        """Make the index again for a request that found nothing; return whether it was old enough for that."""
+        if self._built is not None and self._clock() - self._built <= RENEW_AFTER_S:
+            return False
+        self._build()
+        return True
+
+    def _build(self) -> None:
+        asked = self._clock()
+        with self._lock:
+            if self._built is not None and self._built >= asked:
+                return  # another thread has just made it
             found: list[Found] = []
+            folders: list[Path] = []
             for root in self._roots():
-                for item in _walk(root):
+                for item in _walk(root, folders):
                     if item.path.suffix.lower().lstrip(".") not in BLOCKED_TYPES:
                         found.append(item)
                     if len(found) >= MAX_FILES:
                         break
-            self._files, self._built = found, self._clock()
-        return self._files
+            for root in self._more_folders():
+                folders += folders_below(root)
+            self._files, self._folders, self._built = found, list(dict.fromkeys(folders)), self._clock()
 
     def search(self, request: FileRequest) -> list[Found]:
         """Return the fitting files, best first."""
+        # "The file I just downloaded" is newer than the index.
+        if request.by_time:
+            self.renew()
+        return self._search(request) or (self._search(request) if self.renew() else [])
+
+    def _search(self, request: FileRequest) -> list[Found]:
         now = self._clock()
         scored: list[tuple[float, float, Found]] = []
         for item in self.files():
@@ -218,17 +336,34 @@ def is_unsafe_windows_path(raw: str) -> bool:
     return normalized.startswith("\\\\")
 
 
+def may_run(path: Path) -> bool:
+    """Return whether opening the file at ``path`` could run something: a program, a script or a macro.
+
+    Only endings that are known to be harmless count as such. There is always one more that Windows can start.
+    """
+    ending = path.suffix.casefold().lstrip(".")
+    return ending not in DOCUMENTS and ending not in _TEXTS and ending not in _DATA
+
+
+def is_program(path: Path) -> bool:
+    """Return whether the file at ``path`` is known to be a program, a script or an installer, by its ending."""
+    return path.suffix.casefold().lstrip(".") in BLOCKED_TYPES | _SCRIPTS
+
+
 def open_file(path: Path, roots: list[Path]) -> None:
     """Open ``path`` with its usual program.
 
     Raises:
-        PermissionError: for unsafe UNC/device/NUL paths, programs and scripts, or anything outside user folders.
+        PermissionError: for unsafe UNC/device/NUL paths, programs and scripts, what may run and was downloaded, or
+            anything outside user folders.
     """
     if is_unsafe_windows_path(str(path)):
         raise PermissionError("UNC, device, and NUL-bearing paths are not allowed")
     real = path.resolve()
     if real.suffix.lower().lstrip(".") in BLOCKED_TYPES:
         raise PermissionError("programs and scripts are not opened by name")
+    if may_run(real) and shell.is_from_the_web(real):
+        raise PermissionError("it came from the internet and may run a program")
     if not any(root.resolve() in real.parents for root in roots):
         raise PermissionError("that file is outside your folders")
     os.startfile(str(real))  # noqa: S606 - a document of the user's, by its own program; programs are refused above

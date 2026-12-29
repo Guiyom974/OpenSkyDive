@@ -7,21 +7,22 @@ result is an ordinary :class:`~openskydive.tools.Call`, so the same policy, guar
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlencode, urlunsplit
 
+from openskydive import questions
 from openskydive.config import Config
 from openskydive.guard import TALK_KEYS
 from openskydive.keys import UnknownKeyError, parse
 from openskydive.language import fold
 from openskydive.ocr import words_match
 from openskydive.pages import BROWSERS as _BROWSERS
-from openskydive.policy import holds_secret
+from openskydive.policy import holds_secret, program_names
 from openskydive.recent import Recent
 from openskydive.redact import holds_key
-from openskydive.state import ACTIONABLE, Element, Snapshot, word_list
+from openskydive.state import ACTIONABLE, Element, Snapshot, Window, word_list, words
 from openskydive.tools import FILL_COLOURS, Call
 
 # Fixed addresses of Windows' own Settings app. Nothing the user says becomes part of an address.
@@ -82,6 +83,7 @@ _SHORTCUTS = {
     "cut": "ctrl+x", "cut that": "ctrl+x", "cut this": "ctrl+x",
     "select all": "ctrl+a", "select everything": "ctrl+a",
     "print": "ctrl+p", "print this": "ctrl+p", "print the page": "ctrl+p", "print page": "ctrl+p",
+    "print this page": "ctrl+p", "save this": "ctrl+s",
     "new window": "ctrl+n", "open a new window": "ctrl+n", "open new window": "ctrl+n",
     "zoom in": "ctrl+plus", "zoom out": "ctrl+minus",
     "reset zoom": "ctrl+0", "actual size": "ctrl+0", "default zoom": "ctrl+0",
@@ -131,6 +133,49 @@ _UNITS = dict(
 )
 _TENS = dict(zip("twenty thirty forty fifty sixty seventy eighty ninety".split(), range(20, 100, 10), strict=True))
 
+# The plain commands of openskydive.wishes.IN_FRONT that change the window in front.
+_WINDOW_COMMANDS = {
+    "close this": "close", "close this window": "close", "close the window": "close",
+    "minimize this window": "minimize", "maximize this window": "maximize", "restore this window": "restore",
+    "put this window on the left": "left half", "put this window on the right": "right half",
+}  # fmt: skip
+_WINDOW_POLITE = re.compile(
+    r"^(?:(?:please|now|ok|okay|hey|can you|could you|would you|s il te plait|stp|tu peux|peux tu|maintenant) )+"
+    r"|(?: (?:please|now|for me|again|for now|completely|entirely|for good|s il te plait|s il vous plait|stp|"
+    r"maintenant|"
+    r"completement|pour de bon|pour l instant))+$"
+)
+_FRENCH_VERB = re.compile(
+    r"(?:mets|colle|deplace|cale|agrandis|reduis|cache|ferme|quitte|passe|retourne|reviens|remets|affiche)"
+)
+# Words around a name that belong to no window.
+_NO_NAME = re.compile(
+    r"\b(?:the|my|our|window|windows|app|application|program|le|la|les|l|mon|ma|mes|moi|fenetre|fenetres|appli|"
+    r"programme|logiciel)\b"
+)
+_CALLED_SO = r"(?P<name>[a-z0-9][a-z0-9 ]{0,60}?)"
+_NAMED_WINDOW: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
+    (how, re.compile(pattern))
+    for how, pattern in (
+        ("left half", rf"(?:put|snap|move|stick) {_CALLED_SO} (?:on|to) the left(?: half| side)?"),
+        ("right half", rf"(?:put|snap|move|stick) {_CALLED_SO} (?:on|to) the right(?: half| side)?"),
+        ("left half", rf"(?:mets|colle|deplace|cale) {_CALLED_SO} (?:a|sur la) gauche"),
+        ("right half", rf"(?:mets|colle|deplace|cale) {_CALLED_SO} (?:a|sur la) droite"),
+        ("maximize", rf"(?:put|make) {_CALLED_SO} (?:in full screen|full screen|full size)"),
+        ("maximize", rf"mets {_CALLED_SO} (?:en plein ecran|en grand)"),
+        ("maximize", rf"(?:maximi[sz]e|agrandis) {_CALLED_SO}"),
+        ("minimize", rf"(?:minimi[sz]e|hide|reduis|cache) {_CALLED_SO}"),
+        ("close", rf"(?:close|quit|exit|ferme|quitte|fermer|quitter) {_CALLED_SO}"),
+        ("switch", rf"(?:switch (?:over |back )?to|go back to|back to|return to|bring up|bring back|passe (?:sur|a)|"
+                   rf"retourne (?:sur|a|dans)|reviens (?:sur|a|dans)|remets|affiche) {_CALLED_SO}"),
+    )
+)  # fmt: skip
+_SIDE_BY_SIDE = re.compile(
+    r"(?:put|show|place|arrange|mets|place|affiche)(?: moi)? (?P<a>[a-z0-9 ]{1,40}?) (?:and|"
+    r"et) (?P<b>[a-z0-9 ]{1,40}?) "
+    r"(?:side by side|next to each other|cote a cote)"
+)
+
 # "open LinkedIn in a new tab", "go to the BBC website", "visit bbc.co.uk": a web site, opened by open_url in a new tab
 # of the default browser. Clicking through a browser's New Tab page failed: its search box there is a button that only
 # hands over to the address bar, and the tiles around it look like fields to a small model.
@@ -177,6 +222,10 @@ class Quick(NamedTuple):
     message: str
     # Whether the planner may look for another way if this does not work.
     plan_if_failed: bool = True
+    # The windows that the words stand for, by their handles; "the previous window" names none of them.
+    meant: tuple[int, ...] = ()
+    # What else belongs to the command, such as the second of two windows side by side.
+    more: tuple[Call, ...] = ()
 
 
 def window_quick_call(
@@ -190,9 +239,11 @@ def window_quick_call(
     text = _plain(re.sub(r"[.!?,]+", " ", request.casefold()))
     recent = recent or Recent()
     if seen.active is not None:
-        for recognise in (_keys, _movement):
+        for recognise in (_keys, _movement, _this_window):
             if found := recognise(text, seen, recent):
                 return found
+    if named := _named_window(request, seen, is_app):
+        return named
     # Let "show me <control>" fall through to UIA _label/_POINT before opening websites or Settings (Critic A M3).
     if text.startswith("show me "):
         return None
@@ -222,7 +273,7 @@ def quick_call(
     text = _plain(re.sub(r"[.!?,]+", " ", request.casefold()))
     recent = recent or Recent()
     if seen.active is not None:
-        for recognise in (_keys, _movement, _numbers):
+        for recognise in (_keys, _movement, _this_window, _numbers):
             if found := recognise(text, seen, recent):
                 return found
         if found := _label(text, seen, recent):
@@ -232,6 +283,8 @@ def quick_call(
         # Only now, because a calculator really has a button "7".
         if recent.numbers_gone and (wanted := _CLICK.fullmatch(text)) and _number(wanted["what"]):
             return _explain("The numbers are gone.")
+    if named := _named_window(request, seen, is_app):
+        return named
     if site := _web_site(request, is_app):
         return site
     if page := settings_command(text):
@@ -301,6 +354,11 @@ def first_site(request: str) -> str | None:
     return None
 
 
+def opens_a_site(request: str, is_app: Callable[[str], bool]) -> bool:
+    """Return whether ``request`` asks for one web site or web search, which has its own way of being opened."""
+    return _web_site(request, is_app) is not None
+
+
 def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
     """Recognise a request to open one web site, known web property, or direct web search (CR56).
 
@@ -311,6 +369,8 @@ def _web_site(request: str, is_app: Callable[[str], bool]) -> Quick | None:
     plain_raw = _plain(raw)
     if search_match := _WEB_SEARCH.fullmatch(plain_raw):
         query = " ".join(search_match["q"].split())
+        if questions.stands_for_something_here(query):
+            return None  # The planner can read "the name on the invoice"; the site would get these words.
         if query:
             if holds_secret(query) or holds_key(query):
                 return Quick(
@@ -341,7 +401,9 @@ def _keys(text: str, seen: Snapshot, recent: Recent) -> Quick | None:
     assert seen.active is not None  # noqa: S101 - checked by the caller
     here = _IN_BROWSER if seen.active.exe.casefold() in _BROWSERS else _IN_EDITOR
     if keys := _SHORTCUTS.get(text) or here.get(text):
-        return Quick(Call("press", {"keys": keys}), "Done.")
+        # The shortcut only opens the window with the printers; the paper comes after a click there.
+        done = "The print window is open." if keys == "ctrl+p" else "Done."
+        return Quick(Call("press", {"keys": keys}), done)
     last = recent.last()
     if last and (text in _AGAIN or (text in _MORE and _is_gradual(last))):
         # The planner does not know what came before, so it could only guess.
@@ -371,6 +433,104 @@ def _movement(text: str, seen: Snapshot, _recent: Recent) -> Quick | None:
         if number:
             how = found[1].replace("ise", "ize")
             return Quick(Call("arrange_window", {"window": number, "how": how}), "Done.")
+    return None
+
+
+def _this_window(text: str, seen: Snapshot, _recent: Recent) -> Quick | None:
+    """Recognise the plain commands of :data:`openskydive.wishes.IN_FRONT` for the window in front."""
+    active = seen.active
+    assert active is not None  # noqa: S101 - checked by the caller
+    number = next((i for i, w in enumerate(seen.windows, 1) if w.hwnd == active.hwnd), None)
+    if number is None:
+        return None
+    if text == "close this" and active.exe.casefold() in _BROWSERS:
+        return None  # it may be the tab; the owner is asked
+    if how := _WINDOW_COMMANDS.get(text):
+        return Quick(Call("arrange_window", {"window": number, "how": how}), "Done.", meant=(active.hwnd,))
+    if text == "go to the previous window":
+        before = next((i for i, w in enumerate(seen.windows, 1) if i != number and not w.minimized), None)
+        if before is None:
+            return Quick(Call("fail", {"message": "No other window is open."}), "", plan_if_failed=False)
+        return Quick(Call("switch_window", {"window": before}), "Done.", meant=(seen.windows[before - 1].hwnd,))
+    if text == "move this window to the other screen":
+        here = seen.layout.monitor_of(active.rect) or seen.layout.main
+        others = [m for m in seen.layout.monitors if m != here]
+        if not others:
+            return Quick(Call("fail", {"message": "There is only one screen."}), "", plan_if_failed=False)
+        if len(others) == 1:
+            call = Call("move_window", {"window": number, "screen": seen.layout.name_of(others[0])})
+            return Quick(call, "Done.", meant=(active.hwnd,))
+    return None
+
+
+def _named_window(request: str, seen: Snapshot, is_app: Callable[[str], bool]) -> Quick | None:
+    """Recognise "close Word", "go back to my browser" and "put Word and Chrome side by side", also in French.
+
+    Every word of the name has to belong to the window, so "close the letter and send it" is planned as usual.
+    """
+    text = " ".join(re.sub(r"[^a-z0-9]+", " ", fold(request).casefold()).split())
+    text = _WINDOW_POLITE.sub("", text).strip()
+    french = _FRENCH_VERB.match(text) is not None
+    done = "C'est fait." if french else "Done."
+    if pair := _SIDE_BY_SIDE.fullmatch(text):
+        sides = [_windows_called(pair[name], seen)[:1] for name in ("a", "b")]
+        if not all(sides) or sides[0] == sides[1]:
+            return None
+        left, right = (
+            Call("arrange_window", {"window": side[0], "how": how})
+            for side, how in zip(sides, ("left half", "right half"), strict=True)
+        )
+        return Quick(left, done, meant=tuple(seen.windows[s[0] - 1].hwnd for s in sides), more=(right,))
+    for how, pattern in _NAMED_WINDOW:
+        found = pattern.fullmatch(text)
+        if found is None:
+            continue
+        name = found["name"].strip()
+        numbers = _windows_called(name, seen)
+        if not numbers:
+            # Only a program can be missing; anything else that has no window is no window.
+            return _not_open(name, how, is_app, french=french)
+        if how != "close":
+            numbers = numbers[:1]
+        meant = tuple(seen.windows[n - 1].hwnd for n in numbers)
+        if how == "switch":
+            return Quick(Call("switch_window", {"window": numbers[0]}), done, meant=meant)
+        first, *others = (Call("arrange_window", {"window": n, "how": how}) for n in numbers)
+        return Quick(first, done, meant=meant, more=tuple(others))
+    return None
+
+
+def _windows_called(name: str, seen: Snapshot) -> list[int]:
+    """Return the numbers of the windows called ``name``, front to back; none if the name fits two programs."""
+    said = words(_NO_NAME.sub(" ", name))
+    if not said:
+        return []
+
+    def fits(window: Window, names: Collection[str]) -> bool:
+        return said <= {fold(n) for n in names}
+
+    numbered = list(enumerate(seen.windows, 1))
+    # "Close Word" means all of Word; "close the budget window" means the one with that title.
+    by_program = [i for i, w in numbered if fits(w, program_names(w))]
+    if by_program:
+        found = by_program
+    else:
+        found = [i for i, w in numbered if fits(w, words(w.title) | program_names(w))]
+        if len(found) > 1:
+            return []
+    return found if len({seen.windows[i - 1].exe.casefold() for i in found}) == 1 else []
+
+
+def _not_open(name: str, how: str, is_app: Callable[[str], bool], *, french: bool) -> Quick | None:
+    """Return what to do about a program without a window: start it, or say that there is nothing to close."""
+    if not is_app(name):
+        return None
+    shown = f"{name[0].upper()}{name[1:]}"
+    if how == "switch":
+        return Quick(Call("open_app", {"name": name}), f"{shown} est ouvert." if french else f"{shown} is open.")
+    if how == "close":
+        message = f"{shown} n'est pas ouvert." if french else f"{shown} is not open."
+        return Quick(Call("done", {"message": message}), "", plan_if_failed=False)
     return None
 
 
@@ -633,8 +793,6 @@ def understand_setting(text: str, config: Config) -> SettingCommand | None:
         "use dark theme",
         "switch to dark theme",
         "dark theme",
-        "use dark mode",
-        "switch to dark mode",
     }:
         return SettingCommand("save", {"theme": "dark"}, "Switched to the dark theme.")
     if cleaned in {
@@ -642,8 +800,6 @@ def understand_setting(text: str, config: Config) -> SettingCommand | None:
         "use light theme",
         "switch to light theme",
         "light theme",
-        "use light mode",
-        "switch to light mode",
     }:
         return SettingCommand("save", {"theme": "light"}, "Switched to the light theme.")
     if cleaned in {

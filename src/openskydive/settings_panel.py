@@ -417,7 +417,7 @@ class SettingsWindow(_Private):
         mic_row.addWidget(self.mic_test_button)
 
         self.live_words_combo = self._make_combo(("auto", "on", "off"), "Live words while speaking")
-        self.barge_in_check = QCheckBox("Stop speaking immediately when you talk over it")
+        self.barge_in_check = QCheckBox("Stop speaking when you talk over it")
         self.barge_in_check.setAccessibleName("Barge-in")
         self.hands_free_check = QCheckBox("Listen hands-free at start-up (off by default)")
         self.hands_free_check.setAccessibleName("Hands-free listening")

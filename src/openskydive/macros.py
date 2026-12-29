@@ -182,7 +182,7 @@ class DraftMail(_Part):
     facts: list[Short] = Field(default_factory=list, max_length=6)
 
 
-# Programs and scripts are never filed, whatever a macro says (CR5).
+# Programs, scripts, installers and links are never filed, whatever a macro says (CR5), nor found by name.
 BLOCKED_TYPES = frozenset(
     {
         "exe",
@@ -211,6 +211,33 @@ BLOCKED_TYPES = frozenset(
         "img",
         "vhd",
         "vhdx",
+        "pif",
+        "url",
+        "website",
+        "msc",
+        "msp",
+        "mst",
+        "application",
+        "appref-ms",
+        "appinstaller",
+        "msixbundle",
+        "appxbundle",
+        "chm",
+        "jnlp",
+        "ws",
+        "wsc",
+        "sct",
+        "scf",
+        "gadget",
+        "settingcontent-ms",
+        "library-ms",
+        "search-ms",
+        "searchconnector-ms",
+        "diagcab",
+        "xll",
+        "inf",
+        "sys",
+        "ocx",
     }
 )
 

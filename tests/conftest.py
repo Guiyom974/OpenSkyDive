@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 from pathlib import Path
 
@@ -91,3 +92,18 @@ def work_request(goal: str, said: str | None = None, *, origin: str = "", stops_
 
     words = goal if said is None else said
     return WorkRequest(goal, words, goal, "", origin, 0.0, stops_before, TaskControl(), Constraints().update(words))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_folders(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the names of the owner's real files, folders, drives and shortcuts out of every test.
+
+    A session looks for anything that can be opened by its name, so without this "open the report" would depend on
+    what is on the computer that runs the tests. A test that needs folders sets its own.
+    """
+    session, shell = sys.modules.get("openskydive.session"), sys.modules.get("openskydive.shell")
+    if session is not None:
+        monkeypatch.setattr(session, "_drives_and_home", list)
+        monkeypatch.setattr(session, "default_roots", list)
+    if shell is not None and request.path.name != "test_shell.py":  # it reads where the desktop is, not what is on it
+        monkeypatch.setattr(shell, "desktops", list)

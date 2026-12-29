@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from enum import IntEnum
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from openskydive import language, limits
+from openskydive import language, limits, people, sounds
 from openskydive import office as office_mod
 from openskydive.geometry import Point, Rect
 from openskydive.keys import Chord
@@ -154,16 +154,28 @@ _VAGUE = frozenset(
 )
 _ALSO_CALLED = {
     **dict.fromkeys(
-        ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi"), frozenset({"browser", "internet", "web"})
+        ("chrome", "msedge", "firefox", "brave", "opera", "vivaldi"),
+        frozenset({"browser", "internet", "web", "navigateur"}),
     ),
-    **dict.fromkeys(("outlook", "olk", "thunderbird"), frozenset({"mail", "email", "inbox", "calendar"})),
-    "explorer": frozenset({"folder", "files", "explorer"}),
+    **dict.fromkeys(
+        ("outlook", "olk", "thunderbird"),
+        frozenset({"mail", "email", "mails", "inbox", "calendar", "messagerie", "courrier"}),
+    ),
+    "explorer": frozenset({"folder", "files", "explorer", "dossier", "fichiers", "explorateur"}),
     "windowsterminal": frozenset({"terminal", "console", "shell"}),
     "code": frozenset({"vscode", "code", "editor"}),
-    "excel": frozenset({"spreadsheet", "sheet"}),
-    "powerpnt": frozenset({"powerpoint", "slides", "presentation"}),
+    "excel": frozenset({"spreadsheet", "sheet", "tableur", "tableau"}),
+    "powerpnt": frozenset({"powerpoint", "slides", "presentation", "diapos"}),
     "winword": frozenset({"word"}),
 }
+
+
+def program_names(window: Window) -> frozenset[str]:
+    """Return what people call the program of ``window``: "chrome", "browser" and "internet" for Chrome."""
+    program = window.exe.casefold().removesuffix(".exe")
+    return _ALSO_CALLED.get(program, frozenset()) | {program}
+
+
 # People say "wikipedia"; the address needs the rest. These parts carry no information out.
 _ADDRESS_PARTS = frozenset({"http", "https", "www", "com", "org", "net"})
 _COMMON_TLDS = frozenset({"com", "org", "net", "edu", "gov", "io", "co", "ai", "app", "dev", "info", "me", "tv"})
@@ -181,6 +193,17 @@ _SAVING = (
 _MAIL_WORDS = frozenset("mail mails email emails gmail draft courriel correo posta".split())
 _SECRET_MEMORY_RE = re.compile(
     r"\b(?:password|passcode|passphrase|pin|api[_\s-]?key|security\s+key|secret|token|ssn|cvv)\b", re.I
+)
+# More that must not stand in a list or a reminder; a search for "saved passwords in Chrome" is no secret.
+_KEPT_SECRET_RE = re.compile(
+    r"\b(?:pass ?words?|pass ?codes?|pass ?phrases?|pins|pin codes?|(?:api|security|secret|private) keys|tokens|cvc|"
+    r"digicodes?|codes? de (?:la |ma |sa |notre )?(?:carte|cb)|code bancaire)\b|"
+    r"\b(?:door|gate|garage|alarm|safe|entry|access|card|recovery|backup|unlock) codes?\b.*\d|"
+    r"\bcodes? (?:du|de la|de l|d) ?(?:portail|porte|immeuble|alarme|coffre|entree|garage)\b.*\d",
+    re.I,
+)
+_NO_SECRET_RE = re.compile(
+    r"\b(?:rolling|safety|drawing|bobby|push|hair|clothes|bowling|lapel|enamel|tent) pins?\b|\bsecret santa\b", re.I
 )
 # The same in the other languages ("mot de passe", "mdp"), as words without accents, so that "Clé API" and "cle api"
 # both match (CR18 review: a French request with a password was kept in plain text).
@@ -476,6 +499,16 @@ def holds_secret(text: str) -> bool:
     return any(f" {part} " in said for part in _SECRET_PARTS)
 
 
+def must_not_be_kept(text: str) -> bool:
+    """Return whether ``text`` seems to hold a secret, so that no list, reminder or note may keep it.
+
+    This is stricter than :func:`holds_secret`, because what is kept stands in a plain file for long: it also knows
+    plurals, keys without a name and "the door code is 4821". "A rolling pin" may stay on a shopping list.
+    """
+    text = _NO_SECRET_RE.sub(" ", text)
+    return holds_secret(text) or holds_key(text) or bool(_KEPT_SECRET_RE.search(language.fold(text)))
+
+
 def shows_unsaved_work(title: str) -> bool:
     """Return whether a window title marks unsaved work, as many editors do with "*" or "●" (CR22)."""
     folded = title.casefold()
@@ -576,6 +609,10 @@ _KNOWN_WEB_PROPERTY_HOSTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# How surely a name must have been heard to count as said by the user (see sounds.contains).
+_HEARD_AS = 0.86
+
+
 class Policy:
     """The rules for one task, given what the user said."""
 
@@ -586,6 +623,7 @@ class Policy:
         *,
         origin: str = "",
         constraints: Constraints | None = None,
+        contacts: tuple[str, ...] = (),
     ) -> None:
         """Create the rules.
 
@@ -595,8 +633,9 @@ class Policy:
             origin: Who asked for the actions: ``""`` for the user, ``"mcp:<client>"`` for an agent (CR11). For an
                 agent, ``user_words`` is ignored: nothing it sends is the user's own words.
             constraints: What the owner ruled out, as a correction left it; read from ``user_words`` when omitted.
+            contacts: The names of the owner's contacts, which reach no web site without a yes.
         """
-        self.origin = origin
+        self.origin, self._contacts = origin, contacts
         if origin:
             user_words = ""
         self._said = words(user_words)
@@ -625,7 +664,13 @@ class Policy:
 
     def for_round(self) -> Policy:
         """Return a policy for one more round of a repeat: same words, restrictions and blocked windows, no grant."""
-        return Policy(self._said_text, tuple(self._blocked), origin=self.origin, constraints=self._constraints)
+        return Policy(
+            self._said_text,
+            tuple(self._blocked),
+            origin=self.origin,
+            constraints=self._constraints,
+            contacts=self._contacts,
+        )
 
     @property
     def limits(self) -> frozenset[str]:
@@ -751,10 +796,13 @@ class Policy:
         meaningful = words(name) - _FILLER
         return bool(meaningful) and meaningful <= self._said
 
+    def user_called(self, name: str) -> bool:
+        """Return whether the user said ``name``, also when the speech recogniser spelled it in another way."""
+        return self.user_named(name) or sounds.contains(name, self._said_text) >= _HEARD_AS
+
     def user_means(self, window: Window) -> bool:
         """Return whether the user mentioned this window, by a word of its title, its program, or what it is for."""
-        program = window.exe.casefold().removesuffix(".exe")
-        known_as = words(window.title) | {program} | _ALSO_CALLED.get(program, frozenset())
+        known_as = words(window.title) | program_names(window)
         return bool((known_as - _FILLER - _VAGUE) & (self._said - _FILLER - _VAGUE))
 
     def user_dictated(self, text: str) -> bool:
@@ -1012,6 +1060,8 @@ class Policy:
             return Verdict(Tier.REFUSE, "only you can run a web search, not another agent")
         if holds_secret(query) or holds_key(query):
             return Verdict(Tier.REFUSE, "that text looks like a key or the number of a card; I will not send it")
+        if people.names_one(query, self._contacts):
+            return Verdict(Tier.REFUSE, "that names somebody from the owner's contacts; I will not send it")
         return RUN
 
     def rename(self, element: Element, window: Window, new_name: str) -> Verdict:
@@ -1264,6 +1314,53 @@ class Policy:
             return Verdict(Tier.ASK, "this app can change the system", f'Open "{clean(name)}"?', lasting=True)
         return RUN
 
+    def open_place(
+        self,
+        name: str,
+        target: str,
+        *,
+        runs: bool,
+        named: bool,
+        admin: bool = False,
+        from_web: bool = False,
+        elsewhere: bool = False,
+        unknown: bool = False,
+    ) -> Verdict:
+        """Judge opening a shortcut, folder, drive or file that was found on this computer by its name.
+
+        A program that the owner named themselves opens as with a double-click. One that only a plan names asks, and
+        for another agent or a phone it is a strict question: a shortcut can start anything with any arguments.
+
+        Args:
+            name: The name as it is shown to the owner.
+            target: What it leads to: a path, an address, or the program that a shortcut starts.
+            runs: Whether opening it can run a program or script, unlike a folder or a document.
+            named: Whether the owner said this name.
+            admin: Whether it asks for administrator rights.
+            from_web: Whether it was downloaded, as Windows marks it.
+            elsewhere: Whether it leads to another computer.
+            unknown: Whether it only may run something, because this kind of file is not known here.
+        """
+        ordinary = self.open_app(name, target, admin=admin)
+        if ordinary.tier is Tier.REFUSE:
+            return ordinary
+        question = f'Open "{clean(name)}"?'
+        if self.origin and runs:
+            return Verdict(Tier.ASK_STRICT, "this starts a program, and the request did not come from you", question)
+        if elsewhere:
+            return Verdict(Tier.ASK, "it leads to another computer", question, lasting=True)
+        if runs and from_web:
+            why = (
+                "it came from the internet, and I do not know this kind of file"
+                if unknown
+                else "it is a program that came from the internet"
+            )
+            return Verdict(Tier.ASK, why, question, lasting=True)
+        if ordinary.tier is not Tier.RUN or not runs or named:
+            return ordinary
+        why = "I do not know this kind of file" if unknown else "it starts a program that you did not name"
+        return Verdict(Tier.ASK, why, question)
+
     def open_url(self, url: str) -> Verdict:
         """Judge opening a web address. Only plain web addresses without keys/tokens/cards are possible at all."""
         decoded = unquote(url)
@@ -1302,7 +1399,7 @@ class Policy:
                 and not holds_secret(qs["q"][0])
                 and self.user_dictated(qs["q"][0])
             ):
-                return RUN
+                return self.search("Google", qs["q"][0])
         if named_property:
             return RUN
         said_port = port is None or str(port) in self._said
@@ -1312,9 +1409,24 @@ class Policy:
             return RUN
         return Verdict(Tier.ASK_STRICT, "you did not say this exact address", f'Open the web page "{clean(url, 300)}"?')
 
-    def search(self, site: str, about: str) -> Verdict:
-        """Judge opening the search page of a known site. Code makes the address; only the words tell anything."""
+    def search(self, site: str, about: str, *, known: bool = False) -> Verdict:
+        """Judge opening the search page of a known site. Code makes the address; only the words tell anything.
+
+        Args:
+            site: The name of the site.
+            about: What it gets to see.
+            known: Whether the caller has found somebody from the owner's contacts in ``about``, where the words alone
+                do not show it. The names that the policy knows are looked for in any case.
+        """
+        if holds_secret(about) or holds_key(about):
+            return Verdict(Tier.REFUSE, "that looks like a secret, and the site would see it")
         if self.user_dictated(about):
+            if known or people.names_one(about, self._contacts):
+                return Verdict(
+                    Tier.ASK,
+                    "that is somebody from your contacts, and the site sees the name",
+                    f'Search {site} for "{clean(about)}"?',
+                )
             return RUN
         return Verdict(
             Tier.ASK_STRICT,
@@ -1431,7 +1543,7 @@ class Policy:
         if self.origin:
             # Notes go into the planner's prompt of every later request of the person (CR11): only they may add one.
             return Verdict(Tier.REFUSE, "only you can make me remember something, not another agent")
-        if holds_secret(note):
+        if must_not_be_kept(note):
             return Verdict(Tier.REFUSE, "I do not save passwords, payment details or secrets in memory")
         asked_to_save = bool(self._said & _REMEMBER_WORDS)
         if asked_to_save and self.user_dictated(note):

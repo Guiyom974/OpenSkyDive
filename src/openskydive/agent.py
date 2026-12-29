@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Protocol
 
 from openskydive import background as bg
-from openskydive import limits, pages, takeover
+from openskydive import clarity, language, limits, pages, takeover
 from openskydive.decider import Choice, Decider, DeciderError
 from openskydive.desktop import NO_ANSWER, EffectStatus, Outcome
 from openskydive.experience import REPLAYED, Learner, NeedsStrictQuestionError, Way, awaits_text, refind
@@ -29,9 +29,9 @@ from openskydive.modes import (
 from openskydive.ocr import is_password_label
 from openskydive.planner import Planner, PlannerError, Situation, clock
 from openskydive.policy import is_secret_field
-from openskydive.quick import first_site, quick_call, window_quick_call
+from openskydive.quick import Quick, first_site, quick_call, window_quick_call
 from openskydive.recent import Recent
-from openskydive.state import Element, Snapshot, Window, clean
+from openskydive.state import Element, Snapshot, Window, clean, words
 from openskydive.timing import Timings
 from openskydive.tips import tip_for
 from openskydive.tools import FINAL_TOOLS, Call, Choices
@@ -57,6 +57,23 @@ def _mutating_step_no_effect(step: Step) -> bool:
     return step.outcome.status == "unverified" and "nothing changed" in step.outcome.text.casefold()
 
 
+def _asks_to_close(goal: str) -> bool:
+    """Return whether ``goal`` itself asks for a window to be closed or an app to be quit (CR61)."""
+    return bool(words(language.fold(goal)) & _CLOSING_WORDS)
+
+
+def _last_window_gone(state: RunState) -> bool:
+    """Return whether the window of the last carried-out step is no longer listed, with nothing looked at since.
+
+    Only a step that really touched the desktop counts, and the window handle it was planned on; a ``look`` since is
+    a look, so the answer may rest on what it saw.
+    """
+    last = state.steps[-1] if state.steps else None
+    if last is None or not state.step_window or last.call.tool == "look":
+        return False
+    return not any(window.hwnd == state.step_window for window in state.seen.windows)
+
+
 # A screen that has barely changed for this many steps in a row ends the task: the agent is going in circles (R1).
 CIRCLES_STEPS = 8
 MAX_FOUND = 3000
@@ -77,6 +94,20 @@ ANSWER_MIN, LOOK_MIN = 0.70, 0.60
 FINISHED_MIN, UNFINISHED_MAX = 0.6, 0.05
 # Actions whose result stays, so repeating one with the same words can only be a mistake.
 LASTING = frozenset("open_app open_url write move_window arrange_window remember clear_annotations sketch fill".split())
+
+# CR61: said once to a planner that answers "done" while the window of its last action has just closed or cannot be
+# found and nothing was looked at since (seen in a competitor's recording: Notepad closed, three lines "written").
+CLOSED_WINDOW_NOTE = (
+    "done -> NOT ACCEPTED: the window of your last action has closed or cannot be found, and you have looked at "
+    "nothing since. Your answer cannot rest on what that window showed before. Compare what was asked with what your "
+    "actions really did. If something is missing, do it now, or say plainly that it is not done. If only a window was "
+    "to be closed, open nothing again and just answer."
+)
+# A request in these words wants the window gone, so a closed window is the result and not a gap (CR61).
+_CLOSING_WORDS = frozenset(
+    "close closes closed closing quit quits quit quitted shutting shut shutdown ferme fermer fermez fermee fermé "
+    "fermée quitter quitte quitté quittée".split()
+)
 
 # Everyday commands that "again" may repeat. A click is left out: what lies under it may have changed.
 REPEATABLE = frozenset({"scroll", "press"})
@@ -300,6 +331,10 @@ class RunState:
     handoff_seen: set[str] = field(default_factory=set)
     false_done_rejects: int = 0
     step_limit: int = MAX_STEPS
+    # CR61: the window the last carried-out step was planned on, and whether the planner was already told that it
+    # had closed when it said done (once per attempt).
+    step_window: int = 0
+    window_gone_told: bool = False
     carry_ons: int = 0
 
 
@@ -330,6 +365,7 @@ class Agent:
         on_review: Callable[[str], None] | None = None,
         on_pause: Callable[[Pause], None] | None = None,
         steerable: bool = True,
+        unclear: Callable[[str, Snapshot], str] | None = None,
     ) -> None:
         """Connect the parts.
 
@@ -366,6 +402,8 @@ class Agent:
                 what the planner and the decider see, and so are the controls of such a window in front, because the
                 planner's words go back to that agent. No quick command is tried either, so that the goal never
                 counts as the person's own pick of a control.
+            unclear: Returns what to ask the owner when a fresh request can be meant in several ways on the screen, or
+                an empty text (:func:`openskydive.clarity.question`); ``None`` where there is no owner to ask.
         """
         self._mode: Mode = mode
         self._planner, self._hands, self._watch, self._decider = planner, hands, watch, decider
@@ -390,12 +428,13 @@ class Agent:
         self._on_target = on_target or (lambda _name: None)
         self._learner = learner
         self._hidden = hidden
+        self._unclear = unclear
         # Whether the last finish check passed, whether this request is learnt from, and whether the person took over
         # during the last step.
         self._verified = False
         self._learning = False
         self._interrupted = False
-        # The owner asked for web options instead of questions: at most three searches per task, one per question.
+        # The owner asked for web options instead of how-to questions: at most three searches per task, one each.
         self._search_left = 3
         self._researched: set[str] = set()
         # Memoize _shown(seen) for the current Snapshot so finish check + _situation reuse one pass (CR53).
@@ -644,6 +683,8 @@ class Agent:
         state.prev_controls = None
         state.handoff_seen.clear()
         state.false_done_rejects = 0
+        state.step_window = 0
+        state.window_gone_told = False
         # Only a fresh request can be a quick command or a question; one that is under way goes on with the planner.
         if not history and self._hidden is None:
             tried_quickly = len(steps)
@@ -680,6 +721,10 @@ class Agent:
             if direct is not None:
                 self._learning = False
                 return direct
+            # Asked before planning, because a planner that is unsure what is meant simply picks the first one.
+            if self._hidden is None and self._unclear and (asked := self._unclear(state.goal, state.seen)):
+                self._learning = False
+                return Result("ask", asked, steps)
         if state.learner is not None:
             state.examples = state.learner.examples()
         while True:
@@ -769,6 +814,11 @@ class Agent:
                         "another way before saying done."
                     )
                     continue
+                if not state.window_gone_told and _last_window_gone(state) and not _asks_to_close(goal):
+                    # CR61: the answer rests on a window that is no longer there; the planner looks again, once.
+                    state.window_gone_told = True
+                    history.append(CLOSED_WINDOW_NOTE)
+                    continue
                 if not state.doubted and state.finished < UNFINISHED_MAX:
                     # Ask once for a second look; if the planner insists, it is probably right.
                     state.doubted = True
@@ -781,8 +831,9 @@ class Agent:
                     and call.tool == "ask"
                     and self._search_left > 0
                     and (question := str(call.args.get("question", ""))) not in self._researched
+                    and not clarity.only_the_owner_knows(question)
                 ):
-                    # Look the question up before bringing it to the person; the answer is untrusted text.
+                    # Look up how something is done before asking the person; the answer is untrusted text.
                     self._researched.add(question)
                     self._search_left -= 1
                     call = Call("search_web", {"query": question[:400], "how": "quick"})
@@ -882,6 +933,9 @@ class Agent:
                     effect=EffectStatus.NOT_DISPATCHED,
                 )
             prev_controls = frozenset((e.type, e.name) for e in state.seen.reachable() if e.name.strip())
+            if decided is None:
+                # Where this step is carried out, for the closed-window check of a later "done" (CR61).
+                state.step_window = state.seen.active.hwnd if state.seen.active is not None else 0
             step = self._execute_one(state, call, plan_ms=plan_ms, outcome=decided, announce=False)
             if result := self._record_outcome(state, step, dispatched=decided is None):
                 return result
@@ -1410,11 +1464,21 @@ class Agent:
             return None
         return self._run_quick(state, found)
 
-    def _run_quick(self, state: RunState, found: Any) -> Result | None:
+    def _run_quick(self, state: RunState, found: Quick) -> Result | None:
         """Execute a resolved quick command and return the task result, or ``None`` to fall back to planning."""
-        call, message, plan_if_failed = found
-        if call.tool in FINAL_TOOLS:
-            return self._finish(call, state.steps)
+        if found.call.tool in FINAL_TOOLS:
+            return self._finish(found.call, state.steps)
+        if found.meant and (vouch := getattr(self._hands, "vouch_for", None)) is not None:
+            vouch(found.meant)
+        result: Result | None = None
+        for call in (found.call, *found.more):
+            result = self._run_quick_call(state, call, found.message, found.plan_if_failed)
+            if result is None or result.end != "done":
+                break
+        return result
+
+    def _run_quick_call(self, state: RunState, call: Call, message: str, plan_if_failed: bool) -> Result | None:
+        """Carry out one call of a quick command; ``None`` to let the planner look for another way."""
         steps = state.steps
         step = self._execute_one(state, call)
         if getattr(self._hands, "history_pictures_on", False):

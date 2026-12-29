@@ -15,14 +15,14 @@ import logging
 import os
 import re
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from urllib.parse import quote
 
-import comtypes
 import comtypes.client
 
 from openskydive import win32
+from openskydive.com import apart
 from openskydive.paths import DATA_DIR
 from openskydive.state import words
 from openskydive.win32 import kernel32, ole32, shell32
@@ -38,6 +38,17 @@ _SPOKEN = {
     "ms paint": "paint", "mspaint": "paint", "bloc notes": "notepad", "editor": "notepad", "rechner": "calculator",
     "calculatrice": "calculator",
 }  # fmt: skip
+# The same program under its English and its French Windows name, whichever of them this computer shows.
+_SAME = (
+    ("calculator", "calculatrice"), ("notepad", "bloc-notes"), ("file explorer", "explorateur de fichiers"),
+    ("settings", "parametres", "paramètres", "reglages"), ("clock", "horloge"), ("camera", "caméra", "appareil photo"),
+    ("task manager", "gestionnaire des taches", "gestionnaire des tâches"), ("calendar", "calendrier"),
+    ("control panel", "panneau de configuration"), ("snipping tool", "outil capture d'écran", "outil capture"),
+    ("command prompt", "invite de commandes"), ("sound recorder", "voice recorder", "enregistreur vocal"),
+    ("sticky notes", "pense-bêtes"), ("weather", "météo"), ("photos", "photo"),
+    ("microsoft store", "store", "app store"), ("visual studio code", "code"), ("firefox", "mozilla firefox"),
+    ("mail", "courrier"), ("maps", "cartes"),
+)  # fmt: skip
 _NOISE = frozenset("app application program the microsoft windows please".split())
 # Manifests are a few kilobytes; anything longer is cut, since its content is untrusted.
 MAX_MANIFEST = 64 * 1024
@@ -61,19 +72,7 @@ class App:
 
 def installed() -> list[App]:
     """Read the Windows app list, the same one the Start menu shows."""
-    # The shell's objects only work properly in a thread of the single-threaded COM kind. Read from any other thread,
-    # they caused access violations now and then, which end the whole process.
-    with ThreadPoolExecutor(1, "app-list") as pool:
-        return pool.submit(_read_app_list).result()
-
-
-def _read_app_list() -> list[App]:
-    comtypes.CoInitialize()
-    try:
-        return _entries()
-    finally:
-        # Every shell object is released by now; afterwards would be too late.
-        comtypes.CoUninitialize()
+    return apart(_entries)
 
 
 def _entries() -> list[App]:
@@ -91,6 +90,14 @@ def canonical(spoken: str) -> str:
     """Return the English app name for ``spoken`` when it is a common alias, else ``spoken`` in lower case."""
     text = " ".join(spoken.casefold().split())
     return _SPOKEN.get(text, text)
+
+
+def spoken_names(name: str) -> tuple[str, ...]:
+    """Return what people also call the app that Windows shows as ``name``, in lower case and without accents."""
+    low = name.casefold()
+    aliases = [said for said, meant in _SPOKEN.items() if meant == low and said != low]
+    aliases += [said for group in _SAME for said in group if low in group and said != low]
+    return tuple(dict.fromkeys(aliases))
 
 
 def match(spoken: str, apps: list[App]) -> App | None:
@@ -155,7 +162,7 @@ def program_path(target: str) -> Path | None:
     if not rest or ".." in PureWindowsPath(rest).parts:
         return None
     if found:
-        base = _known_folder(found[1])
+        base = known_folder(found[1])
         if base is None:
             return None
         path = base / rest
@@ -181,7 +188,7 @@ def drive_kind(root: str) -> int:
     return int(kernel32.GetDriveTypeW(root))
 
 
-def _known_folder(text: str) -> Path | None:
+def known_folder(text: str) -> Path | None:
     """Return the folder that Windows knows under the identifier ``text``, or ``None``."""
     try:
         identifier = (ctypes.c_byte * 16).from_buffer_copy(uuid.UUID(text).bytes_le)
@@ -255,6 +262,15 @@ def open_result_folder(folder: Path) -> None:
     if not folder.is_dir() or not folder.is_relative_to(DATA_DIR.resolve()):
         raise ValueError("not a result folder")
     os.startfile(folder, "explore")  # noqa: S606 - a folder of our own
+
+
+def open_spotify(about: str) -> None:
+    """Show the search results for ``about`` in the Spotify app; the words are quoted, so they stay a search.
+
+    Raises:
+        OSError: if no program is set up for these addresses.
+    """
+    os.startfile(f"spotify:search:{quote(about, safe='')}")  # noqa: S606 - a fixed scheme with quoted words
 
 
 def open_url(url: str) -> None:

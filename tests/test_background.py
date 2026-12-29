@@ -853,7 +853,9 @@ def test_session_and_app_wire_background_mode_menu_and_bar(tmp_path: Path) -> No
     sess._planner = SimpleNamespace(next_action=lambda _s: Call("done", {"message": "Done."}), check=None)  # type: ignore[assignment] - test fake
     sess._writer = SimpleNamespace(_name="", mail=lambda *_a: None)  # type: ignore[assignment] - test fake
     sess._workflow = SimpleNamespace(run=lambda *_a: None, update_contacts=lambda _c: None)  # type: ignore[assignment] - test fake
-    sess.macros = SimpleNamespace(store=SimpleNamespace(load=lambda: {}), handle=lambda *_a: None, did=lambda *_a: None)  # type: ignore[assignment] - test fake
+    sess.macros = SimpleNamespace(
+        store=SimpleNamespace(load=lambda: {}), expects=lambda *_a: False, handle=lambda *_a: None, did=lambda *_a: None
+    )  # type: ignore[assignment] - test fake
     sess.audit = Audit(tmp_path / "log")
 
     # Voice command toggles background mode and updates badge.

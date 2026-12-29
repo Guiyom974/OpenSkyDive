@@ -14,6 +14,8 @@ INSTRUCTIONS_PATH = APP_DIR / "instructions.md"
 MEMORY_PATH = DATA_DIR / "memory.md"
 # Notes the owner taught for one program, kept apart from the global notes (CR32).
 APP_MEMORY_PATH = DATA_DIR / "app_memory.json"
+# Shopping, to-do and other lists the owner keeps by voice.
+LISTS_PATH = DATA_DIR / "lists.json"
 ROUTINES_PATH = DATA_DIR / "routines.json"
 MACROS_DIR = DATA_DIR / "macros"
 LOG_DIR = DATA_DIR / "log"

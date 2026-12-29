@@ -26,7 +26,7 @@ import httpx
 from openskydive.chat import ChatError, Route, as_route
 from openskydive.loopback import default_ssl_context
 from openskydive.processes import ProcessError, run
-from openskydive.redact import holds_key
+from openskydive.redact import holds_key, register_secret
 
 log = logging.getLogger(__name__)
 
@@ -397,10 +397,15 @@ def _points(prices: tuple[float, float], sent: float, received: float) -> float:
 
 
 def poe_key() -> str:
-    """Return the user's Poe key from the environment or ``.poe.env`` in their folder; empty if there is none."""
+    """Return the user's Poe key from the environment or ``.poe.env`` in their folder; empty if there is none.
+
+    The key is registered with :func:`openskydive.redact.register_secret` so that no log line, audit record or helper
+    prompt can ever show it (CR60).
+    """
     names = ("POE_API_KEY_PRIMARY", "POE_API_KEY")
     for name in names:
         if value := os.environ.get(name, "").strip():
+            register_secret(value)
             return value
     try:
         lines = (Path.home() / ".poe.env").read_text(encoding="utf-8").splitlines()
@@ -411,4 +416,6 @@ def poe_key() -> str:
         name, equals, value = line.strip().removeprefix("export ").partition("=")
         if equals:
             values[name.strip()] = value.strip().strip("\"'")
-    return next((values[name] for name in names if values.get(name)), "")
+    found = next((values[name] for name in names if values.get(name)), "")
+    register_secret(found)
+    return found

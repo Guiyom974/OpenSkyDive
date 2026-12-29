@@ -141,7 +141,7 @@ def check_voice(config: Config) -> Iterator[Finding]:
         live_state = "auto (on, plugged in)" if live_words_enabled("auto") else "auto (off, on battery)"
     else:
         live_state = config.live_words
-    barge = "on (echo-gated)" if config.barge_in else "off"
+    barge = "on (ignores its own voice)" if config.barge_in else "off"
     if config.hands_free:
         hf = f'on (wake word "{config.wake_word}", {config.listen_window_s:.0f} s window)'
     else:

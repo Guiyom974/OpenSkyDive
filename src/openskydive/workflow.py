@@ -165,6 +165,33 @@ class Workflow:
         self._run_macro = run_macro
         return self._work(work, desk, agent, on_step, on_plan)
 
+    def look_up(
+        self,
+        said: str,
+        site: str,
+        about: str,
+        desk: Desk,
+        on_step: Callable[[Step], None],
+        on_plan: Callable[[str], None],
+    ) -> Result:
+        """Read what ``site`` has for ``about`` and answer ``said`` with it; nothing needs to be split or planned.
+
+        Args:
+            said: The owner's question.
+            site: A key of :data:`openskydive.pages.SITES`.
+            about: The words of the question that the site gets to see.
+            desk: Opens and reads the page.
+            on_step: Called after the page was read.
+            on_plan: Called with a short description before that.
+        """
+
+        def no_agent(_request: str, _found: str) -> Result:
+            raise AssertionError("looking something up never works on the screen")
+
+        self._paused = None
+        work = _Progress(said, said, [Errand("read", {"site": site, "about": about})], 1)
+        return self._work(work, desk, no_agent, on_step, on_plan)
+
     def _work(
         self,
         work: _Progress,

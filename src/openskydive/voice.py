@@ -75,6 +75,8 @@ THREADS = 8
 # Shorter recordings are a slip of the finger, not speech.
 MIN_SECONDS = 0.25
 MAX_SPOKEN = 500
+# Said when a long text is not read to its end, so that the voice does not seem to break off.
+_REST = {"en": "The rest is on the screen.", "fr-fr": "La suite est à l'écran."}
 
 # CR13: streaming VAD, live partial transcripts, early end, and echo-gated barge-in.
 VAD_FRAME = 512
@@ -261,6 +263,9 @@ class Mouth:
         self._made: queue.Queue[tuple[int, tuple[Samples, int] | None] | None] = queue.Queue(maxsize=1)
         self._turn_lock = threading.Lock()
         self._turn = 0
+        # How many texts of this turn are not over yet, and their words, to recognise their echo.
+        self._texts_left = 0
+        self._spoken = ""
         self._idle = threading.Event()
         self._idle.set()
         threading.Thread(target=self._make_ahead, name="mouth-maker", daemon=True).start()
@@ -278,6 +283,17 @@ class Mouth:
         """Return whether speech is queued or playing."""
         return not self._idle.is_set()
 
+    @property
+    def spoken(self) -> str:
+        """Return the text that is being said, to tell its echo from somebody else's words."""
+        with self._turn_lock:
+            return self._spoken
+
+    @property
+    def turn(self) -> int:
+        """Return the number of what is being said, so that :meth:`hush` can mean exactly that."""
+        return self._current_turn()
+
     def available_voices(self) -> tuple[str, ...]:
         """Return all voice IDs supported by the loaded Kokoro model."""
         return tuple(sorted(self._model.get_voices()))
@@ -294,6 +310,10 @@ class Mouth:
         """Return the trailing ``seconds`` of 16 kHz playback audio for echo gating."""
         return self._speaker.echo_window(seconds)
 
+    def played(self, seconds: float) -> Samples:
+        """Return the last ``seconds`` of 16 kHz playback, up to now, to take the own voice out of a recording."""
+        return self._speaker.played(seconds)
+
     def make(self, text: str) -> tuple[Samples, int]:
         """Return the sound of ``text`` and its sample rate."""
         with self._voice_lock:
@@ -302,32 +322,59 @@ class Mouth:
         samples, rate = self._model.create(text, voice, speed, language)
         return samples.astype(np.float32), rate
 
-    def say(self, text: str) -> None:
-        """Speak ``text`` soon, instead of anything still being said."""
-        self.hush()
+    def say(self, text: str, *, after: bool = False) -> None:
+        """Speak ``text`` soon.
+
+        Args:
+            text: What to say.
+            after: Let what is being said finish first. Meant for news that comes by itself, such as a reminder; an
+                answer to something the owner just did takes the place of what was being said.
+        """
         parts = sentences(text)
+        if after and parts:
+            with self._turn_lock:
+                # Not idle includes the last words that still sound after everything has left the queue.
+                if self.speaking:
+                    self._put_locked(parts)
+                    return
+        self.hush()
         if not parts:
             return
-        turn = self._current_turn()
         self._idle.clear()
         if self.on_speaking:
             self.on_speaking(True)
-        for sentence in parts:
-            self._queue.put((turn, sentence))
-        self._queue.put((turn, ""))
+        with self._turn_lock:
+            self._put_locked(parts)
 
-    def hush(self) -> None:
-        """Fall silent now and forget what was left to say."""
-        lock = getattr(self, "_turn_lock", None)
-        if lock is not None:
-            with lock:
-                self._turn += 1
-        else:
+    def _put_locked(self, parts: list[str]) -> None:
+        """Queue one text for the present turn; the caller holds the turn lock."""
+        self._texts_left += 1
+        self._spoken = f"{self._spoken} {' '.join(parts)}".strip()
+        for sentence in parts:
+            self._queue.put((self._turn, sentence))
+        self._queue.put((self._turn, ""))
+
+    def hush(self, turn: int | None = None) -> bool:
+        """Fall silent now and forget what was left to say.
+
+        Args:
+            turn: Do so only while this is still what is being said (see :attr:`turn`), because something else may
+                have begun since the caller made up its mind.
+
+        Returns:
+            Whether it fell silent; ``False`` only if ``turn`` was over already.
+        """
+        with self._turn_lock:
+            if turn is not None and turn != self._turn:
+                return False
             self._turn += 1
+            self._texts_left = 0
+            self._spoken = ""
         was_busy = not self._idle.is_set()
         self._idle.set()
         if was_busy and self.on_speaking:
             self.on_speaking(False)
+        return True
 
     def wait(self, timeout: float = 30) -> bool:
         """Wait until everything is said."""
@@ -352,8 +399,9 @@ class Mouth:
                 continue
             try:
                 self._made.put((turn, self.make(sentence)))
-            except (AudioError, RuntimeError, ValueError) as exc:
-                # Everything spoken is also shown as a caption, so silence loses nothing.
+            except Exception as exc:  # noqa: BLE001 - onnxruntime raises direct Exception subclasses
+                # Everything spoken is also shown as a caption, so silence loses nothing; an ended worker would leave
+                # the app mute for good.
                 log.warning("cannot speak: %s", type(exc).__name__)
         self._made.put(None)
 
@@ -365,9 +413,18 @@ class Mouth:
                 continue
             if sound is None:
                 end_turn = getattr(self._speaker, "end_turn", None)
+                with self._turn_lock:
+                    if turn == self._turn:
+                        self._texts_left -= 1
+                    if turn != self._turn or self._texts_left:
+                        continue  # hushed meanwhile, or another text follows
                 if callable(end_turn):
-                    end_turn()
-                self._idle.set()
+                    end_turn(lambda turn=turn: turn == self._current_turn())
+                with self._turn_lock:
+                    if turn != self._turn or self._texts_left:
+                        continue  # hushed, or another text came while the last words sounded
+                    self._spoken = ""
+                    self._idle.set()
                 if self.on_speaking:
                     self.on_speaking(False)
                 continue
@@ -379,12 +436,18 @@ class Mouth:
 
 
 def sentences(text: str) -> list[str]:
-    """Split ``text`` for speaking, so that the first words come quickly; addresses and long texts are shortened."""
+    """Split ``text`` for speaking, so that the first words come quickly; addresses and long texts are shortened.
+
+    A long text ends with a whole sentence and a word about the rest: breaking off in the middle sounds like a fault.
+    """
     text = re.sub(r"https?://(?:www\.)?([^/\s]+)\S*", r"\1", text)
     text = re.sub(r"[*_`#|<>]+", " ", text.replace("\\n", ". "))
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > MAX_SPOKEN:
-        text = text[:MAX_SPOKEN].rsplit(" ", 1)[0] + "."
+        rest = _REST.get(voice_for(text, "")[1], _REST["en"])
+        room = text[: MAX_SPOKEN - len(rest) - 2]
+        whole = re.match(r".*[.!?…](?=\s)", room)
+        text = f"{whole[0] if whole else room.rsplit(' ', 1)[0] + '.'} {rest}"
     return [s for s in re.split(r"(?<=[.!?…])\s+", text) if re.search(r"\w", s)]
 
 
@@ -737,7 +800,11 @@ def _rms_envelope(samples: Samples, frame_len: int = 160) -> Samples:
 
 
 class BargeInDetector:
-    """Detects user speech while Kokoro speaks, ignoring OpenSkyDive's own playback echo."""
+    """Detects user speech while Kokoro speaks by comparing loudness patterns with the playback.
+
+    The app no longer uses it: in made-up rooms it took OpenSkyDive's own voice for the owner's in about half of all
+    answers (see :mod:`openskydive.interrupt`, which took its place). It stays as the yardstick for that comparison.
+    """
 
     def __init__(
         self,

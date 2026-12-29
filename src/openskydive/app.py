@@ -18,7 +18,7 @@ import winsound
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, TypeGuard
 
 import numpy as np
 from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, QUrl, Signal, Slot
@@ -28,15 +28,19 @@ from PySide6.QtWidgets import QApplication, QDialog, QMenu, QSystemTrayIcon
 from openskydive import (
     app_notes,
     approval,
+    asides,
     background,
     inputs,
+    interrupt,
     language,
     limits,
     macro_words,
     marks,
     mcp_host,
     modes,
+    own_lists,
     reminders,
+    ringing,
     schedule,
     scope,
     screens,
@@ -53,6 +57,7 @@ from openskydive.audio_control import AudioController
 from openskydive.config import Config, ConfigError
 from openskydive.desktop import Question
 from openskydive.engine import EngineError
+from openskydive.everyday import asks_again
 from openskydive.execution import Review, says_checked
 from openskydive.geometry import Monitor, Point, Rect
 from openskydive.guard import Guard, Stopped
@@ -72,6 +77,7 @@ from openskydive.hud import (
     palette_for,
 )
 from openskydive.inbox import Pause, PlanSuperseded, TaskControl, Version
+from openskydive.interrupt import InterruptionJudge
 from openskydive.loopback import brain_base_url, local_client
 from openskydive.panels import (
     AgentResultWindow,
@@ -96,7 +102,7 @@ from openskydive.voice import (
     KNOWN_VOICES,
     LIVE_WINDOW_S,
     MIN_SECONDS,
-    BargeInDetector,
+    VAD_FRAME,
     EarlyEndpoint,
     Ears,
     HandsFreeListener,
@@ -120,6 +126,8 @@ CONFIRM_S = 15.0
 # How often an open question is checked for a stop or a change of its request.
 QUESTION_POLL_S = 0.05
 SECRET_WAIT_S = 300.0
+# What begins this soon after the voice was talked over is the same speech that stopped it.
+TALKED_OVER_S = 2.0
 # How long an answer may take before it counts as a new request.
 FOLLOW_UP_S = 90.0
 # A question that comes with a list or a preview takes time to read before it can be answered.
@@ -426,6 +434,23 @@ class OpenQuestion(NamedTuple):
     lasts: float = FOLLOW_UP_S
 
 
+def _only_asks_for_notes(text: str) -> bool:
+    """Return whether ``text`` only wants to hear the notes about a program, so that nothing was changed."""
+    command = app_notes.understand(text)
+    return command is None or command.kind not in {"add", "clear"}
+
+
+class ReminderQuestion(NamedTuple):
+    """A question about a timer or reminder that lacks something, such as "When?"; the next words may answer it."""
+
+    # The command so far, in the owner's words.
+    request: str
+    question: str
+    # ``time.monotonic()`` when it was asked.
+    asked: float
+    lasts: float = FOLLOW_UP_S
+
+
 class App:
     """The controller. It implements :class:`openskydive.desktop.Interface` for the agent."""
 
@@ -468,6 +493,7 @@ class App:
         self._tasks = ThreadPoolExecutor(1, "task")
         self._speech = ThreadPoolExecutor(1, "speech")
         self._live_pool = ThreadPoolExecutor(1, "live")
+        self._beside = ThreadPoolExecutor(1, "beside")
         self._microphone: Microphone | None = None
         self._ears: Ears | None = None
         self._mouth: Mouth | None = None
@@ -482,7 +508,13 @@ class App:
         self._monitoring = False
         self._live_inflight = False
         self._live_transcriber: LiveTranscriber | None = None
-        self._barge_in: BargeInDetector | None = None
+        self._barge_in: InterruptionJudge | None = None
+        # The text (as the mouth counts them) for which the microphone is being compared with the voice.
+        self._judged_turn: int | None = None
+        # What was being said when somebody talked over it, and when that was (hands-free only).
+        self._talked_over = ("", 0.0)
+        # Whether something was said since the running task began, such as the answer to "what are you doing?".
+        self._told_meanwhile = False
         self._hands_free_listener: HandsFreeListener | None = None
         self._early_endpoint = EarlyEndpoint(clock=time.perf_counter)
         self._pending_listen_window = False
@@ -506,6 +538,7 @@ class App:
         self._secret_lock = threading.Lock()
         # A question of the agent that the next request may answer.
         self._open_question: OpenQuestion | None = None
+        self._reminder_asked: ReminderQuestion | None = None
         # The request that runs or has just ended, and when it ended, for corrections such as "no, the other one".
         self._earlier: Earlier | None = None
         self._earlier_ended = 0.0
@@ -543,12 +576,16 @@ class App:
         self._confirm_lock = threading.Lock()
         # Timers and reminders (CR34): looked at every two seconds, on the interface thread.
         self._reminders = reminders.Reminders()
+        # Shopping, to-do and other lists kept by voice.
+        self._lists = own_lists.OwnLists()
         self._alert: tuple[reminders.Item, float] | None = None
+        self._ringer = ringing.Ringer()
+        self._rang: set[tuple[str, str]] = set()
         self._reminders_started = False
         # What fell due before this moment was missed while the app was closed; the summary may come later (locked).
         self._reminders_since = dt.datetime.now().astimezone()
         self._reminder_timer = QTimer(interval=2000)
-        self._reminder_timer.timeout.connect(self._check_reminders)
+        self._reminder_timer.timeout.connect(self._tell_what_waits)
         self._reminder_timer.start()
         # Guard events arrive on a blocking daemon thread (zero idle Qt wakeups); _events runs only while
         # recording or showing a confirmation dialog (CR54).
@@ -907,12 +944,34 @@ class App:
     def _wipe_history_from_settings(self) -> str:
         store = HistoryStore(LOG_DIR, HISTORY_PICTURES_DIR, experience=getattr(self.session, "experience", None))
         res = store.wipe(on_wipe_memory=self.session.clear_recent_requests)
-        # Timers and reminders are data of the person too (CR34).
-        if (reminders_store := getattr(self, "_reminders", None)) is not None:
-            reminders_store.clear()
+        left = self._forget_what_was_kept()
         if getattr(self, "_history", None) is not None and self._history is not None:
             self._history.refresh()
-        return res.summary()
+        if not left:
+            return res.summary()
+        return f"{res.summary()} I could not delete {' and '.join(left)}: another program holds the file. Try again."
+
+    def _forget_what_was_kept(self) -> list[str]:
+        """Delete reminders (CR34), the owner's lists and names for things; they are data of the person too.
+
+        Returns:
+            What is still there because its file could not be deleted. The others go all the same.
+        """
+        left = []
+        for what, forget in (
+            ("your reminders", getattr(getattr(self, "_reminders", None), "clear", None)),
+            ("your lists", getattr(getattr(self, "_lists", None), "clear", None)),
+            ("your names for things", getattr(getattr(self, "session", None), "forget_names", None)),
+            ("your last request", getattr(getattr(getattr(self, "session", None), "everyday", None), "wipe", None)),
+        ):
+            if forget is None:
+                continue
+            try:
+                forget()
+            except OSError as exc:
+                log.warning("%s cannot be deleted: %s", what, type(exc).__name__)
+                left.append(what)
+        return left
 
     def _clear_app_notes(self) -> int:
         """Forget the notes taught per program (CR32); a session without the store has none."""
@@ -1164,7 +1223,7 @@ class App:
         if self._ears is not None:
             self._live_transcriber = LiveTranscriber(self._ears.recognise_window)
             try:
-                self._barge_in = BargeInDetector(SileroStream())
+                self._barge_in = InterruptionJudge(SileroStream(), self._ears.recognise_window)
             except Exception as exc:  # noqa: BLE001 - onnxruntime raises direct Exception subclasses; optional VAD must not block startup
                 log.warning("voice VAD setup failed: %s", type(exc).__name__)
             if self._hands_free:
@@ -1393,6 +1452,7 @@ class App:
     def close(self) -> None:
         """Stop the current task and release everything."""
         self._closing = True
+        self._hush_ringing()
         # No agent may begin anything while the app closes.
         self._serve_agents(False, wait=True)
         self._serve_remote(False)
@@ -1451,7 +1511,7 @@ class App:
         self.session.close()
 
     def _end_workers(self) -> None:
-        for pool in (self._live_pool, self._speech, self._tasks):
+        for pool in (self._live_pool, self._speech, self._beside, self._tasks):
             pool.shutdown(wait=True, cancel_futures=True)
 
     # --- showing and audio monitoring (CR13) -------------------------------------------------------------------------
@@ -1591,14 +1651,7 @@ class App:
             return
         mouth = getattr(self, "_mouth", None)
         if mouth is not None and mouth.speaking:
-            barge = getattr(self, "_barge_in", None)
-            if self.config.barge_in and barge is not None and barge.feed(frame, mouth.echo_window(0.4)):
-                mouth.hush()
-                barge.reset()
-                self._pending_listen_window = False
-                if getattr(self, "_hands_free", False) and self._hands_free_listener is not None:
-                    self._hands_free_listener.start_capture()
-                    self._hands_free_listener.feed(frame)
+            self._listen_over_voice(frame, mouth)
             return
         if not getattr(self, "_hands_free", False) or self._hf_asleep:
             return
@@ -1632,6 +1685,30 @@ class App:
             listener.feed(frame)
             if listener.capturing:
                 self._hf_last_activity = time.monotonic()
+
+    def _listen_over_voice(self, frame: Samples, mouth: Mouth) -> None:
+        """Fall silent when somebody else's words are heard while OpenSkyDive speaks; runs on the audio thread."""
+        judge = getattr(self, "_barge_in", None)
+        if judge is None or not self.config.barge_in:
+            return
+        # The turn is read first: working out the words takes a moment, in which another text may have begun.
+        turn, saying = mouth.turn, mouth.spoken
+        if turn != getattr(self, "_judged_turn", None):
+            self._judged_turn = turn
+            judge.reset()  # what the microphone heard before belongs to other words
+        if not judge.feed(frame, mouth.played, saying) or not mouth.hush(turn):
+            return
+        self._pending_listen_window = False
+        listener = getattr(self, "_hands_free_listener", None)
+        if not getattr(self, "_hands_free", False) or listener is None:
+            return
+        # An answer to a question may well consist of the question's own words, so only other speech is checked.
+        asked = getattr(self, "_pending", None) is not None or getattr(self, "_open_question", None) is not None
+        self._talked_over = ("" if asked else saying, time.perf_counter())
+        # The words that stopped the voice are the beginning of what the owner wants.
+        listener.start_capture()
+        for start in range(0, len(judge.heard) - VAD_FRAME + 1, VAD_FRAME):
+            listener.feed(judge.heard[start : start + VAD_FRAME])
 
     def _start_listen_window(self) -> None:
         """Open the post-answer listening window when hands-free is active."""
@@ -1699,9 +1776,27 @@ class App:
         if (cfg_obj is not None and not cfg_obj.speak) or self._recording:
             return
         if self._mouth:
+            self._told_meanwhile = True
             self._mouth.say(text)
         elif getattr(self, "_mouth_loading", False):
             self._pending_speech = text
+
+    def _speaks(self) -> bool:
+        """Return whether OpenSkyDive is saying something right now."""
+        mouth = getattr(self, "_mouth", None)
+        return mouth is not None and mouth.speaking
+
+    def _say_about_task(self, text: str) -> None:
+        """Say how the task ended or what it asks, without cutting off what was said since the task began.
+
+        That is the answer to something the owner asked meanwhile. What is older makes way, as with any other request.
+        """
+        self._last_answer = text
+        if getattr(self, "_told_meanwhile", False) and self._speaks() and self.config.speak and not self._recording:
+            assert self._mouth is not None  # noqa: S101 - it speaks
+            self._mouth.say(text, after=True)
+        else:
+            self._say(text)
 
     # --- keys --------------------------------------------------------------------------------------------------------
 
@@ -1743,6 +1838,7 @@ class App:
             else:
                 log.warning("talk key + Enter that began before the question was ignored")
         elif kind == "esc":
+            self._hush_ringing()
             if self._mouth:
                 self._mouth.hush()
             self._clear_overlays()
@@ -1784,6 +1880,7 @@ class App:
         if active is not None and self.guard.stops > active.stops_before:
             active.control.stop()
         self._pending_listen_window = False
+        self._hush_ringing()
         if self._mouth:
             self._mouth.hush()
         self._clear_overlays()
@@ -1862,6 +1959,7 @@ class App:
     def _talk_down(self) -> None:
         if not self._ready or self._recording:
             return
+        self._hush_ringing()
         self._hf_wake()
         self._talk_started = time.perf_counter()
         self._early_endpoint.repress()
@@ -2006,6 +2104,9 @@ class App:
     def _heard(self, text: str, pressed: float = 0.0, *, hands_free: bool = False, hear_ms: float = 0.0) -> None:
         if hands_free and not getattr(self, "_hands_free", False):
             return
+        if hands_free and self._was_own_voice(text, pressed):
+            log.info("what was heard over the voice holds no request")
+            return
         # What the speech ear mishears, replaced by what the owner calls it (R5).
         text = apply_aliases(text, getattr(self.config, "voice_aliases", {}) or {})
         reply = understand_reply(text)
@@ -2031,6 +2132,14 @@ class App:
             self.guard.request_stop()
         else:
             self._request(text, hear_ms=hear_ms)
+
+    def _was_own_voice(self, text: str, began: float) -> bool:
+        """Return whether ``text``, heard over the voice, has no word of weight that OpenSkyDive was not saying itself.
+
+        Should an echo ever stop the voice, it must not become a request as well.
+        """
+        saying, when = getattr(self, "_talked_over", ("", 0.0))
+        return bool(saying) and abs(began - when) < TALKED_OVER_S and not interrupt.wants_something(text, saying)
 
     def _answer_status(self, french: bool) -> None:
         """Say what the running task is doing, in the words that the bar shows."""
@@ -2119,7 +2228,11 @@ class App:
         lang_code = translated.code if translated else ""
         text = translated.text if translated else text
         normalized = " ".join(text.casefold().strip(" .!?").split())
-        if turns.is_dangling_verb(normalized) and not self._pending:
+        # "Turn it down" or "what time is it" stands on its own: it is no correction and has all that it needs.
+        everyday = self._knows_everyday(shown, text)
+        # "Play" and "pause" alone are the keys of a media player.
+        whole = everyday or (normalized in {"play", "pause"} and hasattr(self.session, "knows_everyday"))
+        if turns.is_dangling_verb(normalized) and not self._pending and not whole:
             # A bare action verb with nothing to act on is never sent to the planner (R6).
             self._language = lang_code
             self._show(
@@ -2131,6 +2244,7 @@ class App:
                 hide_after=4,
             )
             return
+        self._hush_ringing()
         if self._hf_asleep:
             self._hf_wake()
         if getattr(self, "_running", False) and turns.stops_task(text, running=True):
@@ -2179,13 +2293,33 @@ class App:
                 self._language = lang_code
             self._checked()
             return
+        if asks_again(shown) and (last := getattr(self, "_last_answer", "")):
+            self._language = lang_code
+            if not self._running:
+                self._show(Display("ready", last), hide_after=4 + len(last) / 14)
+            self._say(last)
+            return
         if (note_answer := self._notes_command(shown)) is not None:
             self._language = lang_code
-            self._answer_reminder_command(note_answer)
+            # A note that was kept or deleted cannot be taken back, and "undo that" must not take back something older.
+            self._answer_reminder_command(note_answer, shown, None if _only_asks_for_notes(shown) else lambda: False)
             return
-        if (answer := self._remind_command(shown, text)) is not None:
+        # While a macro is described or reviewed, its words are for nothing else.
+        macros = getattr(self.session, "macros", None)
+        for_macros = macros is not None and macros.listening
+        if not for_macros and (told := self._list_command(shown)) is not None:
             self._language = lang_code
-            self._answer_reminder_command(answer)
+            self._answer_reminder_command(told, shown, self._lists.way_back())
+            return
+        if not for_macros and self._timer_beside(shown, hear_ms):
+            return
+        # An alarm that rings can be answered all the same.
+        if (not for_macros or self._rings()) and (answer := self._remind_command(shown, text)) is not None:
+            self._language = lang_code
+            back = self._reminders.way_back()
+            self._answer_reminder_command(
+                answer, shown, None if back is None else lambda: back(dt.datetime.now().astimezone())
+            )
             return
         if (setting := understand_setting(text, getattr(self, "config", Config()))) is not None:
             self._handle_setting_command(setting, lang_code)
@@ -2221,6 +2355,8 @@ class App:
                 lang_code == "fr" or bool(re.match(r"(?:que fais|o[uù] en|tu es|tu as)", text.casefold()))
             )
             return
+        if self._running and everyday and self._do_meanwhile(shown, text, lang_code):
+            return
         if self._running:
             control = getattr(self, "_control", None)
             if control is not None and control.overflowed and self._earlier is not None and self._restated(text, shown):
@@ -2228,6 +2364,7 @@ class App:
                 return
             if (
                 not had_next_prefix
+                and not everyday
                 and not self.session.is_mode_command(text)
                 and self._earlier is not None
                 and (change := correction(text, self._earlier))
@@ -2263,13 +2400,14 @@ class App:
         elif self.session.is_mode_command(text):
             # "Go ahead", "no", "preview mode" or "only work in Excel" stand on their own (CR12).
             self._open_question = None
-        elif self._open_question and time.monotonic() - self._open_question.asked < self._open_question.lasts:
+        elif self._answers(self._open_question, shown, everyday=everyday):
             before = self._open_question.request
             goal = f'{before.goal}. (You asked: "{self._open_question.question}" The user answered: "{text}")'
             said = f"{before.said} {text}".strip()
             constraints = before.restrictions().update(text)
         elif (
             not had_next_prefix
+            and not everyday
             and self._earlier
             and time.monotonic() - self._earlier_ended < FOLLOW_UP_S
             and (change := correction(text, self._earlier))
@@ -2289,6 +2427,64 @@ class App:
             self._show(Display("thinking", "Working in the background" if will_bg else shown, "Deciding what to do"))
         self._mark_screen()
         self._submit_work(goal, said, shown, lang_code, hear_ms=hear_ms, constraints=constraints)
+
+    @staticmethod
+    def _answers(question: OpenQuestion | None, shown: str, *, everyday: bool) -> TypeGuard[OpenQuestion]:
+        """Return whether ``shown`` is the answer to ``question``.
+
+        "Turn the volume down" is a request of its own and ends the question, unless it only repeats words of it:
+        "Which one: Pause or Mute?" - "Mute".
+        """
+        if question is None or time.monotonic() - question.asked >= question.lasts:
+            return False
+        offered = set(re.findall(r"\w+", question.question.casefold()))
+        return not everyday or set(re.findall(r"\w+", shown.casefold())) <= offered
+
+    def _knows_everyday(self, shown: str, text: str) -> bool:
+        """Return whether a request is one that the session carries out itself, such as "turn it down"."""
+        knows = getattr(self.session, "knows_everyday", None)
+        return bool(knows(shown, text)) if knows is not None else False
+
+    def _do_meanwhile(self, shown: str, text: str, lang_code: str) -> bool:
+        """Do something small at once although a task runs; ``False`` if it has to wait for its turn.
+
+        It runs beside the task, in a thread of its own: Windows may need a moment to answer, and the bar must not.
+        """
+        if not self.session.knows_everyday(shown, text, meanwhile=True):
+            return False
+
+        def later() -> None:
+            # It could not be done beside the task after all, such as "play" without a player: it gets its turn.
+            q = getattr(self.session, "queue", None)
+            if self._running and q is not None and q.add(QueuedRequest(text, shown, lang_code)):
+                self._update_queue()
+            elif self._running:
+                self._notify_queue(self._reply_text("The queue is full (at most 3 requests).", lang_code))
+            else:
+                self._request(shown)
+
+        def work() -> None:
+            try:
+                result = self.session.meanwhile((shown, text), self, lang_code)
+            except Exception:  # noqa: BLE001 - the task goes on whatever happens here
+                log.exception("a small request beside a task failed")
+                result = Result(
+                    "fail", "Something went wrong inside OpenSkyDive. The details are in data/openskydive.log."
+                )
+            if result is None:
+                self._relay.soon.emit(later)
+                return
+            told = language.reply(result.message, lang_code) if lang_code else result.message
+            self._relay.soon.emit(lambda: self._tell_beside(told))
+
+        self._beside.submit(work)
+        return True
+
+    def _tell_beside(self, told: str) -> None:
+        """Say the answer to a small request; the bar goes on showing the task."""
+        self._last_answer = told
+        self._notify_queue(told)
+        self._say(told)
 
     def _screen_in_use(self) -> Monitor:
         """Return the screen that a task works on: that of a screen scope, else that of the window in front."""
@@ -2342,6 +2538,7 @@ class App:
             goal, said, shown, language_code, origin, hear_ms, self.guard.stops, TaskControl(), constraints
         )
         self._active_request = request
+        self._told_meanwhile = False
         # Only a task of the owner takes corrections while it runs; the owner's words about another one restart it.
         self._control = None if origin else request.control
         self._earlier = Earlier(goal, request.owner_words, "running", constraints, origin=origin)
@@ -2488,7 +2685,11 @@ class App:
             mode: Mode = "done" if result.end == "done" else "failed"
             reading_time = 4 + len(text) / 14 + len(result.detail) / 20
             self._show(Display(mode, text, result.detail, step=len(result.steps)), hide_after=reading_time)
-        self._say(text)
+        self._say_about_task(text)
+        self._listen_once_read_out()
+
+    def _listen_once_read_out(self) -> None:
+        """Open the hands-free listening window for an answer, as soon as the voice has read out what there is."""
         if self._mouth is not None and self._mouth.speaking:
             self._pending_listen_window = bool(getattr(self, "_hands_free", False) and self.config.listen_window_s > 0)
         else:
@@ -2557,6 +2758,11 @@ class App:
         open_programs = frozenset(w.exe.casefold() for w in windows.list_windows(_OWN_PIDS))
         return app_notes.answer(command, store, active, open_programs)
 
+    def _list_command(self, shown: str) -> str | None:
+        """Carry out a request about one of the owner's lists and return the answer; ``None`` if it is none."""
+        store = getattr(self, "_lists", None)
+        return store.handle(shown) if store is not None else None
+
     def _remind_command(self, shown: str, text: str) -> str | None:
         """Carry out a timer or reminder command (CR34) and return the answer; ``None`` if it is none.
 
@@ -2567,37 +2773,139 @@ class App:
         if store is None:
             return None
         now = dt.datetime.now().astimezone()
-        alert = getattr(self, "_alert", None)
-        alerting = alert[0] if alert and time.monotonic() - alert[1] < reminders.ALERT_WINDOW_S else None
-        answer = store.handle(shown, now, alerting=alerting)
+        alerting = self._rings()
+        # The next words answer an open question such as "When?", or are something else and end it.
+        before, self._reminder_asked = getattr(self, "_reminder_asked", None), None
+        request, answer = shown, store.handle(shown, now, alerting=alerting)
         if answer is None and text != shown:
             answer = store.handle(text, now, alerting=alerting)
+        if (
+            answer is None
+            and before is not None
+            and time.monotonic() - before.asked < before.lasts
+            # French puts a space before the question mark.
+            and (put_off := asides.put_off(shown, french=before.question.endswith(" ?"))) is not None
+        ):
+            if put_off[1]:
+                self._reminder_asked = before._replace(asked=time.monotonic())
+            return put_off[0]
+        if answer is None and before is not None and self._completes(before, shown, text, now):
+            request = f"{before.request} {shown}"
+            answer = store.handle(request, now)
+            if answer == before.question:
+                return None  # these words did not answer it
+        if answer is not None and answer.endswith("?"):
+            self._reminder_asked = ReminderQuestion(request, answer, time.monotonic())
         if alerting is not None and answer is not None and alerting.id not in {i.id for i in store.load()}:
             self._alert = None
+            self._hush_ringing()
         return answer
 
-    def _answer_reminder_command(self, answer: str) -> None:
-        """Show and say the answer to a timer or reminder command without disturbing a task that is running."""
+    def _rings(self) -> reminders.Item | None:
+        """Return the alarm, timer or reminder that was told a moment ago, which "done" would be about."""
+        alert = getattr(self, "_alert", None)
+        return alert[0] if alert and time.monotonic() - alert[1] < reminders.ALERT_WINDOW_S else None
+
+    def _completes(self, before: ReminderQuestion, shown: str, text: str, now: dt.datetime) -> bool:
+        """Return whether the words are the answer to ``before``; a request of its own ends the question."""
+        if time.monotonic() - before.asked >= before.lasts or self._knows_everyday(shown, text):
+            return False
+        return any(reminders.completes(before.question, words, now) for words in dict.fromkeys((shown, text)))
+
+    def _timer_beside(self, shown: str, hear_ms: float) -> bool:
+        """Carry out "open Spotify and set a timer for 10 minutes": the timer here, the rest as its own request.
+
+        The answer to the timer is told after the other request, which would cut it off.
+
+        Returns:
+            Whether ``shown`` was such a sentence.
+        """
+        store = getattr(self, "_reminders", None)
+        both = reminders.apart(shown, dt.datetime.now().astimezone()) if store is not None else None
+        if both is None or (answer := self._remind_command(both[0], both[0])) is None:
+            return False
+        self._unheard.append(answer)
+        self._request(both[1], hear_ms)
+        return True
+
+    def _hush_ringing(self) -> None:
+        """End the sound of an alarm or timer: somebody is there."""
+        if (ringer := getattr(self, "_ringer", None)) is not None:
+            ringer.stop()
+
+    def _ring(self, store: reminders.Reminders, now: dt.datetime) -> None:
+        """Ring once for each alarm or timer that has come due, also during a task and on a locked computer.
+
+        What a sound says is no secret, and pasta does not wait for a task. Only an open microphone does: it rings as
+        soon as the owner has finished speaking.
+        """
+        ringer = getattr(self, "_ringer", None)
+        if ringer is None or getattr(self, "_recording", False):
+            return
+        for item in store.to_ring(now, self._reminders_since):
+            if (item.id, item.at) not in self._rang:
+                self._rang.add((item.id, item.at))
+                ringer.start(item.kind)
+
+    def _answer_reminder_command(self, answer: str, request: str = "", back: Callable[[], bool] | None = None) -> None:
+        """Show and say the answer to a timer, reminder or list command without disturbing a task that is running.
+
+        Args:
+            answer: What to tell the owner.
+            request: What they said.
+            back: Takes the change back, for "undo that"; ``None`` if nothing was changed.
+        """
+        everyday = getattr(self.session, "everyday", None)
+        if everyday is not None:
+            everyday.did(request, answer, back)
+        asks = answer.endswith("?")
         if not self._running:
-            self._show(Display("ready", answer), hide_after=6)
+            self._show(Display("ready", answer), hide_after=30 if asks else 6)
         self._say(answer)
+        if asks:
+            self._listen_once_read_out()
+
+    def _occupied(self) -> bool:
+        """Return whether a task, an open question, a coding agent, the voice or the owner needs the bar now.
+
+        What comes by itself, such as a reminder, then waits: it would replace an answer on the bar and cut it off in
+        the middle of a sentence, or be lost while the owner speaks.
+        """
+        listener = getattr(self, "_hands_free_listener", None)
+        return (
+            bool(self._running)
+            or self._pending is not None
+            or self._agent_working()
+            or self._speaks()
+            or getattr(self, "_recording", False)
+            or bool(getattr(listener, "capturing", False))
+        )
+
+    def _tell_what_waits(self) -> None:
+        """Tell news that waited for the voice, and then what has come due; called every two seconds."""
+        if self._unheard and not self._occupied():
+            waited, self._unheard = " ".join(self._unheard), []
+            self._news(waited)
+        self._check_reminders()
 
     def _check_reminders(self) -> None:
-        """Tell about reminders and timers that have come due, once the bar is free (CR34).
+        """Tell about reminders, alarms and timers that have come due, once the bar is free (CR34).
 
-        Called every two seconds on the interface thread. Nothing is told during a task, an open question or a coding
-        agent's call; it waits for the next look. An alert only says its own words: it never starts anything.
+        Called every two seconds on the interface thread. Alarms and timers ring at once. Nothing is told during a
+        task, an open question, a coding agent's call, while an answer is being read or while the owner speaks; it
+        waits for the next look. An alert only says its own words: it never starts anything.
         """
         store = getattr(self, "_reminders", None)
         if store is None or getattr(self, "_closing", False):
             return
         if getattr(self, "_reminders_since", None) is None:
             self._reminders_since = dt.datetime.now().astimezone()
+        now = dt.datetime.now().astimezone()
+        self._ring(store, now)
         # A locked computer is not read to, and what is due waits for the person to come back. This also holds for
         # the summary of missed reminders at startup, which waits until the bar is free and the computer unlocked.
-        if self._running or self._pending is not None or self._agent_working():
+        if self._occupied():
             return
-        now = dt.datetime.now().astimezone()
         if self._reminders_started and not store.has_due(now):
             return
         if schedule.is_locked():
@@ -2605,21 +2913,24 @@ class App:
         if not self._reminders_started:
             self._reminders_started = True
             if late := store.missed(self._reminders_since):
-                lines = "; ".join(i.text or "timer" for i in late[:5])
+                lines = "; ".join(i.called for i in late[:5])
                 self._news(f"You missed {len(late)} reminder{'s' if len(late) > 1 else ''}: {lines}.")
             if store.damaged:
                 self._news("The reminders file was damaged, so I set it aside and started a new list.")
+            if self._speaks():
+                return  # what is due now is told after what was missed
         due = store.due(now)
         if not due:
             return
         first = due[0]
-        words = "; ".join(i.text or "Timer" for i in due[:3])
-        title = f"Reminder: {words}" if first.kind == "reminder" else f"{words} is done"
+        title, answers = first.alert(now)
+        title = ". ".join([title, *(item.alert(now)[0] for item in due[1:3])])
         self._alert = (first, time.monotonic())
-        self._show(Display("done", title, 'Say "done" or "five more minutes"'), hide_after=60)
+        # An alarm rings for minutes, so it can be answered for minutes too.
+        self._show(Display("done", title, answers), hide_after=max(60, ringing.RINGS_S.get(first.kind, 0)))
         self._say(title)
         beep = getattr(winsound, "MessageBeep", None)
-        if beep is not None:
+        if first.kind not in ringing.RINGS_S and beep is not None:
             beep()
 
     def _due(self, due: schedule.Due) -> bool:
@@ -2627,7 +2938,7 @@ class App:
 
         Only a physical yes (the question is strict) starts it, and then it is carried out as the user's own request.
         """
-        if self._running or self._pending is not None or self._agent_working():
+        if self._occupied():
             return False
         if due.schedule.mode == "notify":
             self.session.on_news(f'"{due.schedule.name}" is due: {due.reason}.')
@@ -2641,7 +2952,7 @@ class App:
 
     def _later(self, question: str, request: str) -> bool:
         """Called from a job's watcher: ask whether to go on with ``request``. Never while a task is open."""
-        if self._running or self._pending is not None or self._agent_working():
+        if self._occupied():
             return False
         self._offer(Question(question, "you asked me to watch for this", True), request)
         return True
@@ -2676,10 +2987,10 @@ class App:
         self._request(request)
 
     def _news(self, text: str) -> None:
-        """Pass on what the lookout found; during a task it waits until the bar is free."""
+        """Pass on what the lookout found; during a task or an answer it waits until the bar is free."""
         lang = getattr(self, "_language", "")
         shown = language.reply(text, lang) if lang else text
-        if self._running:
+        if self._running or self._speaks():
             self._unheard.append(shown)
             return
         self._show(Display("done", shown), hide_after=30)
@@ -2825,7 +3136,7 @@ class App:
         try:
             self._relay.now.emit(ask)
             if not pending.done.is_set():
-                self._say(question.text)
+                self._say_about_task(question.text)
             deadline = time.perf_counter() + CONFIRM_S
             while not pending.done.wait(QUESTION_POLL_S):
                 if (ended := self._question_over(question, stops)) is not None:
@@ -2835,6 +3146,8 @@ class App:
             self.last_confirm_channel = pending.channel
             return _answer_of(pending.resolution)
         finally:
+            # An answered question need not be read to its end; the next thing said may take its place.
+            self._told_meanwhile = False
             if remote_question and remote is not None:
                 remote.clear_question(remote_question)
             self._relay.now.emit(end)

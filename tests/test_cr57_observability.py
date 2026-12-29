@@ -352,7 +352,9 @@ def test_session_demotes_way_on_wrong_feedback_and_quick_repeat(tmp_path: Path) 
     sess._request_constraints = None
     sess._request_said = ""
     sess._resume_note = None
-    sess.macros = SimpleNamespace(handle=lambda *_a, **_kw: None, did=lambda *_a, **_kw: None)  # type: ignore[assignment]
+    sess.macros = SimpleNamespace(
+        expects=lambda *_a: False, handle=lambda *_a, **_kw: None, did=lambda *_a, **_kw: None
+    )  # type: ignore[assignment]
     sess.routines = SimpleNamespace(load=lambda: {})  # type: ignore[assignment]
     sess.jobs = SimpleNamespace(handle=lambda *_a, **_kw: None)  # type: ignore[assignment]
     sess.preview = None

@@ -405,3 +405,28 @@ def test_short_answers_in_french() -> None:
     assert language.reply("Done.", "fr") == "C'est fait."
     assert language.reply("Something else.", "fr") == "Something else."
     assert language.reply("Done.", "de") == "Done."
+
+
+def test_two_questions_at_once_are_both_translated() -> None:
+    """A fixed sentence may stand beside one with names in it, before or after it."""
+    assert (
+        language.reply("Which one do you mean: Plan A or Plan B? What should the new name be?", "fr")
+        == "Que voulez-vous dire : Plan A ou Plan B ? Quel doit être le nouveau nom ?"
+    )
+    assert (
+        language.reply("What should I send? Who do you mean by 'him'?", "fr")
+        == "Que dois-je envoyer ? De qui parlez-vous exactement ?"
+    )
+
+
+def test_a_name_with_a_question_mark_does_not_end_the_question() -> None:
+    assert (
+        language.reply("Which one do you mean: Contract or Lunch on Friday?, 09:12?", "fr")
+        == "Que voulez-vous dire : Contract ou Lunch on Friday?, 09:12 ?"
+    )
+
+
+def test_a_question_of_the_planner_keeps_its_own_words() -> None:
+    """Only the exact questions of the rules are translated; a similar one must not turn into another question."""
+    for asked in ("What should I name the file?", "What should I delete from the list?", "Which one do you mean?"):
+        assert language.reply(asked, "fr") == asked

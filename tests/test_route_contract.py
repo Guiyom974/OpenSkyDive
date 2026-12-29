@@ -134,7 +134,11 @@ def _session(
     session.routines = SimpleNamespace(load=lambda: dict(routines or {}))
     if macros is None:
         macros = SimpleNamespace(
-            store=SimpleNamespace(load=dict), handle=lambda *_a: None, did=lambda *_a: None, listening=False
+            store=SimpleNamespace(load=dict),
+            handle=lambda *_a: None,
+            did=lambda *_a: None,
+            listening=False,
+            expects=lambda _r: False,
         )
     session.macros = macros
     session._workflow = workflow or SimpleNamespace(run=lambda *_a: None)

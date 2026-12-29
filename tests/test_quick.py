@@ -9,7 +9,7 @@ from openskydive import apps
 from openskydive.agent import Agent
 from openskydive.desktop import Desktop, EffectStatus, Outcome
 from openskydive.policy import Policy
-from openskydive.quick import quick_call
+from openskydive.quick import _web_site, quick_call
 from openskydive.tools import Call
 from test_agent import DONE, CalmWatch, PretendHands, ScriptedPlanner
 
@@ -179,3 +179,17 @@ def test_an_unasked_save_is_skipped(monkeypatch) -> None:
     seen = snapshot(element(), active=window("Untitled - Paint", "mspaint.exe"))
     outcome = hands._do_press(Call("press", {"keys": "ctrl+s"}), seen, "draw a house")
     assert (outcome.status, "does not ask to save" in outcome.text) == ("ok", True)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        "google the name on the invoice",
+        "search google for the clipboard",
+        "google the highlighted sentence",
+        "cherche sur google le nom dans le mail",
+    ],
+)
+def test_a_search_for_something_on_the_screen_is_left_to_the_planner(said: str) -> None:
+    """The planner can read the invoice; the site would only get the words "the name on the invoice"."""
+    assert _web_site(said, lambda _name: False) is None

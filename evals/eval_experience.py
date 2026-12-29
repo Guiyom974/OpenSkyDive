@@ -66,6 +66,8 @@ class Case:
     calls: tuple[Call, ...]
     # Whether its way may be kept; a click by sight may not (acceptance 3).
     learnable: bool = True
+    # Whether the app knows the way itself, so that not even the first run asks the planner.
+    direct: bool = False
 
 
 def cases() -> list[Case]:
@@ -82,6 +84,7 @@ def cases() -> list[Case]:
     paint = _screen(PAINT, ("Button", "Brushes"))
     write = Call("write", {"element": 3, "text": "Taxes", "mode": "replace"})
     hello = Call("write", {"element": 1, "text": "hello from OpenSkyDive", "mode": "add"})
+    maximize = Call("arrange_window", {"window": 1, "how": "maximize"})
     return [
         Case("turn on dark mode in settings", (settings,), (_click(1), _click(2), _click(3), _click(4))),
         Case("go to bluetooth in settings", (settings,), (_click(5),)),
@@ -97,7 +100,9 @@ def cases() -> list[Case]:
             (_click(1), _click(2), write, Call("press", {"keys": "enter"})),
         ),
         Case("write hello from OpenSkyDive in notepad", (notepad,), (hello,)),
-        Case("maximize notepad", (notepad,), (Call("arrange_window", {"window": 1, "how": "maximize"}),)),
+        Case("give notepad the whole screen", (notepad,), (maximize,)),
+        # The same step said plainly: known by heart since work item 011, so there is nothing to learn.
+        Case("maximize notepad", (notepad,), (maximize,), learnable=False, direct=True),
         Case("press button 7 and then button 9", (target,), (_click(7), _click(9))),
         Case(
             "draw a sun in paint",
@@ -270,6 +275,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     good = (
         all(s.planner_calls == 0 and s.end == "done" and s.replayed for _, s in replayed)
         and all(second.replayed == 0 for case, _, second in rows if not case.learnable)
+        and all(run.planner_calls == 0 and run.end == "done" for case, *runs in rows if case.direct for run in runs)
         and speedup >= 2.0
     )
     return 0 if good or not args.check else 1

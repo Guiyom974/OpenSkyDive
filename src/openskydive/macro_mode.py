@@ -114,6 +114,14 @@ class MacroMode:
         """Whether finished requests are being recorded."""
         return self.state == "recording"
 
+    def expects(self, request: str) -> bool:
+        """Return whether ``request`` must arrive here before any other way may take it for its own.
+
+        "Save it" during a review saves the macro and not the document in front, and what describes a macro is not
+        done now. While recording, only the words about the recording itself belong here.
+        """
+        return self.listening or (self.recording and macro_words.while_recording(request) is not None)
+
     def handle(self, request: str, hands: Hands, tell: Callable[[str], None]) -> Result | None:
         """Answer ``request`` if it is about macros.
 

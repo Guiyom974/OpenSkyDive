@@ -1,0 +1,1642 @@
+{
+ "dev_a": {
+  "volume_up": [
+   "it's a bit quiet can you turn it up a little",
+   "louder please I can barely make out what he's saying",
+   "monte un peu le son s'il te plaît",
+   "tu peux mettre plus fort j'entends mal"
+  ],
+  "volume_down": [
+   "ooh that's way too loud bring it down",
+   "could you lower the sound a touch I'm on the phone",
+   "oh là là c'est beaucoup trop fort baisse ça",
+   "tu pourrais mettre un peu moins fort je suis au téléphone"
+  ],
+  "volume_set 30": [
+   "put the sound at thirty percent would you"
+  ],
+  "volume_set 50": [
+   "uh volume to half please"
+  ],
+  "mute": [
+   "kill the sound quick someone's at my desk",
+   "coupe le son vite le patron arrive"
+  ],
+  "unmute": [
+   "okay you can put the sound back on now",
+   "c'est bon tu peux remettre le son"
+  ],
+  "no_sound": [
+   "I'm watching a video and there's nothing coming out of the speakers",
+   "je comprends pas y a aucun son qui sort de mon ordi"
+  ],
+  "sound_output": [
+   "I want to hear it in my headphones not out loud",
+   "fais passer le son dans mon casque plutôt que sur les haut-parleurs"
+  ],
+  "mic_on": [
+   "turn my microphone back on they can't hear me",
+   "rallume mon micro je dois parler"
+  ],
+  "mic_off": [
+   "switch off my mic for a sec I need to cough",
+   "désactive le micro je veux pas qu'on m'entende"
+  ],
+  "mic_tell": [
+   "is my microphone on right now or not",
+   "est-ce que mon micro est coupé là"
+  ],
+  "play": [
+   "alright you can start the music again",
+   "put some music on will you it's too quiet in here",
+   "vas-y relance la musique",
+   "mets-moi un peu de musique pour travailler"
+  ],
+  "pause": [
+   "hold the music a minute please",
+   "stop the music in twenty minutes",
+   "hang on hang on pause that",
+   "arrête la musique j'ai un appel",
+   "attends mets sur pause deux minutes",
+   "dans une demi-heure tu arrêtes la musique d'accord"
+  ],
+  "next": [
+   "I don't like this song skip it",
+   "next song please",
+   "j'aime pas cette chanson passe à la suivante",
+   "morceau suivant s'il te plaît"
+  ],
+  "previous": [
+   "go back to the song before this one",
+   "remets la chanson d'avant elle était bien"
+  ],
+  "restart_track": [
+   "play this song again from the beginning",
+   "reprends cette chanson depuis le début"
+  ],
+  "seek": [
+   "skip forward like thirty seconds",
+   "recule de quinze secondes j'ai pas compris ce qu'il a dit"
+  ],
+  "shuffle": [
+   "mix up the songs I don't want them in order",
+   "mets les chansons dans le désordre"
+  ],
+  "repeat_track": [
+   "keep playing this same song over and over",
+   "mets cette chanson en boucle je l'adore"
+  ],
+  "what_plays": [
+   "oh what's this song called",
+   "c'est qui qui chante là"
+  ],
+  "brighter": [
+   "my screen's too dark I can hardly read it",
+   "um can you make the screen a bit brighter",
+   "on voit rien sur cet écran éclaire un peu plus",
+   "augmente la luminosité s'il te plaît"
+  ],
+  "dimmer": [
+   "this screen is blinding me tone it down",
+   "lower the brightness a little bit please",
+   "l'écran me fait mal aux yeux il est trop lumineux",
+   "baisse un petit peu la luminosité"
+  ],
+  "brightness_set 70": [
+   "brightness at seventy percent should do it"
+  ],
+  "night_light": [
+   "make the screen that warm yellowish colour it's late and my eyes are tired",
+   "tu peux activer l'éclairage nocturne il commence à faire nuit"
+  ],
+  "dark": [
+   "I'd like everything in dark mode please",
+   "passe tout en mode sombre"
+  ],
+  "light": [
+   "go back to the light theme I don't like all this black",
+   "remets le thème clair je vois mieux comme ça"
+  ],
+  "screen_off": [
+   "just turn the monitor off but leave the computer running",
+   "éteins juste l'écran pas l'ordinateur"
+  ],
+  "text_size": [
+   "the writing is too small everywhere on this computer can you make it bigger",
+   "c'est écrit trop petit partout sur cet ordi tu peux agrandir les lettres"
+  ],
+  "pointer": [
+   "I keep losing the little mouse arrow make it bigger",
+   "je retrouve jamais la flèche de la souris faudrait la grossir"
+  ],
+  "wallpaper": [
+   "change the picture behind my icons I'm bored of it",
+   "j'aimerais une autre image en fond d'écran"
+  ],
+  "screenshot": [
+   "take a picture of my screen please",
+   "fais-moi une capture d'écran"
+  ],
+  "screenshot_window": [
+   "grab a screenshot of just this window not the whole thing",
+   "capture juste la fenêtre où je suis pas tout l'écran"
+  ],
+  "screenshot_area": [
+   "I want to capture only a little piece of the screen",
+   "je voudrais prendre en photo seulement un petit bout de l'écran"
+  ],
+  "last_screenshot": [
+   "show me that last screenshot I took",
+   "elle est où la dernière capture que j'ai faite"
+  ],
+  "record_screen": [
+   "can you film what I'm doing on the screen",
+   "enregistre mon écran en vidéo pour que je montre à ma collègue"
+  ],
+  "lock": [
+   "I'm going for a coffee lock my computer",
+   "lock the screen would you",
+   "je vais déjeuner verrouille l'ordi",
+   "tu peux verrouiller ma session je reviens"
+  ],
+  "sleep": [
+   "put the computer to sleep I'll be back later",
+   "mets l'ordinateur en veille s'il te plaît"
+  ],
+  "restart": [
+   "it's acting up let's just reboot the whole computer",
+   "bon on va redémarrer l'ordinateur ça ira mieux"
+  ],
+  "shut_down": [
+   "right I'm done for the day switch the computer off",
+   "turn the PC off at half past six tonight",
+   "allez j'ai fini ma journée tu peux éteindre le PC",
+   "éteins l'ordi dans une heure"
+  ],
+  "cancel_shutdown": [
+   "actually cancel that shutdown I'm staying a bit longer",
+   "finalement annule l'extinction j'ai pas terminé"
+  ],
+  "sign_out": [
+   "log me out so my colleague can use this computer",
+   "déconnecte-moi de Windows quelqu'un d'autre a besoin du poste"
+  ],
+  "stay_awake": [
+   "don't let the computer go to sleep while I'm presenting",
+   "fais en sorte que l'ordi se mette pas en veille pendant ma réunion"
+  ],
+  "battery_saver": [
+   "I forgot my charger make the battery last as long as you can",
+   "mets l'économie de batterie j'ai pas de prise ici"
+  ],
+  "wifi_on": [
+   "turn the wifi back on please",
+   "remets le wifi s'il te plaît"
+  ],
+  "wifi_off": [
+   "switch the wifi off for now",
+   "coupe le wifi j'en ai plus besoin"
+  ],
+  "wifi_list": [
+   "what wifi networks are there around here",
+   "y a quoi comme réseaux wifi ici"
+  ],
+  "network_tell": [
+   "which wifi am I on at the moment",
+   "est-ce que je suis bien connecté au réseau là"
+  ],
+  "no_internet": [
+   "none of my web pages will load what's going on",
+   "the internet is crawling today can you have a look",
+   "internet marche plus tu peux regarder",
+   "les sites internet mettent un temps fou à s'ouvrir aujourd'hui"
+  ],
+  "bluetooth_on": [
+   "switch the bluetooth on for me",
+   "allume le bluetooth s'il te plaît"
+  ],
+  "bluetooth_off": [
+   "I don't need bluetooth anymore turn it off",
+   "le bluetooth tu peux le couper maintenant"
+  ],
+  "bluetooth_add": [
+   "I bought some bluetooth earphones can you hook them up",
+   "je voudrais connecter ma nouvelle enceinte bluetooth"
+  ],
+  "airplane": [
+   "we're about to take off put it in airplane mode",
+   "je suis dans l'avion mets le mode qu'il faut le mode avion"
+  ],
+  "hotspot": [
+   "can you share this laptop's internet with my phone",
+   "partage la connexion de l'ordi avec mon téléphone"
+  ],
+  "battery": [
+   "how much battery have I got left",
+   "il me reste combien de batterie"
+  ],
+  "disk": [
+   "how much room is left on my hard drive",
+   "il reste de la place sur mon disque dur ou pas"
+  ],
+  "load": [
+   "why is this computer so slow today what's hogging it",
+   "qu'est-ce qui fait ramer mon ordinateur comme ça"
+  ],
+  "address": [
+   "the IT guy wants my IP address what is it",
+   "c'est quoi mon adresse IP on me la demande"
+  ],
+  "about": [
+   "what kind of computer is this like the processor and the memory and all that",
+   "dis-moi ce qu'il a dans le ventre cet ordi processeur mémoire tout ça"
+  ],
+  "version": [
+   "do I have windows ten or eleven",
+   "j'ai quelle version de Windows moi"
+  ],
+  "updates": [
+   "are there any windows updates waiting for me",
+   "regarde s'il y a des mises à jour à faire sur le PC"
+  ],
+  "uptime": [
+   "how long has this computer been on for",
+   "ça fait combien de temps que l'ordi est allumé"
+  ],
+  "clipboard_tell": [
+   "what was it I copied just now",
+   "j'ai copié quoi en dernier déjà"
+  ],
+  "clipboard_clear": [
+   "I copied a password wipe it off the clipboard please",
+   "efface ce qu'il y a dans le presse-papiers"
+  ],
+  "bin_empty": [
+   "go ahead and empty the recycle bin",
+   "tu peux vider la corbeille y a plus rien d'important dedans"
+  ],
+  "bin_tell": [
+   "is there anything in the recycle bin",
+   "y a quoi dans ma corbeille"
+  ],
+  "bin_restore": [
+   "oh no I threw away a file by mistake get it back out of the bin",
+   "j'ai jeté un fichier sans faire exprès faut le ressortir de la corbeille"
+  ],
+  "free_space": [
+   "my disk is full can you clear out some of the junk",
+   "j'ai plus de place fais un peu de ménage sur le disque"
+  ],
+  "quiet": [
+   "notifications keep popping up stop them for a while I'm trying to concentrate",
+   "je veux plus voir de notifications pendant une heure"
+  ],
+  "show_desktop": [
+   "get everything out of the way I want to see my desktop",
+   "réduis tout ça je veux voir mon bureau"
+  ],
+  "windows_back": [
+   "okay bring all my windows back up",
+   "c'est bon réaffiche toutes mes fenêtres"
+  ],
+  "help": [
+   "so what kind of things can I ask you",
+   "tu sais faire quoi au juste"
+  ],
+  "did_what": [
+   "hold on what did you just do",
+   "attends t'as fait quoi là"
+  ],
+  "undo": [
+   "no no put that setting back how it was",
+   "ah non remets le réglage comme il était avant"
+  ],
+  "joke": [
+   "tell me something funny I need a laugh",
+   "raconte-moi une petite blague"
+  ],
+  "coin": [
+   "heads or tails you flip it",
+   "on arrive pas à se décider fais pile ou face"
+  ],
+  "dice": [
+   "we lost the dice can you roll one for us",
+   "lance un dé pour moi"
+  ],
+  "thanks": [
+   "lovely thank you very much",
+   "super merci beaucoup"
+  ],
+  "hello": [
+   "good morning computer",
+   "bonjour toi"
+  ],
+  "how_are_you": [
+   "and how are you doing today",
+   "alors comment ça va aujourd'hui"
+  ],
+  "sum": [
+   "what's fifteen percent of two hundred and forty",
+   "the bill is eighty six dollars and there's four of us how much each",
+   "quick what's 37 times 12",
+   "combien ça fait vingt pour cent de cent quatre-vingts",
+   "on est cinq et l'addition fait cent douze euros ça fait combien chacun",
+   "dis quarante-huit fois sept ça fait combien"
+  ],
+  "convert": [
+   "how many centimeters is five foot six",
+   "the recipe says 350 fahrenheit what's that in celsius",
+   "trois gallons ça fait combien de litres",
+   "soixante-dix degrés fahrenheit c'est combien en celsius"
+  ],
+  "date": [
+   "how many days till christmas",
+   "what day of the week does march the fourteenth fall on",
+   "on sera quelle date dans trois semaines",
+   "il reste combien de jours avant le quatorze juillet"
+  ],
+  "time": [
+   "what time is it please",
+   "is it still morning in new york what time have they got there now",
+   "have you got the time I left my watch at home",
+   "il est quelle heure",
+   "quelle heure il est à Montréal maintenant",
+   "tu peux me donner l'heure j'ai pas ma montre"
+  ],
+  "other": [
+   "mute everybody else in the zoom call",
+   "make this photo brighter it came out too dark",
+   "how do you work out the volume of a cardboard box",
+   "restart outlook for me it's frozen again",
+   "close excel please I'm finished with it",
+   "write an email to the team saying please lock the door when you leave",
+   "look up online how to take a screenshot on an iphone",
+   "don't turn the music off I like this",
+   "no leave the brightness alone it's fine like that",
+   "please don't empty the bin I might still need something in there",
+   "play something by the beatles",
+   "put on bohemian rhapsody for me",
+   "remind me to shut down the printer at five",
+   "set a timer for ten minutes",
+   "open my downloads folder",
+   "open up the bluetooth settings page",
+   "write turn up the volume as the title of my slide",
+   "what's the point of dark mode anyway",
+   "where can I buy a new battery for this laptop",
+   "move this window over to my other screen",
+   "turn the heating up a bit it's freezing in here",
+   "cancel my dentist appointment tomorrow",
+   "how much is fifty euros in dollars",
+   "take out the last sentence I typed in word",
+   "wake me up at seven tomorrow",
+   "mute that family group in whatsapp it never stops",
+   "go to the next slide",
+   "how long is the flight from london to new york",
+   "how do I change the wallpaper on my phone",
+   "find the email where somebody mentions the wifi password",
+   "coupe le micro de tout le monde dans la réunion Teams",
+   "la photo est trop sombre éclaircis-la un peu",
+   "il me faut un carton de quel volume pour envoyer des chaussures",
+   "redémarre Word il répond plus",
+   "ferme Chrome s'il te plaît",
+   "écris un message à l'équipe pour dire que le wifi sera coupé à midi",
+   "cherche sur Google comment verrouiller un téléphone",
+   "non n'arrête pas la musique c'est très bien",
+   "baisse pas le son laisse comme ça",
+   "comment on fait une capture d'écran sur un Mac",
+   "mets-moi du Johnny Hallyday",
+   "je voudrais écouter La Vie en rose",
+   "rappelle-moi d'éteindre la clim avant de partir",
+   "mets un minuteur de cinq minutes pour mon thé",
+   "ouvre le dossier des factures",
+   "ouvre-moi les paramètres du son",
+   "écris mode avion en gros dans ma présentation",
+   "cent euros ça fait combien en dollars",
+   "agrandis cette image dans mon document",
+   "ajoute une réunion jeudi à quatorze heures dans mon agenda",
+   "réveille-moi à six heures et demie demain",
+   "allume la lampe du salon",
+   "ça dure combien d'années une batterie de téléphone en général",
+   "traduis bonjour comment ça va en espagnol",
+   "c'est quoi la différence entre mettre en veille et éteindre",
+   "quel temps il va faire à Lyon demain",
+   "passe à la diapo suivante",
+   "retrouve-moi le mail qui parle du redémarrage des serveurs",
+   "annule mon rendez-vous de demain matin",
+   "remplace le mot noir par blanc dans tout mon texte"
+  ],
+  "volume_set 40": [
+   "mets le volume à quarante"
+  ],
+  "volume_set 20": [
+   "euh le son à vingt pour cent ça ira"
+  ],
+  "brightness_set 60": [
+   "règle la luminosité à soixante pour cent"
+  ]
+ },
+ "dev_b": {
+  "volume_up": [
+   "I can barely hear this guy, give it a bit more oomph",
+   "louder please, my hearing aids are out",
+   "monte un peu j'entends rien avec la hotte",
+   "euh plus fort s'il te plaît mamie est un peu sourde"
+  ],
+  "volume_down": [
+   "whoa whoa that's way too loud, bring it down a bit",
+   "take the sound down a notch would you, the baby's just dropped off",
+   "ouh là c'est beaucoup trop fort baisse-moi ça",
+   "un peu moins fort la musique le petit vient de s'endormir"
+  ],
+  "volume_set 35": [
+   "um put the volume at like thirty five"
+  ],
+  "volume_set 60": [
+   "sound to sixty percent, no more than that"
+  ],
+  "mute": [
+   "kill the sound, my boss is calling",
+   "coupe le son vite ma chef arrive"
+  ],
+  "unmute": [
+   "okay call's over, you can unmute the speakers now",
+   "c'est bon elle a raccroché tu peux remettre le son"
+  ],
+  "volume_tell": [
+   "how loud have I got this thing set right now",
+   "il est à combien le volume là"
+  ],
+  "no_sound": [
+   "I've got a YouTube video going and I can't hear a thing, nothing's coming out",
+   "why is there no audio all of a sudden",
+   "je comprends pas j'ai plus de son du tout alors que la vidéo tourne",
+   "y a rien qui sort des haut-parleurs c'est muet ce machin pourtant j'ai touché à rien"
+  ],
+  "sound_output": [
+   "send the audio to my headphones instead, my roommate's giving me looks",
+   "I took my headset off so play everything out of the normal speakers",
+   "fais passer le son dans le casque plutôt que dans les enceintes",
+   "je voudrais que ça sorte sur les enceintes du salon pas dans mes écouteurs"
+  ],
+  "mic_off": [
+   "they don't need to hear me chewing, cut my microphone",
+   "coupe mon micro deux secondes faut que j'engueule le chien"
+  ],
+  "mic_on": [
+   "turn my mic back on, it's my turn to talk",
+   "réactive le micro ils m'entendent pas dans la réunion"
+  ],
+  "mic_tell": [
+   "wait, can people hear me right now or is my mic muted",
+   "dis est-ce que mon micro est ouvert là ou pas"
+  ],
+  "play": [
+   "alright I'm back, carry on with the music",
+   "hit play",
+   "vas-y relance la musique j'ai fini mon appel"
+  ],
+  "pause": [
+   "hang on, stop the video a sec, someone's at the door",
+   "pause it",
+   "attends attends mets sur pause on sonne à la porte",
+   "stoppe la chanson deux minutes faut que je réfléchisse"
+  ],
+  "next": [
+   "ugh not this song again, skip it",
+   "next one",
+   "bof j'aime pas celle-là passe à la suivante",
+   "chanson d'après"
+  ],
+  "previous": [
+   "oh I liked the song before this, go back to that one",
+   "reviens au morceau d'avant il était top"
+  ],
+  "restart_track": [
+   "start this song over from the top, I talked through the whole intro",
+   "remets cette chanson depuis le début j'ai loupé l'intro"
+  ],
+  "seek": [
+   "jump ahead thirty seconds, I don't care about the sponsor",
+   "wait what did she say, go back like ten seconds",
+   "avance de trente secondes c'est encore la pub du podcast",
+   "recule de dix secondes j'ai pas compris ce qu'il a dit"
+  ],
+  "shuffle": [
+   "mix up the playlist, I'm sick of hearing it in the same order",
+   "mélange-moi un peu la playlist c'est toujours dans le même ordre"
+  ],
+  "repeat_track": [
+   "keep this one song on loop till I tell you otherwise",
+   "mets-moi ce morceau en boucle je m'en lasse pas"
+  ],
+  "what_plays": [
+   "ooh who sings this",
+   "c'est quoi le titre qui passe là",
+   "oh j'adore c'est qui qui chante"
+  ],
+  "brighter": [
+   "the sun's hitting my screen and I can't see anything, crank up the brightness",
+   "screen's a bit gloomy, more light please",
+   "on y voit rien sur cet écran éclaire-le un peu plus",
+   "je suis en terrasse avec le soleil en pleine face pousse la luminosité"
+  ],
+  "dimmer": [
+   "could the screen be a little less bright, it's midnight and I'm squinting",
+   "aïe ça m'éblouit ton truc l'écran est trop lumineux"
+  ],
+  "brightness_set 40": [
+   "brightness forty",
+   "luminosité à quarante"
+  ],
+  "brightness_set 75": [
+   "can you set the screen to, uh, seventy five percent brightness",
+   "règle-moi l'écran à soixante-quinze pour cent de luminosité ça ira bien"
+  ],
+  "night_light": [
+   "make the screen go all warm and orangey like it does for the evening",
+   "switch on that blue light thing so I can actually fall asleep later",
+   "enlève-moi cette lumière bleue j'arrive plus à dormir le soir",
+   "tu peux mettre l'éclairage nocturne"
+  ],
+  "dark": [
+   "all these white windows are giving me a headache, go to dark mode",
+   "passe Windows en mode sombre tout ce blanc me flingue les yeux"
+  ],
+  "light": [
+   "I'm done with the black theme, put Windows back to the light one",
+   "finalement le noir c'est pas mon truc remets le thème clair"
+  ],
+  "text_size": [
+   "I'm seventy four, dear, these letters are far too tiny for me",
+   "make the writing bigger, I left my glasses in the car",
+   "c'est écrit minuscule agrandis-moi les lettres j'ai pas mes lunettes",
+   "faudrait que le texte soit plus gros partout dans l'ordi"
+  ],
+  "pointer": [
+   "where on earth has my little mouse arrow gone, I keep losing it",
+   "mais elle est où cette flèche je la perds tout le temps la souris",
+   "le curseur est tout riquiqui tu peux me le faire plus gros"
+  ],
+  "wallpaper": [
+   "I'm bored of this background picture, gimme a different one",
+   "j'en ai marre de cette photo de montagne change-moi le fond d'écran"
+  ],
+  "screen_off": [
+   "just switch the monitor off, leave everything running",
+   "éteins juste l'écran mais laisse tourner le téléchargement"
+  ],
+  "lock": [
+   "popping out for a coffee, lock it up so nobody snoops",
+   "lock my PC",
+   "verrouille je vais me chercher un café",
+   "y a les gosses qui traînent dans le coin faut que tu me verrouilles le PC"
+  ],
+  "sleep": [
+   "nap time, computer, go to sleep",
+   "mets l'ordi en veille je reviens après manger"
+  ],
+  "restart": [
+   "everything's acting weird, just reboot the whole thing",
+   "do the old off and on again with the computer",
+   "bon ce PC déconne complètement redémarre-le",
+   "fais un petit reboot de la machine"
+  ],
+  "shut_down": [
+   "that's me done for the night, power the computer down",
+   "shut the PC down please, we're leaving for the airport",
+   "allez j'ai fini ma journée éteins l'ordinateur"
+  ],
+  "cancel_shutdown": [
+   "no no no I haven't saved, call off the shutdown",
+   "non non attends l'éteins pas finalement annule l'arrêt"
+  ],
+  "sign_out": [
+   "log me out so my sister can get on her own account",
+   "ferme ma session Windows ma sœur veut se connecter sur la sienne"
+  ],
+  "stay_awake": [
+   "I've got a huge download going overnight, don't let the computer doze off",
+   "stop the PC falling asleep while I'm presenting",
+   "empêche le PC de se mettre en veille j'ai un gros transfert qui tourne",
+   "faut surtout pas qu'il s'endorme l'ordi pendant ma présentation"
+  ],
+  "battery_saver": [
+   "I left my charger at home so go into power saving, I need this battery to last",
+   "j'ai oublié mon chargeur passe en économie de batterie"
+  ],
+  "wifi_off": [
+   "cut the wifi, I need to stop scrolling and write this essay",
+   "coupe le wifi"
+  ],
+  "wifi_on": [
+   "I think I switched the wifi off by accident, get it back on",
+   "rallume le wifi s'te plaît je l'avais enlevé pour bosser tranquille"
+  ],
+  "wifi_list": [
+   "what wifi networks can you see from here",
+   "y a quoi comme réseaux wifi dans le coin"
+  ],
+  "network_tell": [
+   "am I on the home wifi or the guest one right now",
+   "are we actually online at the moment",
+   "je suis connecté sur quel réseau là celui de la box ou celui du boulot"
+  ],
+  "no_internet": [
+   "none of my pages are loading, the internet's dead again",
+   "Netflix keeps buffering, our connection is absolutely crawling today",
+   "internet rame à mort depuis ce matin c'est insupportable",
+   "y a plus aucune page qui charge je crois que la connexion est morte"
+  ],
+  "bluetooth_off": [
+   "don't need bluetooth anymore, switch it off",
+   "désactive le Bluetooth ça sert à rien là"
+  ],
+  "bluetooth_on": [
+   "bluetooth on please",
+   "faudrait que t'allumes le Bluetooth il est coupé"
+  ],
+  "bluetooth_add": [
+   "got a new wireless keyboard for Christmas, help me pair it",
+   "j'ai eu une nouvelle enceinte à Noël aide-moi à l'appairer en Bluetooth",
+   "comment je fais pour jumeler mes AirPods avec le PC"
+  ],
+  "airplane": [
+   "they've just closed the cabin doors, put the laptop in flight mode",
+   "on va décoller mets le mode avion"
+  ],
+  "hotspot": [
+   "share my laptop's internet so my phone can hop on it",
+   "partage la connexion du PC avec mon téléphone j'ai plus de data"
+  ],
+  "screenshot": [
+   "grab a picture of the whole screen before it disappears",
+   "screenshot that, quick",
+   "hop capture-moi tout l'écran"
+  ],
+  "screenshot_area": [
+   "let me drag a box round just this bit and snap it",
+   "je veux capturer juste un petit bout de l'écran laisse-moi choisir la zone"
+  ],
+  "screenshot_window": [
+   "take a shot of only the window I'm in, not the rest of the screen",
+   "prends en photo seulement la fenêtre où je suis pas le reste"
+  ],
+  "last_screenshot": [
+   "show me that screenshot I took a minute ago",
+   "remontre-moi la dernière capture d'écran que j'ai faite"
+  ],
+  "record_screen": [
+   "I wanna film what I'm doing on screen so I can show my grandma how it works",
+   "start capturing a video of my screen, this bug only pops up once in a while",
+   "filme mon écran je vais montrer à mon père comment on fait"
+  ],
+  "battery": [
+   "how much juice have I got left",
+   "is this laptop even charging, the plug feels loose",
+   "il me reste combien de batterie",
+   "dis donc il est en train de charger le portable ou c'est le câble qui est mort"
+  ],
+  "disk": [
+   "how many gigs are still free on my C drive",
+   "j'ai encore de la place sur mon disque dur ou pas",
+   "il reste combien de gigas de libre sur le C"
+  ],
+  "load": [
+   "why's my laptop moving like a snail today",
+   "the fan's going mental, what's hogging the processor",
+   "pourquoi il rame comme ça ce PC",
+   "le ventilo tourne à fond et tout est lent c'est quel logiciel qui pompe autant"
+  ],
+  "address": [
+   "the IT guy wants my IP, what is it",
+   "le technicien au téléphone me demande mon adresse IP c'est quoi"
+  ],
+  "about": [
+   "how much RAM is in this machine and, er, what processor does it have",
+   "qu'est-ce qu'il a dans le ventre cet ordi processeur mémoire tout ça",
+   "mon neveu veut savoir combien j'ai de RAM et quelle carte graphique pour son jeu"
+  ],
+  "version": [
+   "am I on Windows ten or eleven",
+   "je suis sur Windows dix ou onze au fait"
+  ],
+  "updates": [
+   "has Microsoft got any new updates waiting for me",
+   "regarde voir s'il y a des mises à jour à faire"
+  ],
+  "uptime": [
+   "how long has this PC been running without a restart",
+   "ça fait combien de temps qu'il est allumé ce PC sans s'arrêter"
+  ],
+  "clipboard_tell": [
+   "what was it I copied just now, I forgot",
+   "attends j'ai copié quoi en dernier déjà"
+  ],
+  "clipboard_clear": [
+   "I just copied my password, wipe that from the clipboard",
+   "vide le presse-papiers y a mon mot de passe dedans"
+  ],
+  "bin_empty": [
+   "get rid of everything in the recycle bin for good",
+   "vide la corbeille"
+  ],
+  "bin_tell": [
+   "is there much sitting in the recycle bin",
+   "y a quoi dans la corbeille en ce moment"
+  ],
+  "bin_restore": [
+   "oh crap I deleted my homework, fish it back out of the bin",
+   "mince j'ai supprimé un fichier par erreur tu peux me le ressortir de la corbeille"
+  ],
+  "free_space": [
+   "my drive's stuffed full, clear out some junk files for me",
+   "fais un peu de ménage sur le disque il est plein à craquer",
+   "vire les fichiers temporaires et tout ce qui traîne pour gagner de la place"
+  ],
+  "quiet": [
+   "no pop ups for a while, I'm trying to concentrate",
+   "I'm about to share my screen with a client so hold all my notifications",
+   "je veux plus voir une seule notification je suis en plein boulot",
+   "mode ne pas déranger"
+  ],
+  "show_desktop": [
+   "get all these windows out of my way, I need to see my desktop",
+   "planque toutes les fenêtres que je voie mon bureau"
+  ],
+  "windows_back": [
+   "right, found the file, now bring all those windows back up again",
+   "c'est bon tu peux ressortir toutes les fenêtres que t'as cachées"
+  ],
+  "help": [
+   "so what sort of stuff can I ask you",
+   "et en fait tu sais faire quoi exactement"
+  ],
+  "did_what": [
+   "hold on, what did you just change",
+   "hein mais qu'est-ce que tu viens de faire là"
+  ],
+  "undo": [
+   "nope, that's not what I wanted, put it back how it was",
+   "oups non c'est pas ce que je voulais annule ce que tu viens de faire"
+  ],
+  "joke": [
+   "I've had a rotten day, tell me something funny",
+   "pff je m'ennuie t'aurais pas une petite blague"
+  ],
+  "coin": [
+   "heads or tails, you flip it, loser does the dishes",
+   "pile ou face pour savoir qui fait la vaisselle"
+  ],
+  "dice": [
+   "we lost the dice for Monopoly, can you roll for us",
+   "on a perdu le dé du Monopoly tu peux en lancer un pour nous"
+  ],
+  "thanks": [
+   "cheers mate, you're a lifesaver",
+   "nickel merci t'es un chef"
+  ],
+  "hello": [
+   "morning computer",
+   "coucou c'est moi"
+  ],
+  "how_are_you": [
+   "you doing alright today or what",
+   "alors ça va toi aujourd'hui"
+  ],
+  "sum": [
+   "dinner was eighty six fifty, split four ways, what's that each",
+   "what's a twenty percent tip on forty three dollars",
+   "on est sept et l'addition fait cent quarante-trois euros ça fait combien chacun",
+   "euh dix-huit fois vingt-quatre"
+  ],
+  "convert": [
+   "the recipe says three fifty fahrenheit, what's that in celsius",
+   "how many pounds is twelve kilos, the airline's being picky",
+   "la recette dit trois cent cinquante Fahrenheit ça fait combien en degrés chez nous",
+   "cinq miles c'est combien de kilomètres"
+  ],
+  "date": [
+   "what day is it, I've completely lost track over the holidays",
+   "on est quel jour déjà je suis complètement paumée avec les vacances"
+  ],
+  "time": [
+   "my watch died, what's the clock say",
+   "how late is it",
+   "oh là là il est quelle heure j'ai un train à prendre moi"
+  ],
+  "volume_set 30": [
+   "mets le son à trente pour cent"
+  ],
+  "volume_set 65": [
+   "le volume tu me le cales sur soixante-cinq"
+  ],
+  "other": [
+   "once this download's finished kill the wifi would you",
+   "the heading on page two make it a bit darker it washes out when I print",
+   "put a mute button on the slide next to the video",
+   "text my sister I'll be on mute for most of the call so she shouldn't ask me stuff",
+   "no no don't lock it I'm still sitting here",
+   "what does airplane mode actually do to a phone",
+   "my phone's on four percent where on earth did I leave the charger",
+   "open that spreadsheet um battery levels march I think it's called",
+   "the telly in the lounge is blaring can you bring it down a bit",
+   "in an hour and a half put the computer to sleep cause I'm gonna nod off in front of this",
+   "add a row for disk space in the comparison table",
+   "is it true all laptops get slow after like five years or is that a myth",
+   "write a toast for my dad's sixtieth something warm with a joke in the middle",
+   "read me the email about the power being shut down on thursday",
+   "remind me to put the bins out tonight it's recycling week",
+   "sleep and hibernate what's the actual difference",
+   "dim the lamp by the sofa",
+   "change every date in this letter to the american way round",
+   "what time does the pharmacy on the corner shut",
+   "she wants a second date oh god help me say no nicely",
+   "convert this word file to a pdf please",
+   "sum up this article in three lines I've got no patience today",
+   "put the contract back to how it was last tuesday before legal got at it",
+   "how small should I dice the onions for a soup",
+   "say thanks to everyone in the group chat for the birthday wishes",
+   "reply to that customer hello yes we're open on sunday",
+   "how are you supposed to pronounce quinoa",
+   "mail the last screenshot to accounts and ask them what that charge is",
+   "take a screenshot every ten minutes while the render's going",
+   "crop the screenshot on page four there's a bunch of my tabs showing",
+   "which paste do you need for wallpaper in a steamy bathroom",
+   "pause my netflix subscription for january",
+   "skip the introduction and read me the rest of the report",
+   "next week's rota who's on tuesday",
+   "what's playing at the odeon on saturday",
+   "shuffle the quiz questions so they don't all start with the easy ones",
+   "turn the volume column into percentages",
+   "is there a second volume of that cookbook out yet",
+   "my phone keeps hooking up to the car's bluetooth and it's driving me mad how do I stop it",
+   "what's the address of that dentist we went to when I broke my tooth",
+   "draft something to the landlord the wifi's been out in the whole building three days now and nobody's told us anything",
+   "my brother says his internet's been down since monday poor thing",
+   "if the battery drops under ten send my boss what I've got so far",
+   "is blue light even bad for your eyes or is that just marketing",
+   "uninstall that night light app I grabbed last week it's full of ads",
+   "the pointer in the diagram should be on the valve not the pump",
+   "bigger font on the title only the rest of the page is fine",
+   "slack in dark mode just slack leave everything else how it is",
+   "don't you dare restart anything I haven't saved",
+   "cancel the shutdown meeting on friday the plant manager's off sick",
+   "log me out of netflix on the telly at my ex's place",
+   "a sign out sheet for the library books can you make one with five columns",
+   "I've got a six hour drive tomorrow what do truckers do to stay awake",
+   "any updates from the courier",
+   "what changed in version three of the contract compared to two",
+   "tell me about the company before my interview there tomorrow",
+   "quiet restaurants near the station that do veggie",
+   "show me desktop computers under six hundred quid",
+   "put the windows back on the north wall of the floor plan there were two",
+   "help my daughter with her spelling she's got a test",
+   "what did you do in the war grandad that's the title now write me the poem",
+   "hotspots for birdwatching in norfolk go",
+   "which microphone should I get for a podcast nothing over a hundred",
+   "lock the top row so it stays put when I scroll",
+   "brighten up the third photo it's all muddy",
+   "turn bluetooth off then figure out why my headset keeps dropping and write it up for IT",
+   "mute that guy on twitter I've had enough",
+   "set the oven to one eighty",
+   "drop the opacity to forty on that layer",
+   "no I said turn up as in turn up at six put that in the message",
+   "hang on rewind who did you say that invoice was from",
+   "the speakers for the conference list them with their talk times",
+   "order the same headphones I got last time mine have snapped",
+   "note for the editor the clip at two minutes has no sound",
+   "restore this photo of my gran it's all scratched and faded",
+   "what's the uptime guarantee in that hosting contract",
+   "draft a linkedin message to grow my network nothing cheesy",
+   "find me a paper airplane tutorial for a seven year old",
+   "so the bank kept me on the phone forty minutes and all they said was turn your computer off and on again as if that fixes my statement write them a proper complaint",
+   "don't touch the brightness I was talking to my husband",
+   "quand la mise à jour sera finie tu éteindras le pc d'accord",
+   "le titre de la diapo trois mets le un peu plus clair on voit rien",
+   "éteins la lampe du salon",
+   "la télé est à fond baisse la un peu s'te plaît",
+   "surtout tu verrouilles pas hein je reviens dans deux secondes",
+   "ça veut dire quoi au juste la veille prolongée",
+   "écris à ma mère que mon micro marche plus et que je la rappelle demain",
+   "le fichier qui s'appelle euh luminosité finale tu peux me l'ouvrir",
+   "c'est quoi l'adresse du resto de samedi déjà",
+   "change l'adresse sur mon cv j'ai déménagé",
+   "il paraît que le wifi c'est mauvais pour les plantes c'est vrai ça",
+   "la box faudrait la redémarrer mais je sais plus quel bouton c'est",
+   "dans mon montage coupe le son de la vidéo à partir de la deuxième minute",
+   "cherche moi les paroles de éteins la lumière",
+   "ma blague au milieu du discours elle tombe à plat tu peux l'arranger",
+   "les piles de la télécommande c'est lesquelles déjà",
+   "pile ou face comment on dit ça en anglais",
+   "le dessin avec les dés mets le en haut à gauche de l'affiche",
+   "merci de confirmer votre présence avant le douze tu mets ça en bas de l'invitation",
+   "bonjour madame la directrice et après tu expliques que mon fils est malade depuis hier",
+   "comment ça va se passer la grève de jeudi",
+   "ça va pas du tout cette introduction recommence la",
+   "convertis moi ce tableau en graphique",
+   "la somme que je dois encore au garage c'est dans quel mail",
+   "mets la date de demain en haut de la lettre à droite",
+   "la poste elle ferme à quelle heure le samedi",
+   "une corbeille à papier en osier ça coûte combien à peu près",
+   "remets le paragraphe de ma collègue celui qu'on avait viré la semaine dernière",
+   "annule mon train de vendredi",
+   "sur le planning annule l'arrêt maladie elle revient lundi",
+   "en mode avion on peut quand même écouter ses podcasts sur le téléphone ou pas",
+   "un partage de connexion avec mon téléphone pendant deux heures de visio ça bouffe combien de gigas",
+   "mon neveu veut un fond d'écran dinosaure pour sa tablette",
+   "y a une souris dans la cave qu'est ce que je fais",
+   "verrouille la voiture j'ai un doute",
+   "les cellules de la colonne c verrouille les que personne y touche",
+   "éclaircis juste le visage sur la photo le reste tu touches pas",
+   "les écouteurs c'est pas mauvais pour les oreilles des petits",
+   "suivant le contrat j'ai droit à combien de jours de congé",
+   "la page précédente du pdf relis la moi",
+   "pause café à dix heures ajoute ça au programme",
+   "joue le rôle d'un recruteur et pose moi des questions vaches",
+   "mélange les prénoms de la liste et fais moi des équipes de quatre",
+   "avance le rendez vous de trente minutes et préviens tout le monde",
+   "recule la date limite de dix jours dans le document",
+   "qu'est ce qui passe au ciné ce soir",
+   "baisse d'un ton c'est la réplique du père mets la au deuxième acte",
+   "mets quatre vingts dans la case b six",
+   "le chauffage mets le à dix neuf on crève de chaud",
+   "dès qu'il me reste moins de vingt pour cent de batterie tu me préviens",
+   "la batterie de la voiture est à plat qui c'est qu'on appelle",
+   "des cours de batterie pour débutant près de chez moi ça existe",
+   "fais moi un exposé de cinq minutes sur les économies d'énergie c'est pour l'école",
+   "entre un disque dur externe et une clé usb tu prendrais quoi toi",
+   "le pc de ma voisine il rame comme pas possible elle doit faire quoi",
+   "la dernière version de ma lettre de motivation elle est où",
+   "mets à jour le tableau des dépenses avec les tickets d'hier",
+   "ce que je viens de copier traduis le en espagnol",
+   "fais le tri dans mes mails de pub mais tu me montres avant de jeter",
+   "ne pas déranger en gros fais moi une pancarte pour la porte",
+   "mes collègues laissent toujours les fenêtres ouvertes en partant écris leur un mot gentil",
+   "l'aide juridictionnelle comment on fait la demande",
+   "mon mari répète que l'ordi faut l'éteindre tous les soirs il a raison ou il raconte n'importe quoi",
+   "déconnecte moi de facebook sur mon ancien téléphone",
+   "fais une capture du tableau et envoie la au comptable avec un petit mot",
+   "enregistre ça sous facture corrigée",
+   "le petit veut pas dormir t'as pas une histoire",
+   "les lunettes anti lumière bleue franchement ça sert à quelque chose",
+   "la page de garde tu la mets en sombre avec le texte en blanc",
+   "écris plus gros sur l'affiche de loin on lit rien",
+   "le bluetooth de l'autoradio sur une clio ça s'active comment",
+   "non laisse le wifi comme il est j'ai rien dit",
+   "demain matin à sept heures tu rallumes le wifi pas avant",
+   "ce soir après le film si tu m'entends ronfler éteins tout",
+   "l'écran de mon téléphone est fissuré ça coûte combien à réparer",
+   "mets tes critiques en sourdine et dis moi juste ce qui est bien dans mon texte",
+   "les captures du jour trois bars et une dorade note ça dans le carnet de pêche",
+   "c'est quoi le son de cloche de la mairie dans cet article",
+   "l'assistante au boulot elle m'a dit comme ça redémarrez monsieur redémarrez et là j'ai perdu deux heures de travail aide moi à écrire au chef",
+   "coupe pas le micro hein j'ai encore des trucs à te dicter"
+  ]
+ },
+ "near_misses": {
+  "other": [
+   "can you make the title on slide three a lot bigger it looks tiny next to the picture",
+   "um the sunset photo needs the brightness pushed up just in the foreground",
+   "in the budget spreadsheet add up column D and put the total at the bottom in bold",
+   "undo the last three changes I made to this paragraph",
+   "copy that table from page two and paste it under the conclusion",
+   "change the background colour of this slide to something darker",
+   "find every place where the report says shut down and replace it with close",
+   "there's a play button halfway down this web page click it",
+   "crop the screenshot in my document so you can't see the taskbar",
+   "email the landlord and say the volume of noise from upstairs has been ridiculous",
+   "find me a cheap bluetooth speaker under forty pounds",
+   "book two seats for the late screening on friday",
+   "look up why my sister's kind of laptop battery swells up",
+   "write a short poem about a restart in life after a hard year",
+   "order some more night light bulbs for the nursery",
+   "send a message to the team that the wifi password is changing next week",
+   "what's on at the cinema near the station tonight",
+   "uh draft a complaint about the hotel where the hot water kept shutting off",
+   "open the folder called screenshots from the wedding",
+   "rename the file sleep study final to sleep study version two",
+   "launch that app called Volume Booster Pro I want to see its settings",
+   "go to the dark sky tourism website",
+   "where did I save the document named lock and key",
+   "delete the shortcut that says restart me from my downloads",
+   "open Paint and start a blank canvas",
+   "attach the clipboard history notes file to a new email",
+   "show me what's inside the zip called battery report archive",
+   "just mute Discord the game sound can stay",
+   "there's one tab blasting an advert can you silence that tab only",
+   "put Word in dark mode but leave the rest of the computer light",
+   "zoom in on this browser tab the recipe is hard to read",
+   "turn notifications off for the mail app only I still want the others",
+   "restart Outlook not the computer it's frozen again",
+   "close the calculator window",
+   "can you pause the download in Steam",
+   "sign me out of my shopping account on that website",
+   "play Here Comes the Sun by the Beatles",
+   "put on my rainy sunday playlist",
+   "I fancy some Nina Simone",
+   "skip ahead to the episode where they get stuck in the lighthouse",
+   "shuffle only the Stromae songs I saved last summer",
+   "add Sleep by Max Richter to my favourites",
+   "start the film Airplane from my library",
+   "repeat that Fleetwood Mac album every evening this week",
+   "if it starts raining tomorrow morning then switch the music off",
+   "shut down at half past one tonight once I've gone to bed",
+   "every time I plug in headphones drop the volume to twenty",
+   "take a screenshot every ten minutes during the webinar on thursday",
+   "when the battery gets below fifteen percent then turn the saver on",
+   "empty the recycle bin on the first of each month",
+   "in twenty minutes pause whatever I'm watching",
+   "lock the computer only if I haven't touched it for half an hour from now on",
+   "who invented the screensaver",
+   "why does blue light supposedly keep people awake",
+   "how does airplane mode actually protect the plane",
+   "what's the loudest animal on earth",
+   "do sharks ever really sleep",
+   "where does the word bluetooth come from",
+   "is it bad for a laptop to stay plugged in all the time",
+   "what did the first ever wallpaper in houses look like",
+   "my flatmate said he shut down the whole shop for a week",
+   "the woman on the phone told me to restart my life not my computer can you believe it",
+   "dad muted himself for the entire meeting and nobody told him",
+   "someone at work took a screenshot of my chat and sent it round",
+   "my neighbour keeps playing the same song on repeat all night",
+   "apparently the kids changed grandma's wallpaper to a picture of a goat and she loved it",
+   "she told the class to put their phones on silent and half of them didn't",
+   "the technician said yesterday that he'd already turned bluetooth off and back on",
+   "no don't mute it I'm still listening",
+   "leave the brightness exactly how it is it's fine",
+   "I didn't ask you to take a screenshot I was just saying the word",
+   "whatever you do don't empty the bin there's something in there I need",
+   "actually never mind about the wifi keep it as it was",
+   "please don't skip this one it's the good bit",
+   "I don't want dark mode so stop before you even think about it",
+   "no need to lock it I'm sitting right here",
+   "turn the volume down on the telly in the living room",
+   "can you put my phone on airplane mode it's in the kitchen",
+   "is the back door locked",
+   "the car radio is way too loud sort it out",
+   "restart the office printer on the second floor",
+   "dim the lights above the dining table a bit",
+   "how much battery has the robot hoover got left",
+   "tell the dishwasher to start its night cycle",
+   "honestly my brain needs a reboot after that lot",
+   "I wish I could mute my boss for one afternoon",
+   "we really need to turn up the heat on the sales team",
+   "my social battery is completely flat",
+   "that exam result was a real wake up call",
+   "he's always on airplane mode that one head in the clouds",
+   "I'd love to hit rewind on the whole weekend",
+   "the new intern is not the brightest screen in the office",
+   "take a screenshot and then email it to the accountant with a note explaining the error",
+   "pause the video and write out what the chef just said as a recipe",
+   "check how full the disk is and then sort my holiday photos by year to make room",
+   "record the screen while you fill in this tax form for me",
+   "find my IP address and put it into a ticket to the support desk",
+   "save everything I've got open into a project folder and then shut down",
+   "get the specs of this machine and compare them with what that new game asks for online",
+   "work out fifteen percent of the invoice and type it into the reply to the client",
+   "tu peux agrandir le titre de la deuxième diapo on le voit à peine",
+   "euh sur la photo de la plage faut éclaircir juste les visages",
+   "dans le tableur mets la colonne des dépenses en rouge",
+   "annule la dernière phrase que j'ai tapée dans ma lettre",
+   "copie le deuxième paragraphe et colle-le à la fin du rapport",
+   "change le fond de cette présentation je le trouve trop sombre",
+   "sur cette page web descends jusqu'aux commentaires s'il te plaît",
+   "coupe le son de la vidéo que je suis en train de monter seulement entre les deux scènes",
+   "vérifie les fautes dans le mode d'emploi là où ça parle de redémarrage",
+   "envoie un mail à la mairie pour dire que l'éclairage de la rue reste allumé toute la nuit",
+   "trouve-moi un casque bluetooth pas trop cher pour courir",
+   "réserve une table pour quatre samedi soir dans un endroit calme",
+   "cherche les horaires des avions pour Lisbonne en mars",
+   "écris un petit mot d'excuse parce que j'ai pas répondu je dormais",
+   "commande des piles pour la veilleuse du petit",
+   "faut que j'achète un nouveau papier peint pour la chambre regarde ce qui se fait",
+   "rédige une annonce pour vendre mon vieil écran",
+   "ben regarde un peu le prix d'un forfait avec partage de connexion",
+   "ouvre le dossier qui s'appelle captures d'écran du chantier",
+   "renomme le fichier mise en veille en procédure du soir",
+   "lance l'application Volume Plus je veux voir ce qu'elle propose",
+   "va sur le site de la Nuit des étoiles",
+   "il est où le document intitulé mode avion et bagages",
+   "supprime le raccourci redémarrer qui traîne dans mes téléchargements",
+   "ouvre le bloc-notes j'ai un truc à noter",
+   "envoie le fichier batterie de cuisine point pdf à ma collègue",
+   "affiche le contenu du dossier fond d'écran vacances",
+   "coupe juste le son de Teams la musique tu la laisses",
+   "y a un onglet qui fait du bruit avec une pub coupe seulement celui-là",
+   "mets le mode sombre dans Excel mais pas sur tout l'ordi",
+   "zoome sur cet onglet j'arrive pas à lire les petits caractères",
+   "désactive les notifications de la messagerie uniquement les autres je les garde",
+   "redémarre le navigateur pas l'ordinateur il a planté",
+   "ferme la fenêtre du lecteur de PDF",
+   "mets en pause la synchronisation de OneDrive",
+   "déconnecte-moi de mon compte sur le site de la banque",
+   "mets-moi La Vie en rose d'Édith Piaf",
+   "lance ma playlist ménage du samedi",
+   "j'ai envie d'écouter du Angèle là",
+   "remets l'épisode où ils se perdent dans la forêt",
+   "mélange uniquement les chansons de Brassens",
+   "ajoute Papaoutai à mes titres préférés",
+   "je voudrais regarder Le Grand Bleu ce soir trouve-le",
+   "passe à l'album de Daft Punk avec le casque sur la pochette",
+   "si le téléchargement rate alors redémarre et relance-le",
+   "éteins l'ordinateur à deux heures du matin pas avant",
+   "à chaque fois que je lance un jeu monte la luminosité à fond",
+   "fais une capture d'écran toutes les cinq minutes pendant la formation de lundi",
+   "quand la batterie sera sous les vingt pour cent mets l'économiseur",
+   "vide la corbeille tous les vendredis soir",
+   "dans une demi-heure coupe le son",
+   "demain à huit heures allume le wifi pas maintenant",
+   "c'est qui qui a inventé le wifi au juste",
+   "pourquoi la lumière bleue ça empêche de dormir",
+   "est-ce que les dauphins dorment vraiment d'un seul œil",
+   "comment ça marche un casque à réduction de bruit",
+   "c'est quoi l'animal le plus silencieux du monde",
+   "d'où vient l'expression tomber à pile ou face",
+   "est-ce que ça abîme une batterie de la laisser branchée tout le temps",
+   "pourquoi on appelle ça une corbeille sur un ordinateur",
+   "mon voisin m'a dit qu'il avait coupé l'eau dans tout l'immeuble",
+   "la prof leur a demandé de se mettre en veille enfin de se taire quoi",
+   "mon père a parlé dix minutes avec son micro coupé c'était trop drôle",
+   "quelqu'un au bureau a fait une capture de ma conversation et l'a fait tourner",
+   "ma sœur écoute la même chanson en boucle depuis ce matin j'en peux plus",
+   "les gamins ont mis une photo de chèvre en fond d'écran chez mamie",
+   "le gars de la hotline m'a répété trois fois d'éteindre et de rallumer",
+   "elle m'a raconté qu'elle avait vidé sa corbeille et perdu toute sa thèse",
+   "non coupe pas le son j'écoute encore",
+   "touche pas à la luminosité elle est très bien comme ça",
+   "je t'ai pas demandé de faire une capture je parlais juste à voix haute",
+   "surtout vide pas la corbeille j'ai un truc à récupérer dedans",
+   "laisse tomber pour le bluetooth on le garde tel quel",
+   "passe pas à la suivante c'est mon passage préféré",
+   "pas la peine de verrouiller je bouge pas de ma chaise",
+   "j'en veux pas du mode sombre alors oublie",
+   "baisse le son de la télé dans le salon",
+   "mets mon portable en silencieux il est resté dans l'entrée",
+   "est-ce que la porte du garage est bien fermée à clé",
+   "la radio de la voiture hurle fais quelque chose",
+   "redémarre la box elle clignote bizarrement",
+   "tamise un peu les lumières de la chambre",
+   "il lui reste combien de batterie à la trottinette",
+   "allume la photocopieuse du deuxième étage",
+   "là j'ai vraiment besoin de recharger les batteries",
+   "si seulement je pouvais mettre mon chef en sourdine",
+   "faut qu'on monte le volume des ventes ce trimestre",
+   "moi ce soir je suis complètement déconnecté",
+   "cette réunion c'était à dormir debout",
+   "mon cousin c'est pas une lumière franchement",
+   "j'aimerais bien revenir en arrière sur toute cette semaine",
+   "depuis les vacances j'ai la tête en mode avion",
+   "fais une capture d'écran et envoie-la au comptable en lui expliquant le problème",
+   "mets la vidéo en pause et note la recette que la dame vient de donner",
+   "regarde la place qui reste sur le disque et après trie mes photos par année",
+   "enregistre l'écran pendant que tu remplis ce formulaire à ma place",
+   "trouve mon adresse IP et colle-la dans un message au service informatique",
+   "range tous mes documents ouverts dans un dossier projet puis éteins",
+   "regarde la configuration du PC et compare avec ce que demande le nouveau jeu sur leur site",
+   "calcule la TVA sur le devis et ajoute-la dans ma réponse au client"
+  ]
+ },
+ "blind": {
+  "volume_up": [
+   "it's a bit quiet could you turn it up please",
+   "louder",
+   "I'm a little hard of hearing dear can you make the sound a bit stronger",
+   "mets un peu plus fort j'entends à peine",
+   "monte donc le son mon petit je suis un peu sourde"
+  ],
+  "volume_down": [
+   "oh that's way too loud my poor ears",
+   "knock the sound down a touch the baby's asleep",
+   "ouh là c'est beaucoup trop fort",
+   "baisse un peu le son les voisins vont encore râler",
+   "moins fort"
+  ],
+  "volume_set 30": [
+   "put the volume on thirty please"
+  ],
+  "volume_set 50": [
+   "can we have the sound at like exactly half"
+  ],
+  "mute": [
+   "kill the sound quick I've got a customer on the line",
+   "coupe le son vite j'ai un appel"
+  ],
+  "unmute": [
+   "okay the call's over you can put the sound back on now",
+   "c'est bon j'ai raccroché tu peux remettre le son"
+  ],
+  "no_sound": [
+   "I pressed play and there's nothing coming out of this thing not a peep",
+   "y a aucun son qui sort de l'ordi je comprends pas"
+  ],
+  "sound_output": [
+   "I've just plugged my headset in send the sound through that instead of the speakers",
+   "fais passer le son dans mon casque au lieu des haut-parleurs"
+  ],
+  "mic_on": [
+   "turn my mic back on they can't hear a word I'm saying",
+   "rallume mon micro ils ne m'entendent plus"
+  ],
+  "mic_off": [
+   "switch my microphone off for a sec I need to cough",
+   "coupe mon micro deux minutes je vais me moucher"
+  ],
+  "mic_tell": [
+   "is my mic on or off right now",
+   "est-ce que mon micro est allumé là"
+  ],
+  "play": [
+   "put some music on",
+   "right carry on with the music where we left off",
+   "remets la musique",
+   "c'est trop calme ici mets-nous un peu de musique"
+  ],
+  "pause": [
+   "stop the music for a minute someone's at the door",
+   "pause that",
+   "turn the music off in twenty minutes I'll be asleep by then",
+   "arrête la musique deux secondes on sonne à la porte",
+   "coupe la musique dans une demi-heure je vais m'endormir avec"
+  ],
+  "next": [
+   "ugh I hate this song skip it",
+   "next song please",
+   "oh non pas celle-là chanson suivante",
+   "passe au morceau d'après"
+  ],
+  "previous": [
+   "go back to the song before this one",
+   "reviens à la chanson d'avant"
+  ],
+  "restart_track": [
+   "start this song over from the beginning I was talking all the way through it",
+   "remets cette chanson depuis le début j'ai raté l'intro"
+  ],
+  "seek": [
+   "jump ahead thirty seconds I don't want to hear the intro",
+   "recule de dix secondes j'ai pas compris ce qu'il a dit"
+  ],
+  "shuffle": [
+   "mix the songs up I don't want them in order",
+   "mets-moi les chansons dans le désordre"
+  ],
+  "repeat_track": [
+   "keep playing this one song over and over",
+   "laisse tourner cette chanson en boucle"
+  ],
+  "what_plays": [
+   "ooh what's this tune called",
+   "c'est qui qui chante là"
+  ],
+  "brighter": [
+   "the screen's too dim I'm squinting here",
+   "make the screen brighter the sun's right behind me",
+   "l'écran est trop sombre je vois presque rien",
+   "avec ce soleil faudrait que l'écran éclaire un peu plus"
+  ],
+  "dimmer": [
+   "this screen is blinding me can you bring it down a bit",
+   "screen a little less bright please",
+   "il m'éblouit cet écran baisse un peu la lumière",
+   "l'écran un peu moins lumineux s'il te plaît"
+  ],
+  "brightness_set 70": [
+   "put the screen brightness to seventy"
+  ],
+  "brightness_set 25": [
+   "brightness twenty five percent"
+  ],
+  "night_light": [
+   "give me that warm orangey screen thing for the evening so it doesn't keep me up",
+   "mets l'éclairage nocturne tu sais quand l'écran devient tout orangé"
+  ],
+  "dark": [
+   "switch everything to dark mode it looks way cooler",
+   "je voudrais les fenêtres en noir là le thème sombre"
+  ],
+  "light": [
+   "I don't like all my windows being black go back to the light theme",
+   "enlève-moi ce thème noir je préfère quand c'est clair"
+  ],
+  "screen_off": [
+   "just turn the monitor off but leave the computer going",
+   "éteins juste l'écran mais laisse tourner l'ordinateur"
+  ],
+  "text_size": [
+   "these letters are tiny I need the writing bigger on everything",
+   "c'est écrit trop petit partout agrandis-moi les lettres"
+  ],
+  "pointer": [
+   "I keep losing the little arrow make the mouse pointer bigger",
+   "je perds tout le temps la petite flèche de la souris fais-la plus grosse"
+  ],
+  "wallpaper": [
+   "I'm bored of the picture behind my icons give me a different background",
+   "change-moi l'image du fond d'écran j'en ai marre de cette montagne"
+  ],
+  "screenshot": [
+   "grab a picture of what's on my screen right now",
+   "prends-moi en photo ce qu'il y a à l'écran"
+  ],
+  "screenshot_window": [
+   "take a screenshot of just this window not the whole screen",
+   "capture seulement la fenêtre qui est devant pas le reste"
+  ],
+  "screenshot_area": [
+   "I only want to snip a little piece of the screen let me draw round it",
+   "je veux capturer juste un petit bout de l'écran que je choisis moi-même"
+  ],
+  "last_screenshot": [
+   "where did that last screenshot go show it to me",
+   "montre-moi la dernière capture que j'ai faite"
+  ],
+  "record_screen": [
+   "start filming my screen I want to show my mate how I do this level",
+   "filme mon écran pendant que je fais la manip"
+  ],
+  "lock": [
+   "I'm off on my break lock the computer so nobody snoops",
+   "lock my screen",
+   "verrouille l'ordi je vais me chercher un café",
+   "barre l'ordi faut que je m'absente je veux pas que le monde fouille dedans"
+  ],
+  "sleep": [
+   "put the computer to sleep I'll be back after lunch",
+   "mets l'ordinateur en veille je reviens tantôt"
+  ],
+  "restart": [
+   "everything's acting up give the computer a reboot",
+   "ça bugue de partout redémarre le pc"
+  ],
+  "shut_down": [
+   "right I'm done for the day switch the computer off",
+   "power the pc down at eleven tonight",
+   "je file au lit éteins l'ordinateur dans une heure"
+  ],
+  "cancel_shutdown": [
+   "actually forget about that shutdown I'm staying up a bit longer",
+   "finalement annule l'extinction j'ai pas fini"
+  ],
+  "sign_out": [
+   "log me out so my brother can get on his own account",
+   "ferme ma session ma collègue doit prendre le poste"
+  ],
+  "stay_awake": [
+   "don't let the computer fall asleep while this is downloading",
+   "faut pas que l'ordi se mette en veille pendant mon téléchargement"
+  ],
+  "battery_saver": [
+   "I forgot my charger switch on the battery saver",
+   "j'ai oublié mon chargeur mets l'économiseur de batterie"
+  ],
+  "wifi_on": [
+   "turn the wifi back on",
+   "rallume le wifi",
+   "je crois que le wifi est éteint tu peux me l'activer"
+  ],
+  "wifi_off": [
+   "cut the wifi I really need to revise",
+   "coupe-moi le wifi sinon je vais jamais réviser"
+  ],
+  "wifi_list": [
+   "what wifi networks can you see around here",
+   "y a quoi comme wifi dans le coin"
+  ],
+  "network_tell": [
+   "which wifi am I on",
+   "am I actually connected to the internet at the moment",
+   "je suis branché sur quel réseau là"
+  ],
+  "no_internet": [
+   "nothing's loading the internet's gone again",
+   "internet marche plus du tout",
+   "qu'est-ce qu'elle est lente la connexion aujourd'hui les pages mettent trois plombes à s'ouvrir"
+  ],
+  "bluetooth_on": [
+   "pop the bluetooth on would you",
+   "mets le bluetooth en route"
+  ],
+  "bluetooth_off": [
+   "bluetooth off it's eating my battery",
+   "tu peux éteindre le bluetooth j'en ai plus besoin"
+  ],
+  "bluetooth_add": [
+   "I got new wireless earbuds can you pair them with this laptop",
+   "connecte ma nouvelle enceinte en bluetooth"
+  ],
+  "airplane": [
+   "we're about to take off put it in airplane mode",
+   "mode avion on va décoller"
+  ],
+  "hotspot": [
+   "share the internet from this laptop so my phone can use it",
+   "partage la connexion de l'ordi pour que ma tablette ait internet"
+  ],
+  "battery": [
+   "how much juice has this laptop got left",
+   "il me reste combien de batterie"
+  ],
+  "disk": [
+   "is there still room on the hard drive for all my holiday photos",
+   "il reste de la place sur le disque dur ou c'est plein"
+  ],
+  "load": [
+   "this thing is crawling what's hogging it",
+   "qu'est-ce qui fait ramer l'ordi comme ça"
+  ],
+  "address": [
+   "the IT fella on the phone wants my IP address what is it",
+   "le monsieur du dépannage me demande mon adresse ip c'est quoi"
+  ],
+  "about": [
+   "what sort of computer is this what processor and how much memory has it got",
+   "c'est quoi comme ordinateur que j'ai là le processeur la mémoire tout ça"
+  ],
+  "version": [
+   "which Windows have I got is it ten or eleven",
+   "j'ai quel windows moi le dix ou le onze"
+  ],
+  "updates": [
+   "does my computer need any updates",
+   "regarde voir s'il y a des mises à jour à faire sur l'ordinateur"
+  ],
+  "uptime": [
+   "how long has this computer been on without a restart",
+   "ça fait combien de temps que l'ordi est allumé"
+  ],
+  "clipboard_tell": [
+   "what was it I copied just now",
+   "c'était quoi déjà le truc que j'ai copié"
+  ],
+  "clipboard_clear": [
+   "wipe whatever I've got copied it was a customer's card number",
+   "efface ce que j'ai copié c'était mon mot de passe"
+  ],
+  "bin_empty": [
+   "empty the recycle bin for me love",
+   "vide-moi la corbeille qu'on n'en parle plus"
+  ],
+  "bin_tell": [
+   "is there anything in the recycle bin",
+   "y a quoi dans la corbeille"
+  ],
+  "bin_restore": [
+   "oh no I binned the wrong file get it back out of the recycle bin",
+   "mince j'ai jeté la mauvaise photo ressors-la de la corbeille"
+  ],
+  "free_space": [
+   "the drive's full up clear out all the junk files",
+   "le disque est plein à craquer fais un peu de ménage là-dedans"
+  ],
+  "quiet": [
+   "no more notifications till I've finished my essay please",
+   "je veux plus voir une seule notification je suis en rendez-vous"
+  ],
+  "show_desktop": [
+   "get all these windows out of the way I want to see my desktop",
+   "vire-moi toutes ces fenêtres de devant je veux voir le bureau"
+  ],
+  "windows_back": [
+   "okay now bring back all the windows you just hid",
+   "remets les fenêtres que t'as cachées"
+  ],
+  "help": [
+   "so what kind of stuff can you do for me",
+   "dis-moi un peu tu sais faire quoi"
+  ],
+  "did_what": [
+   "hang on what did you just do there",
+   "attends t'as fait quoi là"
+  ],
+  "undo": [
+   "no I liked it better before put that setting back how it was",
+   "non c'était mieux avant remets le réglage comme il était"
+  ],
+  "joke": [
+   "rough shift today tell me a joke",
+   "t'en connais une bonne fais-moi rire un coup"
+  ],
+  "coin": [
+   "we can't agree who does the dishes flip a coin",
+   "pile ou face"
+  ],
+  "dice": [
+   "we've lost the dice for the board game roll one for us",
+   "lance un dé pour moi on joue aux petits chevaux"
+  ],
+  "thanks": [
+   "cheers that's brilliant",
+   "merci t'es un amour"
+  ],
+  "hello": [
+   "good morning computer",
+   "coucou l'ordinateur"
+  ],
+  "how_are_you": [
+   "and how are you keeping today",
+   "et toi ça va aujourd'hui"
+  ],
+  "sum": [
+   "what's a fifteen percent tip on forty eight dollars",
+   "the bill's ninety six quid and there's four of us how much each",
+   "seventeen times twenty three",
+   "on est cinq et l'addition fait cent trente-cinq euros ça fait combien chacun",
+   "c'est combien vingt pour cent de quatre-vingts",
+   "douze fois quatorze"
+  ],
+  "convert": [
+   "my recipe says 350 fahrenheit what's that in celsius",
+   "trois miles ça fait combien de kilomètres"
+  ],
+  "date": [
+   "how many sleeps till Christmas",
+   "le quatorze juillet ça tombe quel jour de la semaine cette année"
+  ],
+  "time": [
+   "what time is it",
+   "I haven't got my glasses on what does the clock say",
+   "what's the time over in Sydney right now my daughter's there",
+   "il est quelle heure",
+   "t'aurais pas l'heure s'il te plaît",
+   "à Montréal là maintenant il est quelle heure je voudrais pas réveiller ma sœur"
+  ],
+  "other": [
+   "mute everyone else in the meeting there's a dog barking",
+   "make this photo brighter before I print it",
+   "how do you work out the volume of a shoe box",
+   "shut down Excel it's frozen",
+   "restart Spotify it's stuck",
+   "write an email to my supervisor saying please restart the computer at desk four",
+   "search the web for how to take a screenshot on an iPhone",
+   "don't turn the volume up it's fine as it is",
+   "no don't skip this one I love this song",
+   "don't empty the recycle bin yet I might need something in there",
+   "how do I change the wifi password on my router",
+   "play Bohemian Rhapsody by Queen",
+   "I fancy a bit of Frank Sinatra put him on will you",
+   "remind me to change my hearing aid battery tonight",
+   "set a timer for ten minutes the eggs are on",
+   "open the folder where all my screenshots are kept",
+   "open the bluetooth settings page",
+   "in the chat type I'm going to sleep now see you tomorrow",
+   "wake me up at seven tomorrow",
+   "lock the front door",
+   "how much is a hundred dollars in euros",
+   "make the title in my Word document bigger",
+   "how much sleep should a teenager get",
+   "undo the last sentence I typed in Word",
+   "next slide please",
+   "pause the printer it's chewing up the paper",
+   "turn the light off in the kitchen",
+   "what time does the supermarket shut",
+   "find me a recipe for a dark chocolate cake",
+   "open the calculator I want to do it myself",
+   "coupe le micro de tous les autres dans la réunion",
+   "éclaircis un peu cette photo elle est toute sombre",
+   "comment on calcule le volume d'un carton de déménagement",
+   "ferme Word j'ai fini ma lettre",
+   "relance Chrome il est planté",
+   "écris à mon chef que je redémarre l'ordinateur et que j'arrive",
+   "cherche sur internet pourquoi la batterie de mon téléphone se vide si vite",
+   "non ne baisse pas le son ça me va comme ça",
+   "surtout ne vide pas la corbeille",
+   "touche pas à la luminosité elle est très bien",
+   "mets-moi du Jacques Brel",
+   "joue La Vie en rose d'Édith Piaf",
+   "rappelle-moi d'éteindre le four dans vingt minutes",
+   "mets un minuteur de cinq minutes pour mon thé",
+   "ouvre le dossier où il y a ma musique",
+   "ouvre la page des paramètres du wifi",
+   "dans ma liste de choses à faire ajoute éteindre l'ordinateur en partant",
+   "réveille-moi à six heures et demie demain",
+   "ferme la porte du garage",
+   "cent francs suisses ça fait combien en euros",
+   "mets ce paragraphe en plus petit dans mon document Word",
+   "combien d'heures faut-il dormir quand on a soixante-dix ans",
+   "annule ma commande sur Amazon",
+   "diapo suivante",
+   "reviens à la page d'avant dans le navigateur",
+   "comment on fait une capture d'écran sur un téléphone Android",
+   "allume la lumière du salon",
+   "la pharmacie ferme à quelle heure",
+   "comment on dit bonjour comment ça va en espagnol",
+   "ouvre l'appli photos"
+  ],
+  "volume_set 40": [
+   "mets le son à quarante"
+  ],
+  "volume_set 70": [
+   "le volume à septante pour cent s'il vous plaît"
+  ],
+  "volume_set 100": [
+   "allez on se lâche volume à cent pour cent"
+  ],
+  "brightness_set 60": [
+   "mets la luminosité à soixante pour cent"
+  ],
+  "brightness_set 50": [
+   "luminosité de l'écran à la moitié"
+  ]
+ }
+}

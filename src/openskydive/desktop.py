@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -21,7 +21,20 @@ from typing import Any, Literal, Protocol, TypeVar
 from mss.exception import ScreenShotError
 from PIL import Image
 
-from openskydive import apps, background, deixis, files, limits, scope, screens, takeover, win32, windows
+from openskydive import (
+    apps,
+    background,
+    deixis,
+    files,
+    limits,
+    scope,
+    screens,
+    shell,
+    takeover,
+    typed_undo,
+    win32,
+    windows,
+)
 from openskydive import office as office_mod
 from openskydive.approval import QuestionExpired
 from openskydive.areas import Area, Side, area_at, filled_share, spilled_share
@@ -39,6 +52,7 @@ from openskydive.config import SPEED_PROFILES, SpeedProfile
 from openskydive.decider import Decider, DeciderError
 from openskydive.drawing import DrawSpecError, parse_shapes
 from openskydive.errands import Mail
+from openskydive.finder import Finder
 from openskydive.geometry import Layout, Point, Rect
 from openskydive.grounder import Grounder, GrounderError, offset_from_probes
 from openskydive.guard import Guard, GuardDead, Interrupted, Stopped
@@ -58,7 +72,8 @@ from openskydive.pages import (
     suggestions,
     wants_sign_in,
 )
-from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict, is_secret_field
+from openskydive.places import Match, Place
+from openskydive.policy import CALCULATORS, OUTWARD, RUN, Policy, Tier, Verdict, holds_secret, is_secret_field
 from openskydive.quick import SETTINGS_PAGES
 from openskydive.recent import Recent, worth_a_number
 from openskydive.scope import Scope
@@ -76,6 +91,7 @@ from openskydive.state import (
 )
 from openskydive.timing import Timings
 from openskydive.tools import Call
+from openskydive.typed_undo import MAX_TEXT, TypedField
 from openskydive.uia import Uia, UiaError, UiaTimeout
 
 log = logging.getLogger(__name__)
@@ -155,6 +171,8 @@ def _snap_to_named(seen: Snapshot, what: str, point: Point, hwnd: int) -> Point 
 
 
 APP_START_S = 12.0
+# A program that allows only one window may answer a second start by doing nothing; its window then comes to the front.
+ALREADY_OPEN_S = 2.5
 SCROLL_NOTCHES, SCROLL_ALL_NOTCHES = 5, 60
 # Below this, the decision model thinks the marked spot is not what was described, and the click is not made.
 MATCH_MIN = 0.5
@@ -440,6 +458,15 @@ def _limited(scope: Scope) -> Outcome:
     )
 
 
+def _same_field(element: Element, field: TypedField) -> bool:
+    """Return whether ``element`` is the control that ``field`` was typed into (CR59)."""
+    if field.runtime_id:
+        return element.runtime_id == field.runtime_id
+    if field.automation_id:
+        return element.automation_id == field.automation_id and element.type == field.type
+    return element.type == field.type and element.name == field.name
+
+
 def _state(element: Element | None) -> tuple[object, ...]:
     """Return what a person would notice changing about a control: its kind, name, value, on, chosen, open, place."""
     if element is None:
@@ -536,10 +563,12 @@ class Desktop:
         aim_offsets: dict[str, tuple[int, int]] | None = None,
         calibrated: set[str] | None = None,
         woken: set[tuple[int, int]] | None = None,
+        finder: Finder | None = None,
     ) -> None:
         """Connect the parts; ``grounder`` and ``decider`` may be missing when GPU memory is short.
 
-        ``scope`` limits what is seen and used to one program or one screen (CR12).
+        ``scope`` limits what is seen and used to one program or one screen (CR12). ``finder`` knows what else than an
+        installed app can be opened by its name, such as a shortcut on the desktop.
         """
         profile = speed or SPEED_PROFILES["balanced"]
         self._timings = Timings()
@@ -578,6 +607,7 @@ class Desktop:
         self._pointed: tuple[Point, float] | None = None
         self._inputs = Inputs(guard, profile)
         self._installed = installed
+        self._finder = finder
         self._grounder, self._decider = grounder, decider
         self._settle_wait = profile.settle_wait
         self._memory = memory
@@ -594,6 +624,16 @@ class Desktop:
         self._opened: set[int] = set()
         self._visited: set[int] = set()
         self._moved: set[int] = set()
+        # Windows that the user's own command stands for without naming them, such as "the previous window".
+        self._vouched: frozenset[int] = frozenset()
+
+    def vouch_for(self, handles: Collection[int]) -> None:
+        """Accept ``handles`` as the windows that the words of the owner stand for.
+
+        Only for commands that :mod:`openskydive.quick` recognised by itself, never for what the planner chose. A
+        request that came from elsewhere, such as the phone, has to name its windows.
+        """
+        self._vouched = frozenset() if self._policy.origin else frozenset(handles)
 
     @property
     def ocr_password_hwnd(self) -> int | None:
@@ -1785,7 +1825,9 @@ class Desktop:
                 wrote = self._uia.set_range_value(element, float(text.strip()))
             if not wrote:
                 raise NeedsFreshLookError("that field cannot be written in the background")
-            return self._written(chosen, whole)
+            written = self._written(chosen, whole)
+            self._remember_typed(written, element, window, whole)
+            return written
         since = self._ready(window)
         if self._background:
             self._require_same_window(window)
@@ -1799,10 +1841,92 @@ class Desktop:
                 return uncertain("typing was cut short; the field may hold only part of the text")
         written = self._written(chosen, whole)
         if written.status != "ok" or not is_rename_box(element, window):
+            self._remember_typed(written, element, window, whole)
             return written
         # File Explorer keeps a new name only once Enter is pressed, and nobody types a name to leave it unconfirmed.
         self._inputs.press(parse("enter"), windows.foreground(self._own_pids), since)
         return self._verify(seen, goal, self._pixels(window), None)
+
+    def _remember_typed(self, written: Outcome, element: Element, window: Window, after: str) -> None:
+        """Keep what a verified write typed over, so that "undo that" can put it back (CR59).
+
+        Only a field whose whole value was read before and after is kept; a secret, a field of an app where Enter may
+        already have sent the text, a rename, and a write whose effect is not verified are never kept.
+        """
+        if written.status != "ok" or written.effect is not EffectStatus.VERIFIED:
+            return
+        if not element.value_complete or window.exe.casefold() in OUTWARD or is_rename_box(element, window):
+            return
+        if element.password or is_secret_field(element) or holds_secret(element.value) or holds_secret(after):
+            return
+        if element.value == after or max(len(element.value), len(after)) > MAX_TEXT:
+            return
+        typed_undo.remember(
+            TypedField(
+                hwnd=window.hwnd,
+                pid=window.pid,
+                exe=window.exe,
+                title=window.title,
+                runtime_id=element.runtime_id,
+                automation_id=element.automation_id,
+                type=element.type,
+                name=element.name,
+                before=element.value,
+                after=after,
+                at=time.monotonic(),
+            )
+        )
+
+    def undo_typed(self, goal: str = "put back what was typed") -> Outcome | None:
+        """Put back the text that the last write typed over, without a model (CR59).
+
+        ``None`` when nothing was typed over, or it was too long ago. The field is touched only when it still shows
+        exactly the text that was typed; a field the owner changed since is left alone and said so.
+        """
+        field = typed_undo.take()
+        if field is None:
+            return None
+        seen = self.observe(goal, beyond=False, window=field.hwnd)
+        window = seen.active
+        if window is None or window.hwnd != field.hwnd:
+            return failed("the window where I typed is gone, so nothing was changed")
+        if (window.pid, window.exe.casefold()) != (field.pid, field.exe.casefold()):
+            return failed("another program has that window now, so nothing was changed")
+        if self._scope is not None and not self._scope.holds(window, seen.layout):
+            return _limited(self._scope)
+        if self._policy.is_sensitive(window):
+            return _refused("that window holds secrets")
+        same = [e for e in seen.elements if e.hwnd == window.hwnd and not e.ocr and _same_field(e, field)]
+        if len(same) != 1:
+            return failed("I could not find that field again, so nothing was changed")
+        chosen = same[0]
+        if chosen.password or is_secret_field(chosen):
+            return _refused("that field is for a secret")
+        try:
+            live = self._recheck(chosen, seen)
+        except NeedsFreshLookError as exc:
+            return failed(f"{exc}, so nothing was changed")
+        if not live.value_complete:
+            return failed("I cannot read the whole field now, so I did not change it")
+        if live.value != field.after:
+            return failed("the field shows other text now, so I did not change it")
+        if not self._uia.set_value(live, field.before):
+            return failed("that field does not let me put text back directly; nothing was changed")
+        now = live
+        for _ in range(12):
+            now = self._uia.live(live)
+            if now.value_complete:
+                break
+            time.sleep(0.05)
+        if not now.value_complete:
+            return uncertain("the previous text was put back but I could not read the whole field")
+        if now.value != field.before:
+            return Outcome("failed", "the field shows other text than the one before", effect=EffectStatus.VERIFIED)
+        return Outcome(
+            "ok",
+            f'put back "{clean(field.before, 120)}" in {live.label()}',
+            effect=EffectStatus.VERIFIED,
+        )
 
     def _rename(self, row: Element, window: Window, name: str, seen: Snapshot, goal: str) -> Outcome:
         """Give a file or folder in File Explorer a new name, the way a person does it: select, F2, type, Enter."""
@@ -2310,7 +2434,7 @@ class Desktop:
         True for windows this task opened and windows the user named. The active window counts only when the user
         names no app at all, as in "put this on the other screen".
         """
-        if window.hwnd in self._opened or self._policy.user_means(window):
+        if window.hwnd in self._opened | self._vouched or self._policy.user_means(window):
             return True
         is_active = seen.active is not None and seen.active.hwnd == window.hwnd
         return is_active and not any(self._policy.user_means(w) for w in seen.windows) and not self._names_an_app()
@@ -2329,15 +2453,128 @@ class Desktop:
             # A fixed address from our own table, so nothing from the request reaches the shell.
             return self._start(lambda: os.startfile(address), "Settings")  # noqa: S606
         app = apps.match(wanted, self._installed)
-        if app is None:
-            return failed(f'no installed app matches "{clean(wanted)}"')
+        if app is not None:
+            return self._open_installed(app)
+        unknown = f'no installed app matches "{clean(wanted)}"'
+        match = self._finder.called(wanted) if self._finder is not None else Match()
+        if match.sure:
+            return self._open_found(match.sure, named=self._policy.user_called(match.sure.name))
+        # The names of the owner's folders and files are for the owner's own plans only.
+        near = "" if self._policy.origin else match.near_names
+        return failed(f"{unknown}; similar names on this computer: {near}" if near else unknown)
+
+    def _open_installed(self, app: apps.App) -> Outcome:
+        """Start an app of the Windows app list."""
         if stop := self._approve(self._policy.open_app(app.name, app.target, admin=_needs_admin(app))):
             return stop
+        self._take_turn()
+        return self._start(lambda: apps.launch(app), app.name)
+
+    def open_place(self, place: Place, *, named: bool) -> Outcome:
+        """Open something that was found on this computer by its name, keeping to the policy and the scope.
+
+        Args:
+            place: One of the things that :class:`openskydive.opening.Finder` knows.
+            named: Whether the owner said its name, unlike a name that only a plan has.
+        """
+        if stop := self._opening_refused(self._program_of(place)):
+            return stop
+        try:
+            with self._foreground_handoff():
+                return self._open_found(place, named=named)
+        except _ForegroundDeclined:
+            return declined("the user did not give the screen; use a background-capable action or finish")
+
+    def show_place(self, place: Place) -> Outcome:
+        """Show where something is: its folder opens with it selected. The thing itself is not opened."""
+        if stop := self._opening_refused("explorer.exe"):
+            return stop
+        path = Path(place.target)
+        if not path.exists():
+            return failed(f"{clean(place.name)} is no longer there")
+        try:
+            with self._foreground_handoff():
+                self._take_turn()
+                return self._start(lambda: shell.show_path(path), path.parent.name or str(path.parent))
+        except _ForegroundDeclined:
+            return declined("the user did not give the screen; use a background-capable action or finish")
+
+    def open_search(self, site: str, url: str, about: str, *, known: bool = False) -> Outcome:
+        """Open the results of ``site`` for ``about`` in the browser and leave them there for the owner.
+
+        Args:
+            site: The name of the site, for a question.
+            url: Its address, made by :mod:`openskydive.lookup` from a fixed table and ``about``.
+            about: What the site gets to see; it must be the owner's own words.
+            known: Whether somebody from the owner's contacts is named, which is asked about first.
+        """
+        verdict = self._policy.search(site, about, known=known)
+        return self._open_results(verdict, "", lambda: apps.open_url(url), "the browser")
+
+    def open_player(self, about: str, *, known: bool = False) -> Outcome:
+        """Show what the Spotify app has for ``about``; ``known`` as in :meth:`open_search`."""
+        verdict = self._policy.search("Spotify", about, known=known)
+        return self._open_results(verdict, "spotify.exe", lambda: apps.open_spotify(about), "Spotify")
+
+    def _open_results(self, verdict: Verdict, program: str, launch: Callable[[], None], name: str) -> Outcome:
+        if stop := self._opening_refused(program) or self._approve(verdict):
+            return stop
+        try:
+            with self._foreground_handoff():
+                self._take_turn()
+                return self._start(launch, name)
+        except _ForegroundDeclined:
+            return declined("the user did not give the screen; use a background-capable action or finish")
+
+    def _open_found(self, place: Place, *, named: bool) -> Outcome:
+        if place.kind == "app":
+            return self._open_installed(apps.App(place.name, place.target))
+        if place.kind == "place":
+            self._take_turn()
+            return self._start(lambda: shell.open_place(place.target), place.name)
+        try:
+            leads = _leads_to(place)
+        except OSError as exc:
+            log.info("a shortcut cannot be read: %s", type(exc).__name__)
+            return failed(f"{clean(place.name)} cannot be read")
+        if leads.gone:
+            missing = clean(PureWindowsPath(leads.target).name)
+            return failed(f'{clean(place.name)} leads to "{missing}", which is no longer there')
+        verdict = self._policy.open_place(
+            place.name,
+            leads.target,
+            runs=leads.runs,
+            named=named,
+            admin=leads.admin,
+            from_web=leads.runs and (shell.is_from_the_web(Path(place.target)) or leads.from_web),
+            elsewhere=shell.is_elsewhere(leads.target),
+            unknown=leads.unknown,
+        )
+        if stop := self._approve(verdict):
+            return stop
+        self._take_turn()
+        return self._start(lambda: shell.open_path(Path(place.target)), place.name)
+
+    def _take_turn(self) -> None:
+        """Wait until the user pauses, or ask for the screen when the work runs in the background."""
         if self._background:
             self._ensure_foreground()
         else:
             self._wait_for_user()
-        return self._start(lambda: apps.launch(app), app.name)
+
+    @staticmethod
+    def _program_of(place: Place) -> str:
+        """Return the file name of the program that opening ``place`` starts, in lower case; empty if it is unknown."""
+        if place.kind in {"folder", "drive", "place"}:
+            return "explorer.exe"
+        try:
+            if place.kind == "file":
+                return files.opener_of(Path(place.target))
+            target = place.target if place.kind == "app" else _leads_to(place).target
+        except OSError:
+            return ""
+        name = PureWindowsPath(target).name.casefold()
+        return name if name.endswith(".exe") else ""
 
     def _do_open_url(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         url = call.args["url"].strip()
@@ -2380,6 +2617,8 @@ class Desktop:
                     None,
                 )
             )
+            if hit is None and time.perf_counter() - wait_start > ALREADY_OPEN_S:
+                hit = next((w for w in listed if _is_window_of(name, w)), None)
             if hit:
                 self.last_react_ms += (time.perf_counter() - wait_start) * 1000
                 self._target = hit.hwnd
@@ -2412,18 +2651,6 @@ class Desktop:
         now = layout.monitor_of(windows.rect_of(hwnd))
         if monitor is not None and now != monitor and not windows.move_to(hwnd, monitor, layout):
             log.info("the new window could not be moved onto %s", scope.name)
-
-    def open_file(self, path: Path, roots: list[Path]) -> Outcome:
-        """Open a user file with its usual program, keeping to the active scope (CR7, CR12)."""
-        if stop := self._opening_refused(files.opener_of(path)):
-            return stop
-        try:
-            with self._foreground_handoff():
-                if self._background:
-                    self._ensure_foreground()
-                return self._start(lambda: files.open_file(path, roots), path.name)
-        except _ForegroundDeclined:
-            return declined("the user did not give the screen; use a background-capable action or finish")
 
     def _opening_refused(self, program: str = "") -> Outcome | None:
         """Refuse opening a page or a program window under a program scope for another program (CR12).
@@ -3627,6 +3854,60 @@ def _crop_or_capture(before: tuple[Rect, Any] | None, sub: Rect) -> Any:
                 (sub.left - region.left, sub.top - region.top, sub.right - region.left, sub.bottom - region.top)
             )
     return screens.capture(sub)
+
+
+@dataclass(frozen=True)
+class _Leads:
+    """What opening something on the desktop or in a folder does."""
+
+    target: str
+    runs: bool
+    admin: bool = False
+    gone: bool = False
+    # Whether what a shortcut leads to was downloaded; the mark is on the program and not on the shortcut.
+    from_web: bool = False
+    # Whether it only may run something, because nobody here knows this kind of file.
+    unknown: bool = False
+
+
+def _leads_to(place: Place) -> _Leads:
+    """Return what opening ``place`` does, without starting anything or looking at another computer.
+
+    Raises:
+        OSError: if it is a shortcut that cannot be read.
+    """
+    path = Path(place.target)
+    ending = path.suffix.casefold()
+    if place.kind != "shortcut":
+        runs = place.kind == "program" or (place.kind == "file" and files.may_run(path))
+        admin = runs and _needs_admin(apps.App(place.name, place.target))
+        return _Leads(place.target, runs, admin=admin, unknown=runs and not files.is_program(path))
+    if ending == ".url":
+        address = shell.read_address(path)
+        return _Leads(address, not address.casefold().startswith(("https://", "http://")))
+    if ending != ".lnk":
+        return _Leads(place.target, True)
+    link = shell.read_link(path)
+    target = PureWindowsPath(link.target)
+    local = target.is_absolute() and not shell.is_elsewhere(link.target)
+    gone = local and not Path(target).exists()
+    # Only what is certainly a folder counts as harmless; a shortcut without a target can lead to a Store app.
+    runs = not (local and Path(target).is_dir())
+    admin = link.admin or _needs_admin(apps.App(place.name, link.target))
+    return _Leads(link.target, runs, admin, gone, from_web=local and shell.is_from_the_web(Path(target)))
+
+
+def _is_window_of(name: str, window: Window) -> bool:
+    """Return whether ``window`` belongs to the program called ``name``, which stands last in most titles.
+
+    File Explorer shows the names of folders, which are often those of programs.
+    """
+    if window.exe.casefold() == "explorer.exe" and "explorer" not in name.casefold():
+        return False
+    # Some programs put invisible characters into their titles, and "Microsoft Edge" is one of them.
+    last = re.split(r" [-\u2013\u2014|] ", re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", window.title))[-1]
+    wanted, shown = words(name), words(last)
+    return bool(wanted) and wanted <= shown and len(shown) <= len(wanted) + 2
 
 
 def _needs_admin(app: apps.App) -> bool:

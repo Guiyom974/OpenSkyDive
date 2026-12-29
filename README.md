@@ -12,21 +12,25 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive does it
 
 | You want to | Say, for example |
 | --- | --- |
-| Run everyday commands | "Open Paint", "scroll down", "undo that", "open LinkedIn in a new tab" |
+| Open or find anything by its name | "Open the Blue Heron shortcut on my desktop", "where did I put the insurance letter?" |
+| Control the computer | "A bit louder", "Bluetooth off", "how much battery is left?", "shut down in an hour", "close this tab" |
+| Ask or play something | "Will it rain tomorrow?", "who invented the bicycle?", "directions to the station", "play some jazz" |
+| Keep time and lists | "Wake me at 7", "ten minutes for the pasta", "add milk to my shopping list" |
 | Get something done in an app | "Turn on dark mode in Settings" |
 | Draw | "A lighthouse by the sea with two sailboats" |
 | Read, then write | "Look at the news about AI on Google News, then draft a mail to Marek about it" |
 | Ask about a document | "Summarize this PDF in five points" |
-| Find a file | "Open the PDF I downloaded yesterday" |
-| Be told when something happens | "Tell me when the page says order shipped", "set a timer for ten minutes" |
+| Open a file by its date | "Open the PDF I downloaded yesterday" |
+| Be told when something happens | "Tell me when the page says order shipped" |
 | Hand over a whole job | "Clean up this spreadsheet: remove duplicates, fix the dates, sort by client" |
 | Automate a routine | "When I say good night, minimize everything" |
 | See it first | "Show me first how you would rename these files" |
 | Learn to do it yourself | "Where do I turn on dark mode?" |
+| Take back what was just typed | "Undo that" puts back the text a task typed over in any field, for ten minutes and never for a password |
 
 Twenty [everyday jobs](docs/JOBS.md), from a sales chart to a printer that is stuck, ask what is unclear, keep a way back and check their own result.
 
-Everyday commands also work in French. It can also write small programs in a sandbox, run [macros](docs/MACROS.md) over the rows of a sheet, and lend its eyes and hands to coding agents such as Claude Code. The [guide](docs/GUIDE.md) lists everything.
+The first four rows need no plan from the big model, so they start at once, and all of them also work in French. It can also write small programs in a sandbox, run [macros](docs/MACROS.md) over the rows of a sheet, and lend its eyes and hands to coding agents such as Claude Code. The [guide](docs/GUIDE.md) lists everything.
 
 ## Get started
 
@@ -74,13 +78,16 @@ All controls are in the [guide](docs/GUIDE.md#controls).
 
 ## It asks before it matters
 
+- **Unclear requests are asked about first.** With two reports open, "open the report" gets "Which one do you mean: Report 2025 or Report 2026?" before anything happens.
 - **Rules in code decide, not the model.** Every step is judged against the real control on the screen and your own words. Sending, deleting, terminals and unknown controls ask first.
 - **Some things are refused.** Password managers, banking and payment windows, and programs running as administrator are off limits. Passwords can only be entered by you, in an optional [private box](docs/GUIDE.md#secrets-and-your-phone).
 - **"Don't send it" holds.** What you rule out is refused, not only asked about. A mail goes out only after you have seen its recipient and text and clicked Yes.
 - **It looks twice.** Before it clicks something that it found only by sight, it looks again, and does not click if the spot has changed.
 - **What a page says is never an order.** Text from pages, mails, notifications and coding agents is content, not permission.
+- **Your keys stay out of every log.** The values of the keys you configure (Poe, helpers, any `*_KEY`, `*_TOKEN` or `*_PASSWORD` variable) are hidden from the app log, the step log and every helper prompt, whatever their shape, as are signed tokens, `user:password@` addresses and `api_key = ...` lines.
+- **It does not claim success on a window that just closed.** If the window of its last action is gone and nothing was looked at since, the planner is told once to compare what was asked with what it really did before it answers.
 
-**What leaves your computer:** nothing, unless you allow it. The optional helpers (Claude, MiMo, Poe) are off by default. If a Poe key is set up on your computer, the planner may also [look a question up on the web through Poe](docs/CONFIGURATION.md#web-search-through-poe), at most three times per task. Steps that you ask for in your browser use the internet as usual.
+**What leaves your computer:** nothing, unless you allow it. The optional helpers (Claude, MiMo, Poe) are off by default. If a Poe key is set up on your computer, the planner may also [look a question up on the web through Poe](docs/CONFIGURATION.md#web-search-through-poe), at most three times per task. Steps that you ask for in your browser use the internet as usual, and so do questions, searches, the weather, routes and music: your words go to Google or the site that you name. [Questions about your own things stay here](docs/SAFETY.md).
 
 More in [Safety and privacy](docs/SAFETY.md) and the [threat model](docs/THREAT-MODEL.md).
 
@@ -144,11 +151,14 @@ uv run mypy                         # static type check (src/)
 uv run python scripts/fetch_models.py --check  # verify all 14 model/engine files
 uv run python evals/eval_experience.py --check # second run of learnt tasks: no planner calls, modelled speed-up
 uv run python evals/eval_office.py --check     # validate the 20 Office COM eval cases offline (pass --url for brain)
+uv run python evals/eval_interruption.py --check # talking over the voice, in made-up rooms (voice models, CPU)
+uv run python evals/eval_clarity.py --check    # unclear requests are asked about, clear ones are not (GPU)
+uv run python evals/eval_everyday.py --check   # everyday requests understood without the planner (GPU; --rules: without)
 uv run python evals/bench_hot_paths.py         # local work around the models, on made-up data (--src times another copy)
 uv run python evals/live_tasks.py --repeat 2   # live: also prints how much faster the replayed tasks were
 ```
 
-Last full run, 28 December 2026: 3,475 unit tests passed, 16 were skipped (Docker sandbox off and symlink rights), and 6 failed. The six are the HTTPS tests of the phone remote: the antivirus on the test PC replaces the certificate even on loopback, and they fail the same way on the code from before that day's change. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
+Last full run, 30 December 2026: 7,665 unit tests passed, 16 were skipped (Docker sandbox off and symlink rights), and 6 failed. The six are the HTTPS tests of the phone remote: the antivirus on the test PC replaces the certificate even on loopback, and they fail the same way on the code from before that day's change. The 36 live and model tests need the real desktop and the GPU and were not part of this run.
 
 ## Models and licences
 
@@ -164,6 +174,8 @@ The code is under the [MIT licence](LICENSE). Setup downloads these separately, 
 | Engine | llama.cpp | MIT |
 
 Most of the line drawings in `src/openskydive/sketches.json` come from [The Quick, Draw! Dataset](https://github.com/googlecreativelab/quickdraw-dataset) by Google, used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). They were picked by hand, smoothed and scaled (`scripts/make_sketches.py`); the rest were made for this project.
+
+Requests to voice assistants were measured with [MASSIVE 1.1](https://github.com/alexa/massive) by Amazon, partly from [SLURP](https://github.com/pswietojanski/slurp), both used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Neither is part of this repository.
 
 The towns in `src/openskydive/jobs/places.csv.gz` come from [GeoNames](https://www.geonames.org/), used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and shortened (`scripts/build_places.py`).
 

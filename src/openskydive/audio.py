@@ -35,7 +35,7 @@ class AudioError(RuntimeError):
     """No usable microphone or loudspeaker; the message can be shown to the user."""
 
 
-class _Device(comtypes.IUnknown):
+class AudioDevice(comtypes.IUnknown):
     """The one method needed of Windows' ``IMMDevice``; the others only keep their places."""
 
     _iid_ = comtypes.GUID("{D666063F-1587-4E43-81F1-B948E807363F}")
@@ -67,7 +67,7 @@ class _Meter(comtypes.IUnknown):
     ]
 
 
-class _Devices(comtypes.IUnknown):
+class AudioDevices(comtypes.IUnknown):
     """The one method needed of Windows' ``IMMDeviceEnumerator``."""
 
     _iid_ = comtypes.GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
@@ -76,7 +76,7 @@ class _Devices(comtypes.IUnknown):
         comtypes.STDMETHOD(
             comtypes.HRESULT,
             "GetDefaultAudioEndpoint",
-            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_Device))],
+            [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(AudioDevice))],
         ),
     ]
 
@@ -88,9 +88,9 @@ def default_devices(role: int = 0) -> tuple[str, str]:
     """
     comtypes.CoInitialize()
     found = []
-    devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices)
+    devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), AudioDevices)
     for flow in (0, 1):  # 0 plays, 1 records
-        device: Any = ctypes.POINTER(_Device)()
+        device: Any = ctypes.POINTER(AudioDevice)()
         name = ctypes.c_wchar_p()
         try:
             devices.GetDefaultAudioEndpoint(flow, role, ctypes.byref(device))
@@ -118,8 +118,8 @@ class MediaProbe:
         if self._meter is not None:
             return self._meter
         comtypes.CoInitialize()
-        devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), _Devices)
-        device: Any = ctypes.POINTER(_Device)()
+        devices: Any = comtypes.CoCreateInstance(comtypes.GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}"), AudioDevices)
+        device: Any = ctypes.POINTER(AudioDevice)()
         devices.GetDefaultAudioEndpoint(0, 0, ctypes.byref(device))
         meter: Any = ctypes.POINTER(comtypes.IUnknown)()
         device.Activate(ctypes.byref(_Meter._iid_), 0x17, None, ctypes.byref(meter))
@@ -447,6 +447,13 @@ def _resample_to_16k(samples: Samples, rate: int) -> Samples:
     return np.interp(x_new, x_old, samples).astype(np.float32)
 
 
+# Sound handed to Windows ahead of time. Its own default of 10 ms leaves a gap whenever the program is busy for a
+# moment; falling silent does not wait for it, because the stream is then thrown away with what it holds.
+AHEAD_S = 0.15
+# How often a loudspeaker that goes away in the middle of a sentence is opened again.
+MAX_REOPEN = 3
+
+
 class Loudspeaker:
     """Plays one piece of sound at a time, can be cut off within 20 ms, and keeps a short echo reference."""
 
@@ -458,7 +465,8 @@ class Loudspeaker:
         self._stream: sd.OutputStream | None = None
         self._stream_rate = 0
         self._stream_device = -1
-        self._max_echo = int(0.6 * RATE)
+        # Enough to take the own voice out of what the microphone heard (see openskydive.interrupt).
+        self._max_echo = int(4.5 * RATE)
         self._echo_buf: Samples = np.zeros(self._max_echo, np.float32)
         self._echo_pos = 0
         self._echo_len = 0
@@ -488,12 +496,35 @@ class Loudspeaker:
             out[first:] = self._echo_buf[: take - first]
             return out
 
+    def played(self, seconds: float) -> Samples:
+        """Return the last ``seconds`` that were sent to the loudspeaker, with silence for the time since then."""
+        with self._lock:
+            pause = self._pause_locked()
+        keep = max(0, int(seconds * RATE) - pause)
+        sound = np.zeros(int(seconds * RATE), np.float32)
+        with self._lock:
+            take = min(keep, self._echo_len)
+            if take:
+                sound[keep - take : keep] = self._echo_buf[np.arange(self._echo_pos - take, self._echo_pos)]
+        return sound
+
+    def _pause_locked(self) -> int:
+        """Return for how many samples nothing was sent although the loudspeaker had played out what it held."""
+        if not self._echo_at:
+            return 0
+        return int(max(0.0, time.perf_counter() - self._echo_at - AHEAD_S - 0.05) * RATE)
+
     def _write_echo(self, chunk: Samples) -> None:
         """Append ``chunk`` into the fixed-size ring buffer without allocating per block (CR54)."""
         n = len(chunk)
         if n == 0:
             return
         max_echo = self._max_echo
+        if self._echo_len and (pause := min(self._pause_locked(), max_echo)):
+            # The microphone went on hearing while nothing was sent, so the silence belongs in between.
+            self._echo_buf[np.arange(self._echo_pos, self._echo_pos + pause) % max_echo] = 0.0
+            self._echo_pos = (self._echo_pos + pause) % max_echo
+            self._echo_len = min(max_echo, self._echo_len + pause)
         if n >= max_echo:
             self._echo_buf[:] = chunk[-max_echo:]
             self._echo_pos = 0
@@ -533,6 +564,7 @@ class Loudspeaker:
                     samplerate=rate,
                     channels=1,
                     dtype="float32",
+                    latency=AHEAD_S,
                     extra_settings=sd.WasapiSettings(auto_convert=True),
                 )
                 if hasattr(stream, "start"):
@@ -565,10 +597,42 @@ class Loudspeaker:
             except Exception as exc:  # noqa: BLE001 - best-effort audio teardown
                 log.debug("audio output stream close ignored: %s", exc)
 
-    def end_turn(self) -> None:
-        """Close the persistent output stream once a spoken turn completes (CR54)."""
+    def end_turn(self, wanted: Callable[[], bool] = lambda: True) -> None:
+        """Let the last words sound, then close the output stream of a finished turn (CR54).
+
+        Closing a PortAudio stream throws away what has not sounded yet, which was the end of every answer. So
+        silence is sent behind the last word until that word is out; the stream then holds nothing that matters.
+
+        Args:
+            wanted: Asked every 20 ms; once it says no, the rest is dropped at once.
+        """
         with self._stream_lock:
-            self._close_stream_locked()
+            stream, rate = self._stream, self._stream_rate
+        if stream is None:
+            return
+        step = max(1, rate // 50)
+        silence = np.zeros((step, 1), np.float32)
+        try:
+            for _ in range(round((AHEAD_S + 0.1) * rate / step)):
+                if not wanted():
+                    self.close()
+                    return
+                with self._stream_lock:
+                    replaced = self._stream is not stream
+                    if replaced:
+                        return
+                    stream.write(silence)
+                with self._lock:
+                    self._write_echo(np.zeros(RATE // 50, np.float32))
+            with self._stream_lock:
+                replaced = self._stream is not stream
+                if not replaced and hasattr(stream, "stop"):
+                    stream.stop()  # waits for what is still to sound, unlike close()
+        except sd.PortAudioError as exc:
+            log.debug("the end of the speech may be missing: %s", exc)
+        with self._stream_lock:
+            if self._stream is stream:
+                self._close_stream_locked()
 
     def close(self) -> None:
         """Immediately abort and close any active output stream."""
@@ -577,6 +641,9 @@ class Loudspeaker:
 
     def play(self, samples: Samples, rate: int, wanted: Callable[[], bool] = lambda: True) -> bool:
         """Play ``samples`` and wait until they are over.
+
+        Opening the microphone of a headset, or plugging one in, can take the loudspeaker away in the middle of a
+        sentence; it is then opened again and the sentence goes on where it was.
 
         Args:
             samples: Mono sound.
@@ -587,15 +654,16 @@ class Loudspeaker:
             Whether everything was played.
 
         Raises:
-            AudioError: if there is no loudspeaker.
+            AudioError: if there is no loudspeaker, or it keeps going away.
         """
         echo_full = _resample_to_16k(samples, rate)
         self._playing = True
         try:
-            stream = self._ensure_stream(rate)
             # 20 ms blocks so barge-in and hush() stop playback well within 150 ms.
             step = max(1, rate // 50)
-            for start in range(0, len(samples), step):
+            start = reopened = 0
+            stream = self._ensure_stream(rate)
+            while start < len(samples):
                 if not wanted():
                     self.close()
                     return False
@@ -605,11 +673,28 @@ class Loudspeaker:
                 e_chunk = echo_full[e_start:e_end]
                 with self._lock:
                     self._write_echo(e_chunk)
-                with self._stream_lock:
-                    active = self._stream
-                    if active is None or active is not stream:
-                        return False
-                    active.write(chunk.reshape(-1, 1))
+                try:
+                    with self._stream_lock:
+                        lost = self._stream is not stream
+                        if not lost:
+                            stream.write(chunk.reshape(-1, 1))
+                except sd.PortAudioError:
+                    if reopened >= MAX_REOPEN:
+                        raise
+                    self.close()
+                    lost = True
+                if not lost:
+                    start += step
+                    continue
+                if reopened >= MAX_REOPEN:
+                    raise AudioError("the loudspeaker keeps going away")
+                reopened += 1
+                if not wanted():
+                    return False
+                log.info("the loudspeaker went away while speaking; opening it again")
+                stream = self._ensure_stream(rate)
+                # What the lost stream still held was not heard.
+                start = max(0, start - round(AHEAD_S * rate / step) * step)
         except sd.PortAudioError as exc:
             self.close()
             raise AudioError("I cannot use the loudspeaker") from exc

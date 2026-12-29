@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import base64
 import logging
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import httpx
@@ -30,6 +31,8 @@ class Choice:
     option: str
     probability: float
     margin: float
+    # How likely every option is, for whoever has to add some of them up; empty if the model names only the best.
+    all: Mapping[str, float] = field(default_factory=dict)
 
 
 def jpeg_url(jpeg: bytes) -> str:
@@ -71,7 +74,7 @@ class Decider:
         except (KeyError, TypeError, ValueError) as exc:
             raise DeciderError("the decision model sent malformed probabilities") from exc
         (best, option), (second, _) = ranked[0], ranked[1]
-        return Choice(option, best, best - second)
+        return Choice(option, best, best - second, {name: likely for likely, name in ranked})
 
     def probability(self, state: Any, instructions: str, yes: str, no: str, images: tuple[bytes, ...] = ()) -> float:
         """Return how likely it is that ``yes`` describes the state better than ``no``.

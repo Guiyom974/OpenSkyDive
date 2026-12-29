@@ -17,6 +17,7 @@ shcore = ctypes.WinDLL("shcore")
 shell32 = ctypes.WinDLL("shell32")
 shlwapi = ctypes.WinDLL("shlwapi")
 ole32 = ctypes.WinDLL("ole32")
+ntdll = ctypes.WinDLL("ntdll")
 
 ULONG_PTR = ctypes.c_size_t
 LRESULT = ctypes.c_ssize_t
@@ -185,6 +186,16 @@ _declare(user32.GetGUIThreadInfo, wt.BOOL, wt.DWORD, ctypes.POINTER(GUITHREADINF
 _declare(user32.SetFocus, wt.HWND, wt.HWND)
 _declare(kernel32.OpenProcess, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
 _declare(kernel32.CloseHandle, wt.BOOL, wt.HANDLE)
+_declare(
+    kernel32.GetPrivateProfileStringW,
+    wt.DWORD,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    wt.LPCWSTR,
+    wt.LPWSTR,
+    wt.DWORD,
+    wt.LPCWSTR,
+)
 _declare(kernel32.GetModuleHandleW, wt.HMODULE, wt.LPCWSTR)
 _declare(kernel32.GetCurrentThreadId, wt.DWORD)
 _declare(kernel32.GetStdHandle, wt.HANDLE, wt.DWORD)
@@ -201,6 +212,31 @@ _declare(kernel32.SizeofResource, wt.DWORD, wt.HMODULE, wt.HANDLE)
 _declare(kernel32.LoadResource, wt.HANDLE, wt.HMODULE, wt.HANDLE)
 _declare(kernel32.LockResource, ctypes.c_void_p, wt.HANDLE)
 _declare(kernel32.GetDriveTypeW, wt.UINT, wt.LPCWSTR)
+_declare(kernel32.GetLogicalDrives, wt.DWORD)
+_declare(kernel32.SetThreadErrorMode, wt.BOOL, wt.DWORD, wt.LPDWORD)
+_declare(
+    kernel32.GetVolumeInformationW, wt.BOOL, wt.LPCWSTR, wt.LPWSTR, wt.DWORD, *[wt.LPDWORD] * 3, wt.LPWSTR, wt.DWORD
+)
+_declare(ntdll.NtQuerySystemInformation, wt.LONG, ctypes.c_int, ctypes.c_void_p, wt.ULONG, ctypes.POINTER(wt.ULONG))
+_declare(kernel32.GetSystemPowerStatus, wt.BOOL, ctypes.c_void_p)
+_declare(kernel32.SetThreadExecutionState, wt.DWORD, wt.DWORD)
+_declare(kernel32.GetCurrentProcess, wt.HANDLE)
+_declare(kernel32.GlobalLock, ctypes.c_void_p, wt.HGLOBAL)
+_declare(kernel32.GlobalUnlock, wt.BOOL, wt.HGLOBAL)
+_declare(user32.OpenClipboard, wt.BOOL, wt.HWND)
+_declare(user32.CloseClipboard, wt.BOOL)
+_declare(user32.EmptyClipboard, wt.BOOL)
+_declare(user32.GetClipboardData, wt.HANDLE, wt.UINT)
+_declare(user32.LockWorkStation, wt.BOOL)
+_declare(user32.ExitWindowsEx, wt.BOOL, wt.UINT, wt.DWORD)
+_declare(advapi32.LookupPrivilegeValueW, wt.BOOL, wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p)
+_declare(
+    advapi32.AdjustTokenPrivileges, wt.BOOL, wt.HANDLE, wt.BOOL, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.LPDWORD
+)
+_declare(advapi32.InitiateSystemShutdownExW, wt.BOOL, wt.LPWSTR, wt.LPWSTR, wt.DWORD, wt.BOOL, wt.BOOL, wt.DWORD)
+_declare(advapi32.AbortSystemShutdownW, wt.BOOL, wt.LPWSTR)
+_declare(shell32.SHQueryRecycleBinW, ctypes.c_long, wt.LPCWSTR, ctypes.c_void_p)
+_declare(shell32.SHEmptyRecycleBinW, ctypes.c_long, wt.HWND, wt.LPCWSTR, wt.DWORD)
 _declare(user32.OpenInputDesktop, wt.HANDLE, wt.DWORD, wt.BOOL, wt.DWORD)
 _declare(user32.CloseDesktop, wt.BOOL, wt.HANDLE)
 _declare(user32.GetUserObjectInformationW, wt.BOOL, wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD, wt.LPDWORD)

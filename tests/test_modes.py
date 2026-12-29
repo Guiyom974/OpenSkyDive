@@ -15,6 +15,7 @@ import os
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1675,6 +1676,7 @@ def test_open_file_keeps_to_the_scope(tmp_path: Path, monkeypatch: pytest.Monkey
     session.waiver = Waiver()
     session.recent = Recent()
     session._folders = lambda: [docs]  # type: ignore[method-assign]
+    session._finished = deque()
     session.file_index = files.FileIndex(lambda: [docs])
     session.set_scope(EXCEL_ONLY)
 

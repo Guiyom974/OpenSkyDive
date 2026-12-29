@@ -198,7 +198,7 @@ class Config(BaseModel):
     # Web steps of macros through a browser in a profile of OpenSkyDive's own (CR9, CR16), after asking once per start.
     browser_bridge: Literal["off", "own-profile"] = "off"
     bridge_browser: BridgeBrowser = "auto"
-    # Live partial transcripts while speaking, echo-gated barge-in, and optional hands-free wake listening (CR13).
+    # Live partial transcripts while speaking, talking over the voice, and optional hands-free wake listening (CR13).
     live_words: LiveWordsMode = "auto"
     barge_in: bool = True
     hands_free: bool = False
