@@ -343,8 +343,9 @@ def run(
     outcome: Outcome | None = None
     try:
         sys.settrace(_trace_for(budget))
-        # The tree passed code_rules.check and runs with __builtins__ empty and only our Computer object (CR62).
-        exec(code_object, _namespace(computer))  # noqa: S102  # nosec B102 - checked AST, empty builtins, CR62
+        # The tree passed code_rules.check (syntax allow-list, no imports, no system names) and runs with
+        # __builtins__ empty and only our Computer object in scope; every action goes through Desktop.perform (CR62).
+        exec(code_object, _namespace(computer))  # noqa: S102  # nosec B102  # nosemgrep: python.lang.security.audit.exec-detected.exec-detected
     except CodeStop as stop:
         outcome = _stopped_outcome(stop, computer)
     except Exception as exc:  # the script's own mistake (NameError, ZeroDivisionError, ...) stops it
