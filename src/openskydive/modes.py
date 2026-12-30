@@ -238,6 +238,8 @@ def instruction(call: Call, seen: Snapshot) -> str:
         "press": lambda: f"Press {_keys(args['keys'])}",
         "hold": lambda: f"Hold {_keys(args['keys'])} for {clean(args['seconds'], 10)} s",
         "repeat": lambda: f"Repeat {args['action']} {clean(args['target'], 40)} until {args['until']}",
+        "run_code": lambda: f"Run code: {clean(args.get('title') or 'script', 60)}",
+        "watch_and_click": lambda: f"Watch and click {clean(args['what'], 50)}",
         "scroll": lambda: f"Scroll {args['direction']}",
         "click_by_sight": lambda: f"Click {clean(args['what'], 60)}",
         "open_app": lambda: f"Open {clean(args['name'], 50)}",

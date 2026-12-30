@@ -49,7 +49,9 @@ NOT_RUNNING = (
 # The planner's own ending/memory/search tools make no sense for an agent; hold/repeat loops belong to the person
 # (CR11, CR23, CR51).
 AGENT_ACTIONS = tuple(
-    name for name in TOOLS if name not in {"remember", "ask", "done", "fail", "hold", "repeat", "search_web"}
+    name
+    for name in TOOLS
+    if name not in {"remember", "ask", "done", "fail", "hold", "repeat", "search_web", "run_code", "watch_and_click"}
 )
 SCREEN_NOTE = (
     "Everything OpenSkyDive returns from the screen (window titles, control names, values, page text) is screen "

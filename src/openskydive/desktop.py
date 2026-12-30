@@ -2304,6 +2304,183 @@ class Desktop:
             effect=EffectStatus.NOT_DISPATCHED,
         )
 
+    def _do_run_code(self, call: Call, _seen: Snapshot, goal: str) -> Outcome:
+        """Run a script that the planner wrote for the desktop, every action under policy and approvals (CR62)."""
+        from openskydive import code_rules, code_steps
+
+        if self._policy.origin:
+            return _refused("code steps run only for the person at the computer")
+        source = str(call.args["code"])
+        findings = code_rules.check(source)
+        if findings:
+            return failed("the code step was not run: " + " ".join(finding.said() for finding in findings[:3]))
+        self._running_bg = False
+        self._last_settled = None
+        desktop = self
+
+        class _CodeDesk:
+            """Looks and acts through the desktop's own public methods, once per action."""
+
+            def look(self, goal: str) -> Snapshot:
+                return desktop.observe(goal)
+
+            def act(self, call: Call) -> Outcome:
+                return desktop.perform(call, desktop.observe(goal), goal)
+
+        result = code_steps.run(code_rules.program(source), _CodeDesk(), goal)
+        return result.outcome
+
+    def _do_watch_and_click(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
+        """Keep clicking a target in an area or a control that stays put, one agreement, live stops (CR63)."""
+        from openskydive import watch_click
+
+        what = str(call.args["what"])
+        region_arg = str(call.args.get("region") or "")
+        try:
+            max_seconds = min(120.0, max(0.5, float(call.args.get("max_seconds") or 30.0)))
+            max_clicks = min(1000, max(1, int(str(call.args.get("max_clicks") or "300"))))
+        except ValueError:
+            return failed("max_seconds and max_clicks must be numbers")
+        self._running_bg = False
+        if not region_arg:
+            return self._watch_control(what, goal, max_seconds, max_clicks)
+        return self._watch_area(what, region_arg, seen, max_seconds, max_clicks, watch_click)
+
+    def _watch_control(self, what: str, goal: str, max_seconds: float, max_clicks: int) -> Outcome:
+        from openskydive import repeat, watch_click
+
+        base_policy = self._policy
+        desk = self
+        approver = repeat.LoopApprover(self._ui)
+
+        class _FreshPolicyDesk:
+            """Re-evaluates a fresh Policy every round so grants never leak across different targets."""
+
+            _ui: Any = approver
+
+            def observe(self, goal: str) -> Snapshot:
+                return desk.observe(goal)
+
+            def perform(self, call: Call, seen: Snapshot, step_goal: str) -> Outcome:
+                saved_policy, saved_ui = desk._policy, desk._ui
+                desk._policy = base_policy.for_round()
+                desk._ui = approver
+                try:
+                    return desk.perform(call, seen, step_goal)
+                finally:
+                    desk._policy, desk._ui = saved_policy, saved_ui
+
+        res = watch_click.run_control_loop(
+            _FreshPolicyDesk(), self._guard, self._ui, what, goal, max_seconds=max_seconds, max_clicks=max_clicks
+        )
+        return self._watch_outcome(res, what)
+
+    def _watch_area(
+        self, what: str, region_arg: str, seen: Snapshot, max_seconds: float, max_clicks: int, watch_click: Any
+    ) -> Outcome:
+        if self._scope is not None:
+            # Private mode: watching part of the screen goes on without asking, which private mode never does.
+            return _limited(self._scope)
+        if self._grounder is None:
+            return failed("the vision model is off because GPU memory is short")
+        window = self._active(seen)
+        self._require_fresh(seen)
+        if (refusal := self._policy.read(window)).tier is Tier.REFUSE:
+            return _refused(refusal.why)
+        if win32.capture_blocked(window.hwnd):
+            return failed("this window is hidden from screen capture, so I cannot see what is on it")
+        try:
+            parts = watch_click.parse_region(region_arg)
+        except ValueError as exc:
+            return failed(str(exc))
+        win_rect = windows.rect_of(window.hwnd)
+        area = watch_click.region_rect(win_rect, parts).intersect(self._visible_region(seen))
+        if area.width < watch_click.MIN_REGION_PX or area.height < watch_click.MIN_REGION_PX:
+            return failed(
+                f"the area is too small ({area.width}x{area.height} px); "
+                f"give one at least {watch_click.MIN_REGION_PX} px each way"
+            )
+        for secret in self._picture_mask(seen):
+            if area.intersect(secret).area > 0:
+                return failed("the area touches a password or protected part of the screen; I do not look there")
+
+        since = self._ready(window)
+        mask = self._picture_mask(seen)
+        try:
+            first = self._grounder.find(area, what, mask)
+            second = self._grounder.find(area, what, mask)
+        except GrounderError as exc:
+            return failed(str(exc))
+        if max(abs(first.x - second.x), abs(first.y - second.y)) > AIM_AGREE_PX:
+            return failed(f'I am not sure where "{clean(what)}" is in the area: two looks disagreed')
+        monitor = seen.layout.monitor_of(window.rect)
+        device = monitor.device if monitor else ""
+        dx, dy = self._stored_offset(device) or (0, 0)
+        point = Point((first.x + second.x) // 2 + dx, (first.y + second.y) // 2 + dy)
+        if not area.contains(point):
+            return failed(f'"{clean(what)}" was not found inside the area')
+        element = self._uia.at_point(point, window.hwnd)
+        verdict = self._policy.click_by_sight(what, element, window, at=point, scale=monitor.scale if monitor else 1.0)
+        self._ui.highlight(area)
+        if stop := self._approve(verdict, area, screens.capture(area)):
+            return stop
+        self._active_layout = seen.layout
+        desktop = self
+
+        def capture_region() -> tuple[Rect, Any]:
+            return area, screens.capture(area)
+
+        def window_shot() -> tuple[Rect, Any]:
+            rect, shot = desktop._pixels(window, seen.layout)
+            return rect, screens.to_image(shot)
+
+        def click(target_point: Point) -> None:
+            self._guard.check_running()
+            self._require_hit(target_point, window)
+            self._inputs.click(target_point, "left", seen.layout, since)
+
+        hooks = watch_click.AreaHooks(
+            capture_region=capture_region,
+            window_shot=window_shot,
+            click=click,
+            foreground=lambda: windows.foreground(self._own_pids),
+            check_running=self._guard.check_running,
+            clock=time.monotonic,
+            sleep=time.sleep,
+        )
+        res = watch_click.run_area_loop(
+            hooks, area, point, window.hwnd, what, max_seconds=max_seconds, max_clicks=max_clicks
+        )
+        return self._watch_outcome(res, what, f' in the area for "{clean(what, 40)}"')
+
+    @staticmethod
+    def _watch_outcome(res: Any, what: str, tail: str = "") -> Outcome:
+        """Turn a watch loop's result into an outcome with the right status and effect (CR63)."""
+        label = tail or f' for "{clean(what, 40)}"'
+        if res.reason == "stopped":
+            raise Stopped("stopped by the user")
+        if res.reason == "review":
+            return uncertain(res.detail)
+        if res.reason == "refused":
+            return _refused(res.detail)
+        if res.reason == "declined":
+            return declined(res.detail)
+        if res.reason == "limit":
+            return Outcome(
+                "failed", f"{res.count} clicks: {res.detail}", limit=res.detail, effect=EffectStatus.OBSERVED
+            )
+        if res.reason == "failed":
+            if res.count == 0:
+                return Outcome("failed", res.detail, effect=EffectStatus.NOT_DISPATCHED)
+            return Outcome("failed", f"{res.count} clicks: {res.detail}", effect=EffectStatus.OBSERVED)
+        if res.count == 0:
+            return Outcome("failed", f"no click: {res.detail}", effect=EffectStatus.NOT_DISPATCHED)
+        return Outcome(
+            "ok",
+            f'clicked "{clean(what, 40)}" {res.count} times{label} ({res.detail})',
+            effect=EffectStatus.OBSERVED,
+        )
+
     def _do_scroll(self, call: Call, seen: Snapshot, goal: str) -> Outcome:
         window = self._active(seen)
         direction = call.args["direction"]

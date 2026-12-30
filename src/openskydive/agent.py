@@ -199,6 +199,9 @@ _QUOTED = frozenset({"text", "what", "question", "name", "url", "shapes", "start
 
 def describe_call(call: Call, seen: Snapshot) -> str:
     """Name an action by what it touched; numbers mean nothing on the next screen."""
+    if call.tool == "run_code":
+        # The whole script never goes into the history; its title says what it was meant to do (CR62).
+        return f'run_code "{clean(call.args.get("title") or "script", 60)}"'
     parts: list[str] = []
     for name, value in call.args.items():
         if name == "element" and (element := seen.element(value)):
@@ -269,6 +272,8 @@ def progress(call: Call, seen: Snapshot) -> str:
         ),
         "release": lambda: "Releasing the held keys",
         "repeat": lambda: f"Repeating {args['action']} {clean(args['target'], 40)}",
+        "run_code": lambda: f"Running code: {clean(args.get('title') or 'script', 60)}",
+        "watch_and_click": lambda: f"Watching and clicking {clean(args['what'], 50)}",
         "scroll": lambda: f"Scrolling {args['direction']}",
         "click_by_sight": lambda: f"Looking for {clean(args['what'], 50)}",
         "sketch": lambda: f"Drawing {clean(args['what'], 60)}",
@@ -1380,7 +1385,13 @@ class Agent:
         constraints = getattr(self._hands, "constraints", None)
         if isinstance(constraints, limits.Constraints) and (rules := constraints.prompt()):
             note = "\n".join(part for part in (note, "Owner restrictions:", rules) if part)
-        excluded = frozenset({"hold", "release", "repeat"}) if self._hidden is not None else frozenset()
+        # Code steps and watch loops belong to the person at the computer: never to an agent's hidden task, nor to a
+        # preview or guide where only single controls are shown (CR62, CR63).
+        excluded = (
+            frozenset({"hold", "release", "repeat", "run_code", "watch_and_click"})
+            if self._hidden is not None or self._mode != "act"
+            else frozenset()
+        )
         return Situation(
             goal,
             history[-HISTORY:],

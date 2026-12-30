@@ -27,6 +27,7 @@ Speak or type what you want done on your Windows laptop, and OpenSkyDive does it
 | See it first | "Show me first how you would rename these files" |
 | Learn to do it yourself | "Where do I turn on dark mode?" |
 | Take back what was just typed | "Undo that" puts back the text a task typed over in any field, for ten minutes and never for a password |
+| Do the same thing again and again | "Fill every row of this form", "tick each unchecked box", "keep clicking the lit square in the game for 30 seconds" |
 
 Twenty [everyday jobs](docs/JOBS.md), from a sales chart to a printer that is stuck, ask what is unclear, keep a way back and check their own result.
 
@@ -86,6 +87,8 @@ All controls are in the [guide](docs/GUIDE.md#controls).
 - **What a page says is never an order.** Text from pages, mails, notifications and coding agents is content, not permission.
 - **Your keys stay out of every log.** The values of the keys you configure (Poe, helpers, any `*_KEY`, `*_TOKEN` or `*_PASSWORD` variable) are hidden from the app log, the step log and every helper prompt, whatever their shape, as are signed tokens, `user:password@` addresses and `api_key = ...` lines.
 - **It does not claim success on a window that just closed.** If the window of its last action is gone and nothing was looked at since, the planner is told once to compare what was asked with what it really did before it answers.
+- **A script only acts through the checked door.** When a step needs a loop or a condition, the planner writes a short Python script that calls a `computer` object (`click`, `write`, `press`, ...). The text is read first: no imports, no files, no `exec`, no private or system attributes, plain Python only; it runs with no builtins, at most 40 actions, 60 s and 20,000 lines, and every click or write in it goes through the same rules, questions and safety guard as a single step. A refusal stops the script at once. Only you at the computer can trigger one: not the phone, not a coding agent, not Preview or Guide.
+- **A watch loop clicks only where it was agreed.** `watch_and_click` inside an area asks once with the area highlighted, finds its target again by colour and size alone (never by the model), clicks only inside the area, and stops when the window around changes like a dialog, something covers the area, another window comes to the front, you touch the mouse or keyboard, the target disappears, or the time and click limits (30 s, 300 clicks by default) are reached. Private mode refuses it.
 
 **What leaves your computer:** nothing, unless you allow it. The optional helpers (Claude, MiMo, Poe) are off by default. If a Poe key is set up on your computer, the planner may also [look a question up on the web through Poe](docs/CONFIGURATION.md#web-search-through-poe), at most three times per task. Steps that you ask for in your browser use the internet as usual, and so do questions, searches, the weather, routes and music: your words go to Google or the site that you name. [Questions about your own things stay here](docs/SAFETY.md).
 
