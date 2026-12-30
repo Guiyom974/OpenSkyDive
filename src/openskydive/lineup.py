@@ -262,6 +262,55 @@ def port_of(url: str) -> int:
     return int(match.group(1))
 
 
+# Residency states of a Magnitude model that mean it already holds (or is taking) GPU memory (CR65). Any other state
+# ("stopped", "failed", ...) means the model still has to load and must fit beside what the app starts.
+HOLDING_RESIDENCY = frozenset({"ready", "loading"})
+
+
+def model_residency(exe: Path, model_id: str) -> str:
+    """Return Magnitude's residency state for ``model_id`` in lower case ("ready", "loading", "stopped"), or "".
+
+    Magnitude lists a model in ``/v1/models`` whether or not it is loaded, so this is what tells a brain that holds GPU
+    memory from one that still has to load (and may not fit beside Holo).
+    """
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed program and arguments, no shell
+            [str(exe), "models", "list", "--json"],
+            capture_output=True,
+            timeout=20,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        data = json.loads(result.stdout.decode("utf-8", "replace")) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    models = data.get("models") if isinstance(data, dict) else None
+    for model in models if isinstance(models, list) else ():
+        if not isinstance(model, dict) or model.get("modelId") != model_id:
+            continue
+        acquisition = model.get("acquisitionState")
+        residency = acquisition.get("residencyState") if isinstance(acquisition, dict) else None
+        tag = residency.get("_tag") if isinstance(residency, dict) else None
+        return str(tag).lower() if tag else ""
+    return ""
+
+
+def brain_holds_memory(model_id: str) -> bool | None:
+    """Return whether the answering Magnitude model holds GPU memory, or ``None`` when it cannot be told (CR65).
+
+    True when the model is "ready" or "loading" (it is already in GPU memory: use it as it is); False when it is
+    stopped or failed (it still has to load and must fit beside what the app starts); None when the Magnitude CLI or the
+    model is not found (the old rule stands: used as it is).
+    """
+    exe = find_magnitude()
+    if exe is None:
+        return None
+    state = model_residency(exe, model_id)
+    if not state:
+        return None
+    return state in HOLDING_RESIDENCY
+
+
 class BrainProcess:
     """A Magnitude server that the app starts (``brain_start = "auto"``) and stops again; never one it did not start."""
 
@@ -366,6 +415,27 @@ class BrainProcess:
         )
         if result.returncode != 0:
             log.warning("magnitude models context failed (%s); the context is unchanged", result.returncode)
+
+    def preload(self, model_id: str) -> None:
+        """Ask Magnitude to load ``model_id`` now, so the first job does not wait for a cold load (best effort, CR65).
+
+        Only called when the line-up includes the brain: the app has checked that the model fits beside Holo. The
+        command returns at once ("Load requested"); the load itself takes one to two minutes for a 32.9 GB model.
+        """
+        if not model_id:
+            return
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed program and arguments, no shell
+                [str(self._exe), "models", "load", model_id],
+                capture_output=True,
+                timeout=30,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode != 0:
+                log.warning("magnitude models load failed (%s); the model loads on first use", result.returncode)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("magnitude models load failed (%s); the model loads on first use", exc)
 
     def stop(self, timeout: float = 10.0) -> None:
         """Stop only the server this object started, and the processes under it."""

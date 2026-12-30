@@ -113,8 +113,12 @@ class Server:
         with self._lock:
             self._failures = 0
 
-    def failed(self) -> None:
-        """Note a failure; after :data:`FAILURES_TO_DOWN` in a row the server counts as down for a while."""
+    def failed(self, detail: str = "") -> None:
+        """Note a failure; after :data:`FAILURES_TO_DOWN` in a row the server counts as down for a while.
+
+        ``detail`` says what went wrong when it is known (the error text). A Magnitude memory shortage is named as
+        such so that the owner knows what to free, instead of being told the model does not answer (CR65).
+        """
         with self._lock:
             self._failures += 1
             if self._failures < FAILURES_TO_DOWN:
@@ -124,7 +128,11 @@ class Server:
             self._told = True
         log.warning("%s counts as down", self.name)
         if tell and self._on_down:
-            self._on_down(f"{self.name} does not answer, so the small model writes for now.")
+            said = detail.casefold()
+            if "memory" in said or "vram" in said:
+                self._on_down(f"{self.name} has no room in GPU memory right now, so the small model writes for now.")
+            else:
+                self._on_down(f"{self.name} does not answer, so the small model writes for now.")
 
 
 class Route:
@@ -173,10 +181,10 @@ class Route:
                 text = chat(
                     self.server.client, self.server.shaped({**body, "id_slot": self.slot, **self.server.extra}), check
                 )
-            except ChatError:
+            except ChatError as exc:
                 if self.fallback is None:
                     raise
-                self.server.failed()
+                self.server.failed(str(exc))
             else:
                 if accept is None or accept(text) or self.fallback is None:
                     self.server.worked()
@@ -269,6 +277,20 @@ def chat(
                     }
                 )
             return "".join(parts)
+    except httpx.HTTPStatusError as exc:
+        # Keep the status and the server's own message: Magnitude names a memory shortage in a 409 JSON body (CR65).
+        detail = ""
+        try:
+            exc.response.read()
+            payload = exc.response.json()
+            error = payload.get("error") if isinstance(payload, dict) else None
+            message = payload.get("message") if isinstance(payload, dict) else None
+            if not message and isinstance(error, dict):
+                message = error.get("message")
+            detail = str(message or "")
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            detail = ""
+        raise ChatError(f"HTTP {exc.response.status_code} {detail}".strip()[:240]) from exc
     except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError) as exc:
         raise ChatError(type(exc).__name__) from exc
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -268,10 +269,13 @@ def test_the_app_pins_the_context_only_for_a_brain_it_started(monkeypatch: pytes
     from openskydive.session import Session
 
     fitted: list[str] = []
+    preloaded: list[str] = []
 
     class FakeBrainProcess:
+        owned = True
+
         def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            self.owned = True
+            pass
 
         def problem(self) -> str:
             return ""
@@ -281,6 +285,9 @@ def test_the_app_pins_the_context_only_for_a_brain_it_started(monkeypatch: pytes
 
         def fit_context(self, model_id: str) -> None:
             fitted.append(model_id)
+
+        def preload(self, model_id: str) -> None:
+            preloaded.append(model_id)
 
         def stop(self, timeout: float = 10.0) -> None:
             return None
@@ -294,7 +301,70 @@ def test_the_app_pins_the_context_only_for_a_brain_it_started(monkeypatch: pytes
     session._brain_client = lambda: SimpleNamespace()  # type: ignore[method-assign]
     session.engine = SimpleNamespace(adopt=lambda _process: None)  # type: ignore[assignment]
     session._start_brain(2700)
-    assert fitted == ["hf:model"]
+    assert fitted == ["hf:model"] and preloaded == ["hf:model"]
+
+
+def test_an_answering_brain_planned_in_is_preloaded_but_not_repinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Magnitude service that was already running is used as it is, but its model is asked to load now (CR65)."""
+    from openskydive import session as module
+    from openskydive.session import Session
+
+    fitted: list[str] = []
+    preloaded: list[str] = []
+
+    class FakeBrainProcess:
+        owned = False
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def problem(self) -> str:
+            return ""
+
+        def start(self, _reserve: int, wait_s: float = 120.0, ready: Any = None) -> bool:
+            return True
+
+        def fit_context(self, model_id: str) -> None:
+            fitted.append(model_id)
+
+        def preload(self, model_id: str) -> None:
+            preloaded.append(model_id)
+
+        def stop(self, timeout: float = 10.0) -> None:
+            return None
+
+    monkeypatch.setattr(module, "find_magnitude", lambda: Path("magnitude.exe"))
+    monkeypatch.setattr(module, "BrainProcess", FakeBrainProcess)
+    monkeypatch.setattr(module, "probe", lambda _client: "hf:model")
+    session = Session.__new__(Session)
+    session.config = Config(brain="magnitude", brain_start="auto")
+    session._status = lambda _text: None
+    session._brain_client = lambda: SimpleNamespace()  # type: ignore[method-assign]
+    session.engine = SimpleNamespace(adopt=lambda _process: None)  # type: ignore[assignment]
+    session._start_brain(2700)
+    assert fitted == [] and preloaded == ["hf:model"]
+
+
+def test_preload_asks_magnitude_to_load_the_model_now(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(command: Any, **_kwargs: Any) -> Any:
+        calls.append(list(command))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", fake_run)
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    process = BrainProcess(exe, 10100, tmp_path / "brain.log")
+    process.preload("")
+    assert calls == []
+    process.preload("hf:model")
+    assert calls == [[str(exe), "models", "load", "hf:model"]]
+    monkeypatch.setattr(
+        "openskydive.lineup.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=b"", stderr=b"no"),
+    )
+    process.preload("hf:model")  # logs a warning, raises nothing
 
 
 def test_stop_ends_only_the_process_that_was_started(tmp_path: Path) -> None:
@@ -329,6 +399,7 @@ def test_doctor_does_not_plan_a_start_for_a_brain_that_already_answers(monkeypat
     monkeypatch.setattr(doctor, "free_vram_mib", lambda: 5_500)
     monkeypatch.setattr(doctor, "memory_mib", lambda: (13_000, 17_000))
     monkeypatch.setattr(doctor, "probe", lambda client: "swift")
+    monkeypatch.setattr(doctor, "brain_holds_memory", lambda _model: True)
     findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
     assert findings[1].level == "ok"
     assert "already answers" in findings[1].text and "stays off" not in findings[1].text
@@ -341,6 +412,7 @@ def test_a_brain_that_already_runs_is_used_and_never_started_again(monkeypatch: 
     from openskydive.session import Session
 
     monkeypatch.setattr(module, "probe", lambda _client: "Qwen4")
+    monkeypatch.setattr(module, "brain_holds_memory", lambda _model: True)
     session = Session.__new__(Session)
     session.config = Config(brain="magnitude", brain_start="auto")
     session._status = lambda _text: None
@@ -350,6 +422,78 @@ def test_a_brain_that_already_runs_is_used_and_never_started_again(monkeypatch: 
     monkeypatch.setattr(module, "memory_mib", lambda: (37_000, 50_000))
     wanted, lineup = session._lineup()
     assert [spec.name for spec in wanted] == ["holo"] and lineup is not None and lineup.sorter == "brain"
+
+
+def test_an_answering_brain_whose_model_is_not_loaded_is_planned_from_free_memory(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Magnitude answers on /v1/models while its model is stopped or failed; it still has to load (CR65)."""
+    from openskydive import session as module
+    from openskydive.session import Session
+
+    monkeypatch.setattr(module, "probe", lambda _client: "hf:model.gguf")
+    monkeypatch.setattr(module, "brain_holds_memory", lambda _model: False)
+    session = Session.__new__(Session)
+    session.config = Config(brain="magnitude", brain_start="auto")
+    session._status = lambda _text: None
+    # Another app holds the GPU: Holo fits, the brain does not. It is neither started nor routed to, so no job is
+    # sent to a model that can only fail on memory (and be logged as "does not answer").
+    monkeypatch.setattr(module, "free_vram_mib", lambda: 5_500)
+    monkeypatch.setattr(module, "memory_mib", lambda: (27_000, 40_000))
+    wanted, lineup = session._lineup()
+    assert [spec.name for spec in wanted] == ["holo"], "the brain does not fit: not started, not routed to"
+    assert lineup is not None and "brain" not in lineup.start and lineup.sorter == ""
+    assert session._brain_off is True and session._brain() is None
+    # With the card free again, the same unloaded brain is planned in beside Holo and may load on first use.
+    monkeypatch.setattr(module, "free_vram_mib", lambda: 13_900)
+    monkeypatch.setattr(module, "memory_mib", lambda: (37_000, 50_000))
+    wanted, lineup = session._lineup()
+    assert [spec.name for spec in wanted] == ["holo"] and lineup is not None and "brain" in lineup.start
+    assert session._brain_off is False
+
+
+@pytest.mark.parametrize(
+    ("tag", "expected"),
+    [("Ready", True), ("Loading", True), ("Stopped", False), ("Failed", False)],
+)
+def test_magnitude_residency_tells_a_loaded_brain_from_an_unloaded_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tag: str, expected: bool
+) -> None:
+    from openskydive import lineup
+
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    calls: list[list[str]] = []
+
+    def fake_run(command: Any, **_kwargs: Any) -> Any:
+        calls.append(list(command))
+        payload = {"models": [{"modelId": "hf:model", "acquisitionState": {"residencyState": {"_tag": tag}}}]}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload).encode("utf-8"), stderr=b"")
+
+    monkeypatch.setattr("openskydive.lineup.find_magnitude", lambda: exe)
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", fake_run)
+    assert lineup.brain_holds_memory("hf:model") is expected
+    assert calls == [[str(exe), "models", "list", "--json"]]
+
+
+def test_residency_is_unknown_without_cli_model_or_answer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from openskydive import lineup
+
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    monkeypatch.setattr("openskydive.lineup.find_magnitude", lambda: None)
+    assert lineup.brain_holds_memory("hf:model") is None
+    monkeypatch.setattr("openskydive.lineup.find_magnitude", lambda: exe)
+    monkeypatch.setattr(
+        "openskydive.lineup.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(returncode=1, stdout=b"", stderr=b"no"),
+    )
+    assert lineup.model_residency(exe, "hf:model") == "" and lineup.brain_holds_memory("hf:model") is None
+    monkeypatch.setattr(
+        "openskydive.lineup.subprocess.run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=b'{"models": []}', stderr=b""),
+    )
+    assert lineup.brain_holds_memory("hf:model") is None
 
 
 def test_paths_given_to_the_server_are_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

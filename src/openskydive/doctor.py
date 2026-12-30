@@ -32,7 +32,14 @@ from openskydive.experience import ExperienceStore
 from openskydive.geometry import Layout, Point
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
-from openskydive.lineup import BRAIN_CONTEXT, BRAIN_CONTEXT_TOKENS, brain_reserve, memory_mib, plan_lineup
+from openskydive.lineup import (
+    BRAIN_CONTEXT,
+    BRAIN_CONTEXT_TOKENS,
+    brain_holds_memory,
+    brain_reserve,
+    memory_mib,
+    plan_lineup,
+)
 from openskydive.loopback import brain_base_url, local_client
 from openskydive.mcp_server import NOT_RUNNING, ask_app
 from openskydive.paths import CONFIG_PATH, EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
@@ -323,13 +330,15 @@ def check_lineup(config: Config) -> Iterator[Finding]:
     )
     if not config.brain:
         return
-    if config.brain_start == "auto" and probe(local_client(brain_base_url(config.brain_url))):
-        # Same rule as Session._lineup: a brain that answers is used as it is. Planning a start would count the GPU
-        # memory it already holds as missing and wrongly report that the brain stays off.
+    answering = probe(local_client(brain_base_url(config.brain_url))) if config.brain_start == "auto" else ""
+    if answering and brain_holds_memory(answering) is not False:
+        # Same rule as Session._lineup: a brain whose model already holds GPU memory (or whose state cannot be told)
+        # is used as it is. Planning a start would count the GPU memory it already holds as missing (CR64).
         wanted = ALL_MODELS if config.use_decision_model else (HOLO,)
         names = ", ".join(spec.name for spec in wanted)
         yield Finding("ok", "Line-up", f"the brain already answers, so it is used, not started; would start {names}")
     elif config.brain_start == "auto":
+        # A brain that answers with its model stopped or failed still has to load: plan from the free memory (CR65).
         plan = plan_lineup(gpu, ram, want_brain=True, want_decider=config.use_decision_model)
         sorter = {"decider": "d1-2B", "brain": "the brain", "": "nobody"}[plan.sorter]
         text = f"would start {', '.join(plan.start)}; requests sorted by {sorter}"

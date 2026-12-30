@@ -87,6 +87,7 @@ from openskydive.lineup import (
     BrainProcess,
     Lineup,
     MemoryWatch,
+    brain_holds_memory,
     find_magnitude,
     memory_mib,
     plan_lineup,
@@ -733,12 +734,20 @@ class Session:
         return self._brain_http
 
     def _lineup(self) -> tuple[tuple[ModelSpec, ...], Lineup | None]:
-        """Return the models to start; with ``brain_start = "auto"``, plan them together with the brain first."""
+        """Return the models to start; with ``brain_start = "auto"``, plan them together with the brain first.
+
+        A brain that already answers is used as it is only when its model holds GPU memory (ready or loading) or when
+        that cannot be told. Magnitude lists a model in ``/v1/models`` even when it is stopped or failed: such a brain
+        still has to load, so the line-up is planned from the free memory like a stopped one; when it does not fit
+        beside what the app starts, jobs are not routed to it this session (CR65).
+        """
         self._lineup_free_mib: int | None = None
+        self._brain_off = False
         wanted = ALL_MODELS if self.config.use_decision_model else (HOLO,)
         if not (self.config.brain and self.config.brain_start == "auto"):
             return wanted, None
-        if probe(self._brain_client()):
+        answering = probe(self._brain_client())
+        if answering and brain_holds_memory(answering) is not False:
             log.info("a brain already answers at %s; it is used, not started", self.config.brain_url)
             return wanted, None
         free_mib = free_vram_mib()
@@ -747,6 +756,14 @@ class Session:
         for note in lineup.notes:
             log.info("line-up: %s", note)
             self._status(note[0].upper() + note[1:])
+        if answering and "brain" not in lineup.start:
+            # The service answers on /v1/models but its model is not loaded and does not fit beside what the app
+            # starts: sending jobs to it would only make them fail on memory and log the model as down (CR65).
+            self._brain_off = True
+            log.info(
+                "the brain answers at %s but its model is not loaded and does not fit; Holo writes",
+                self.config.brain_url,
+            )
         return tuple(spec for spec in ALL_MODELS if spec.name in lineup.start), lineup
 
     def _start_brain(self, reserve_mib: int) -> None:
@@ -768,9 +785,13 @@ class Session:
         client = self._brain_client()
         if process.start(reserve_mib, ready=lambda: bool(probe(client))):
             self._brain_process = process
+            model = probe(client)
             if process.owned:
                 # The app budgeted 32K for the brain's jobs; Magnitude's automatic 768K does not fit beside Holo (CR64).
-                process.fit_context(probe(client))
+                process.fit_context(model)
+            # Load the model now: a cold 32.9 GB model takes one to two minutes to load, longer than a first job can
+            # wait, and a first request that times out would only be logged as "does not answer" (CR65).
+            process.preload(model)
         else:
             process.stop()
             self._status("The brain did not start; Holo writes")
@@ -793,7 +814,7 @@ class Session:
 
     def _brain(self) -> Server | None:
         """Connect to the bigger local model if the settings name one. It may be down now and come up later."""
-        if not self.config.brain:
+        if not self.config.brain or getattr(self, "_brain_off", False):
             return None
         if self.config.brain == "strata":
             self.on_news(

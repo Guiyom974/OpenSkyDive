@@ -14,7 +14,18 @@ import pytest
 
 from openskydive import chat as chat_module
 from openskydive import doctor
-from openskydive.chat import BIG, FAILURES_TO_DOWN, RETRY_AFTER_S, SMALL, ChatError, Route, Server, probe, probe_context
+from openskydive.chat import (
+    BIG,
+    FAILURES_TO_DOWN,
+    RETRY_AFTER_S,
+    SMALL,
+    ChatError,
+    Route,
+    Server,
+    chat,
+    probe,
+    probe_context,
+)
 from openskydive.config import Config
 from openskydive.errands import Note, Writer
 from openskydive.helpers import LocalHelper
@@ -332,11 +343,55 @@ def test_doctor_recognises_a_running_brain_at_the_inference_root(monkeypatch: py
         return "swift"
 
     monkeypatch.setattr(doctor, "probe", fake_probe)
+    monkeypatch.setattr(doctor, "brain_holds_memory", lambda _model: True)
     monkeypatch.setattr(doctor, "free_vram_mib", lambda: 5_500)
     monkeypatch.setattr(doctor, "memory_mib", lambda: (13_000, 17_000))
     findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
     assert findings[1].level == "ok" and "already answers" in findings[1].text
     assert seen and all(url.rstrip("/").endswith("/inference") for url in seen)
+
+
+def test_doctor_plans_from_free_memory_when_the_answering_brain_is_not_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Magnitude lists a model on /v1/models while it is stopped: such a brain still has to load (CR65)."""
+    monkeypatch.setattr(doctor, "probe", lambda _client: "hf:model.gguf")
+    monkeypatch.setattr(doctor, "brain_holds_memory", lambda _model: False)
+    monkeypatch.setattr(doctor, "free_vram_mib", lambda: 5_500)
+    monkeypatch.setattr(doctor, "memory_mib", lambda: (13_000, 17_000))
+    findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
+    assert findings[1].level == "note"
+    assert "stays off" in findings[1].text and "GPU memory" in findings[1].text
+    assert "already answers" not in findings[1].text
+    # With the memory free again, the same unloaded brain is planned in beside Holo.
+    monkeypatch.setattr(doctor, "free_vram_mib", lambda: 13_900)
+    monkeypatch.setattr(doctor, "memory_mib", lambda: (37_000, 50_000))
+    findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
+    assert "holo, brain" in findings[1].text and "the brain stays off" not in findings[1].text
+
+
+def test_a_memory_shortage_from_the_brain_is_named_in_the_fallback_message(replies: dict[str, Any]) -> None:
+    clock, served, told = Clock(), [], []
+    route = routes(clock, served, told)
+    replies["brain"] = ChatError("HTTP 409 Not enough GPU memory (VRAM) right now. This model needs 3.4 GB")
+    for _ in range(FAILURES_TO_DOWN):
+        assert route.chat({"messages": []}) == "{}"
+    assert len(told) == 1 and "no room in GPU memory" in told[0] and "does not answer" not in told[0]
+    replies["brain"] = ChatError("down")
+    route2 = routes(Clock(), [], told)
+    for _ in range(FAILURES_TO_DOWN):
+        route2.chat({"messages": []})
+    assert "does not answer" in told[-1]
+
+
+def test_chat_error_keeps_the_http_status_and_server_message() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"message": "Not enough GPU memory (VRAM) right now."})
+
+    client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(answer))
+    with pytest.raises(ChatError) as caught:
+        chat(client, {"messages": []})
+    assert "409" in str(caught.value) and "GPU memory" in str(caught.value)
 
 
 def test_doctor_says_strata_is_deprecated(monkeypatch: pytest.MonkeyPatch) -> None:
