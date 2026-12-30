@@ -208,6 +208,95 @@ def test_start_serves_on_the_configured_port_sets_the_reserve_and_adopts_the_chi
     process.stop()
 
 
+def test_starting_the_brain_pins_its_model_to_the_32k_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    class FakeProcess:
+        pid = 1234
+        returncode = None
+
+        def poll(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> None:
+            return None
+
+    def fake_popen(command: Any, **_kwargs: Any) -> FakeProcess:
+        return FakeProcess()
+
+    def fake_run(command: Any, **_kwargs: Any) -> Any:
+        calls.append(list(command))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr("openskydive.lineup.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", fake_run)
+    monkeypatch.setattr("openskydive.lineup.time.sleep", lambda _seconds: None)
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    process = BrainProcess(exe, 10100, tmp_path / "brain.log")
+    assert not process.owned
+    # A brain that already answers is left exactly as it is: nothing spawned, reserve and context untouched.
+    assert process.start(2700, wait_s=5, ready=lambda: True) is True
+    assert not process.owned and calls == []
+    ready_calls = iter([False, True])
+    assert process.start(2700, wait_s=5, ready=lambda: next(ready_calls)) is True
+    assert process.owned
+    process.fit_context("hf:model")
+    assert calls[0] == [str(exe), "memory", "set", "--vram-reserve", "2700MiB"]
+    assert calls[1] == [str(exe), "models", "context", "hf:model", "32k"]
+
+
+def test_fitting_the_context_survives_a_refusing_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(command: Any, **_kwargs: Any) -> Any:
+        calls.append(list(command))
+        return SimpleNamespace(returncode=1, stdout=b"", stderr=b"no")
+
+    monkeypatch.setattr("openskydive.lineup.subprocess.run", fake_run)
+    exe = tmp_path / "magnitude.exe"
+    exe.write_bytes(b"")
+    process = BrainProcess(exe, 10100, tmp_path / "brain.log")
+    process.fit_context("")
+    assert calls == []
+    process.fit_context("hf:model")  # logs a warning, raises nothing
+    assert calls == [[str(exe), "models", "context", "hf:model", "32k"]]
+
+
+def test_the_app_pins_the_context_only_for_a_brain_it_started(monkeypatch: pytest.MonkeyPatch) -> None:
+    from openskydive import session as module
+    from openskydive.session import Session
+
+    fitted: list[str] = []
+
+    class FakeBrainProcess:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.owned = True
+
+        def problem(self) -> str:
+            return ""
+
+        def start(self, _reserve: int, wait_s: float = 120.0, ready: Any = None) -> bool:
+            return True
+
+        def fit_context(self, model_id: str) -> None:
+            fitted.append(model_id)
+
+        def stop(self, timeout: float = 10.0) -> None:
+            return None
+
+    monkeypatch.setattr(module, "find_magnitude", lambda: Path("magnitude.exe"))
+    monkeypatch.setattr(module, "BrainProcess", FakeBrainProcess)
+    monkeypatch.setattr(module, "probe", lambda _client: "hf:model")
+    session = Session.__new__(Session)
+    session.config = Config(brain="magnitude", brain_start="auto")
+    session._status = lambda _text: None
+    session._brain_client = lambda: SimpleNamespace()  # type: ignore[method-assign]
+    session.engine = SimpleNamespace(adopt=lambda _process: None)  # type: ignore[assignment]
+    session._start_brain(2700)
+    assert fitted == ["hf:model"]
+
+
 def test_stop_ends_only_the_process_that_was_started(tmp_path: Path) -> None:
     process = BrainProcess(tmp_path / "magnitude.exe", 10100, tmp_path / "brain.log")
     process.stop()  # nothing started: nothing happens

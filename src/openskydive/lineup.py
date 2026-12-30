@@ -44,6 +44,12 @@ BRAIN_LATE_MIB = 2100
 BRAIN_MIN_MIB = 5632
 # Experts of Qwen4 IQ4_XS in RAM, plus the brain engine's own headroom.
 BRAIN_RAM_MIB = 16_640 + 8192
+# The context the app's brain jobs are budgeted for (chat.BIG: "a 32K context, as Magnitude serves Qwen4-35B-A3B").
+# Magnitude's own default is Automatic (768K), which needs 19 GB and fails to load beside Holo on a 16 GB card with
+# InsufficientMemory (CR64). The app pins 32K on a server it starts; doctor tells the owner when another server it did
+# not start serves more than this.
+BRAIN_CONTEXT = "32k"
+BRAIN_CONTEXT_TOKENS = 32_768
 LOW_RAM_MIB = 3072
 LOW_COMMIT_MIB = 4096
 WATCH_EVERY_S = 30.0
@@ -337,6 +343,29 @@ class BrainProcess:
         )
         if result.returncode != 0:
             log.warning("magnitude memory set failed (%s); the reserve is unchanged", result.returncode)
+
+    @property
+    def owned(self) -> bool:
+        """Return whether this object started the server (so it may pin its model and stop it)."""
+        return self._process is not None
+
+    def fit_context(self, model_id: str) -> None:
+        """Pin ``model_id`` to the 32K context the app's brain jobs are budgeted for (applied live; best effort).
+
+        Called only on a server the app started itself. With Magnitude's Automatic (768K) context the model needs
+        19 GB and its load fails beside Holo on a 16 GB card (InsufficientMemory, CR64).
+        """
+        if not model_id:
+            return
+        result = subprocess.run(  # noqa: S603 - fixed program and arguments, no shell
+            [str(self._exe), "models", "context", model_id, BRAIN_CONTEXT],
+            capture_output=True,
+            timeout=60,
+            check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        if result.returncode != 0:
+            log.warning("magnitude models context failed (%s); the context is unchanged", result.returncode)
 
     def stop(self, timeout: float = 10.0) -> None:
         """Stop only the server this object started, and the processes under it."""

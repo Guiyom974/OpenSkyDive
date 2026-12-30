@@ -203,6 +203,21 @@ def probe(client: httpx.Client) -> str:
         return ""
 
 
+def probe_context(client: httpx.Client) -> int:
+    """Return the context length ``client`` serves its listed model with, or 0 when it does not say (CR64).
+
+    Magnitude reports ``context_length`` in its ``/v1/models`` entry: its configured context for the model, which
+    defaults to 768K there while this app's brain jobs are budgeted for 32K.
+    """
+    try:
+        response = client.get("/v1/models", timeout=PROBE_TIMEOUT_S)
+        response.raise_for_status()
+        listed = response.json()["data"]
+        return int(listed[0].get("context_length") or 0) if listed else 0
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError):
+        return 0
+
+
 def chat(
     client: httpx.Client,
     body: dict[str, Any],

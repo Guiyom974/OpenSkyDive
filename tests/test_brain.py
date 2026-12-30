@@ -14,7 +14,7 @@ import pytest
 
 from openskydive import chat as chat_module
 from openskydive import doctor
-from openskydive.chat import BIG, FAILURES_TO_DOWN, RETRY_AFTER_S, SMALL, ChatError, Route, Server, probe
+from openskydive.chat import BIG, FAILURES_TO_DOWN, RETRY_AFTER_S, SMALL, ChatError, Route, Server, probe, probe_context
 from openskydive.config import Config
 from openskydive.errands import Note, Writer
 from openskydive.helpers import LocalHelper
@@ -274,6 +274,20 @@ def test_probe_reads_the_model_name() -> None:
     assert probe(broken) == ""
 
 
+def test_probe_context_reads_the_served_context_length() -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"id": "qwen4", "context_length": 32768}]})
+
+    client = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(answer))
+    assert probe_context(client) == 32768
+    plain = httpx.Response(200, json={"data": [{"id": "qwen4"}]})
+    assert (
+        probe_context(httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(lambda r: plain))) == 0
+    )
+    broken = httpx.Client(base_url="http://127.0.0.1:1", transport=httpx.MockTransport(lambda r: httpx.Response(500)))
+    assert probe_context(broken) == 0
+
+
 def test_doctor_reports_the_brain(monkeypatch: pytest.MonkeyPatch) -> None:
     assert next(doctor.check_brain(Config())).level == "ok"
     monkeypatch.setattr(doctor, "probe", lambda _client: "")
@@ -282,18 +296,47 @@ def test_doctor_reports_the_brain(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         doctor, "probe", lambda _client: "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/x.gguf"
     )
+    monkeypatch.setattr(doctor, "probe_context", lambda _client: 32_768)
     findings = list(doctor.check_brain(Config(brain="magnitude")))
     assert "Swift-Qwen4" in findings[0].text and "UD-IQ4_XS" in findings[0].text
     assert all("pull" not in finding.text for finding in findings)
+    assert not any("context" in finding.text for finding in findings)
 
 
 def test_doctor_names_the_pull_command_when_another_model_answers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(doctor, "probe", lambda _client: "hf:other/model.gguf")
+    monkeypatch.setattr(doctor, "probe_context", lambda _client: 0)
     findings = list(doctor.check_brain(Config(brain="magnitude")))
     assert any(
         "magnitude models pull OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF:UD-IQ4_XS" in f.text
         for f in findings
     )
+
+
+def test_doctor_warns_when_the_brain_context_is_larger_than_32k(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = "hf:OS-Software/Swift-Qwen4-35B-A3B-Uncensored-Heretic-GGUF/x.gguf"
+    monkeypatch.setattr(doctor, "probe", lambda _client: model)
+    monkeypatch.setattr(doctor, "probe_context", lambda _client: 786_432)
+    findings = list(doctor.check_brain(Config(brain="magnitude", brain_start="auto")))
+    notes = [f for f in findings if f.level == "note" and "context" in f.text]
+    assert len(notes) == 1
+    assert "768K" in notes[0].text and f"magnitude models context {model} 32k" in notes[0].text
+
+
+def test_doctor_recognises_a_running_brain_at_the_inference_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A running brain holds GPU memory itself; probing the bare port said it did not answer (CR64)."""
+    seen: list[str] = []
+
+    def fake_probe(client: Any) -> str:
+        seen.append(str(client.base_url))
+        return "swift"
+
+    monkeypatch.setattr(doctor, "probe", fake_probe)
+    monkeypatch.setattr(doctor, "free_vram_mib", lambda: 5_500)
+    monkeypatch.setattr(doctor, "memory_mib", lambda: (13_000, 17_000))
+    findings = list(doctor.check_lineup(Config(brain="magnitude", brain_start="auto")))
+    assert findings[1].level == "ok" and "already answers" in findings[1].text
+    assert seen and all(url.rstrip("/").endswith("/inference") for url in seen)
 
 
 def test_doctor_says_strata_is_deprecated(monkeypatch: pytest.MonkeyPatch) -> None:

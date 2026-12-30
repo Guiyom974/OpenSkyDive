@@ -768,6 +768,9 @@ class Session:
         client = self._brain_client()
         if process.start(reserve_mib, ready=lambda: bool(probe(client))):
             self._brain_process = process
+            if process.owned:
+                # The app budgeted 32K for the brain's jobs; Magnitude's automatic 768K does not fit beside Holo (CR64).
+                process.fit_context(probe(client))
         else:
             process.stop()
             self._status("The brain did not start; Holo writes")

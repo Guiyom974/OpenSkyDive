@@ -25,14 +25,14 @@ from openskydive.browser_bridge import (
     browser_version,
     resolve_browser,
 )
-from openskydive.chat import probe
+from openskydive.chat import probe, probe_context
 from openskydive.config import Config
 from openskydive.engine import ALL_MODELS, HOLO, SERVER_EXE, VRAM_MARGIN_MIB, free_vram_mib, plan_models
 from openskydive.experience import ExperienceStore
 from openskydive.geometry import Layout, Point
 from openskydive.guard import Guard, GuardDead
 from openskydive.helpers import ClaudeHelper, MimoHelper, PoeHelper
-from openskydive.lineup import brain_reserve, memory_mib, plan_lineup
+from openskydive.lineup import BRAIN_CONTEXT, BRAIN_CONTEXT_TOKENS, brain_reserve, memory_mib, plan_lineup
 from openskydive.loopback import brain_base_url, local_client
 from openskydive.mcp_server import NOT_RUNNING, ask_app
 from openskydive.paths import CONFIG_PATH, EXPERIENCE_PATH, LOCK_PATH, MODELS_DIR, SETUP_DONE_PATH
@@ -297,6 +297,15 @@ def check_brain(config: Config) -> Iterator[Finding]:
                 f"the answering model is not the configured one; install it with: "
                 f"magnitude models pull {config.brain_model} --drafter {config.brain_drafter}",
             )
+        context = probe_context(local_client(brain_base_url(config.brain_url)))
+        if context > BRAIN_CONTEXT_TOKENS:
+            # Magnitude's Automatic (768K) context needs 19 GB and fails to load beside Holo on a 16 GB card (CR64).
+            yield Finding(
+                "note",
+                "Brain",
+                f"it is served with a {context // 1024}K context; beside Holo that can fail to load on this card: "
+                f"set 32K with: magnitude models context {name} {BRAIN_CONTEXT}",
+            )
     else:
         yield Finding(
             "note",
@@ -314,7 +323,7 @@ def check_lineup(config: Config) -> Iterator[Finding]:
     )
     if not config.brain:
         return
-    if config.brain_start == "auto" and probe(local_client(config.brain_url)):
+    if config.brain_start == "auto" and probe(local_client(brain_base_url(config.brain_url))):
         # Same rule as Session._lineup: a brain that answers is used as it is. Planning a start would count the GPU
         # memory it already holds as missing and wrongly report that the brain stays off.
         wanted = ALL_MODELS if config.use_decision_model else (HOLO,)
